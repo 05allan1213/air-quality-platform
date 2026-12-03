@@ -214,9 +214,9 @@ def test_cursor_rechecks_visible_set_and_request_limits(catalog):
         op.pk, p.pk, "s04-cursor", "F", [candidate(p, at=START), candidate(p, at=BOUNDARY)]
     )
     q = q | {"page_size": "1"}
-    token = read_detail(reader.pk, q)["page"]["next_cursor"]
     client = Client()
     client.force_login(reader)
+    token = client.get(URL, q).json()["page"]["next_cursor"]
     for args, code in [
         (q | {"cursor": token + "X"}, "invalid_cursor"),
         (q | {"page_size": "2", "cursor": token}, "invalid_cursor"),
@@ -239,6 +239,44 @@ def test_cursor_rechecks_visible_set_and_request_limits(catalog):
     assert (r.status_code, r.json()) == (403, {"code": "use_denied"}) and "private" in r[
         "Cache-Control"
     ]
+
+
+def test_detail_cursor_isolated_by_session_account_and_domain(catalog, django_user_model):
+    op, reader, p, _, q = catalog
+    allow(op, p, "display")
+    ingest_fixture(
+        op.pk,
+        p.pk,
+        "s04-session",
+        "F",
+        [candidate(p, at=START + i * HOUR) for i in range(3)],
+    )
+    q = q | {"page_size": "1"}
+    original, same_account, different_account = Client(), Client(), Client()
+    original.force_login(reader)
+    same_account.force_login(reader)
+    different_account.force_login(django_user_model.objects.create_user("other-observer"))
+    initial = original.get(URL, q)
+    assert initial.status_code == 200
+    token = initial.json()["page"]["next_cursor"]
+    assert token
+    continuation = q | {"cursor": token}
+    for session in (same_account, different_account):
+        response = session.get(URL, continuation)
+        assert (response.status_code, response.json()) == (400, {"code": "invalid_cursor"})
+        restart = session.get(URL, q)
+        assert restart.status_code == 200
+        assert restart.json()["results"][0]["key"] == initial.json()["results"][0]["key"]
+        own_token = restart.json()["page"]["next_cursor"]
+        assert own_token and own_token != token
+        assert session.get(URL, q | {"cursor": own_token}).status_code == 200
+
+    formal_query = {key: value for key, value in continuation.items() if key != "scope"}
+    response = original.get(URL, formal_query)
+    assert (response.status_code, response.json()) == (403, {"code": "use_denied"})
+    page_two = original.get(URL, continuation)
+    assert page_two.status_code == 200
+    assert page_two.json()["results"][0]["key"] != initial.json()["results"][0]["key"]
 
 
 def test_product_lock_and_end_clock_cover_empty_pages(catalog):

@@ -378,6 +378,12 @@ def test_v08_calendar_iqr_heatmap_and_restricted_series(users):
     assert sum(b["n"] for b in report["distribution"]) == 48
     assert report["anomalies"]["count"] == 1
     assert report["anomalies"]["candidates"][0]["value"] == 50
+    assert report["whole_drilldown"] == {"support": "observed"}
+    assert all(
+        {"drilldown", "observed_drilldown"} <= item.keys()
+        for key in ("buckets", "months", "heatmap")
+        for item in report[key]
+    )
     assert StationObservation.objects.filter(product=p).count() == before
     assert CityObservation.objects.count() == 0
     from observations.models import UseGrant
@@ -393,8 +399,15 @@ def test_v08_calendar_iqr_heatmap_and_restricted_series(users):
     )
     restricted = successful(web, STATISTICS, req)
     assert "chart" not in restricted and "candidates" not in restricted["anomalies"]
-    request = req | {"input_version": restricted["input_version"], **winter["drilldown"]}
-    assert post(web, DETAIL, request).json() == {"code": "use_denied"}
+    assert "whole_drilldown" not in restricted
+    for key in ("buckets", "months", "heatmap"):
+        assert restricted[key] == [
+            {k: v for k, v in item.items() if k not in {"drilldown", "observed_drilldown"}}
+            for item in report[key]
+        ]
+    request = req | {"input_version": report["input_version"], **winter["drilldown"]}
+    denied = post(web, DETAIL, request)
+    assert (denied.status_code, denied.json()) == (403, {"code": "use_denied"})
 
 
 def test_v09_annual_chart_is_bounded_and_dst_uses_real_utc_hours(users):
@@ -753,7 +766,8 @@ def test_pearson_unknown_calendar_or_restricted_display(users):
     grant(op, p, "display", fields=DISPLAY - {"normalized", "provenance"})
     grant(op, p, "display", fields=DISPLAY, indicator="CO")
     restricted = successful(web, STATISTICS, query)
-    assert "pearson_pairs" not in restricted and "chart" not in restricted
+    assert {"pearson_pairs", "chart", "paired_drilldown"}.isdisjoint(restricted)
+    assert (restricted["P"], restricted["pearson"]) == (report["P"], report["pearson"])
 
 
 @pytest.mark.parametrize("saved", [False, True], ids=["direct", "saved-run"])

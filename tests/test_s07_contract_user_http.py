@@ -1,7 +1,9 @@
 """The S07 participant sample, executed over HTTP with disposable F inputs."""
 
+import csv
 import json
 from datetime import UTC, datetime, timedelta
+from io import StringIO
 from uuid import uuid4
 
 import httpx
@@ -11,8 +13,9 @@ from accounts.research_exports import export_fields
 from django.core.cache import cache
 from django.db import OperationalError
 from django.db.models import F
+from observations.policy import revoke_grant
 from s05_http import loopback
-from s05_support import authorize, candidate, city, ingest, product, site
+from s05_support import DISPLAY, START, authorize, candidate, city, grant, ingest, product, site
 from s07_contract import PREFIX, Witness, check_response, specification
 from test_s07_contract import exact_shape
 
@@ -230,6 +233,14 @@ def test_participant_f_sample(django_user_model, http_witness):
             code="incompatible_series",
         )
         saved_path = PREFIX + "me/saved-queries/"
+        check_response(
+            web.post(
+                saved_path, json=intent | {"method": "detail", "title": "Invalid saved method"}
+            ),
+            saved_path,
+            400,
+            code="invalid_request",
+        )
         saved = check_response(
             web.post(saved_path, json=intent | {"title": "F check"}), saved_path, 201
         )
@@ -268,6 +279,12 @@ def test_participant_f_sample(django_user_model, http_witness):
         accepted = web.get(download, params=F_DOMAIN)
         check_response(accepted, DOWNLOAD, 200)
         assert accepted.headers["content-type"] == "text/csv; charset=utf-8"
+        records = list(csv.reader(StringIO(accepted.text)))
+        assert len(records[0]) == 24 and records[0][:2] == ["group", "data_scope"]
+        assert {record[1] for record in records[1:]} == {"synthetic"}
+        ExportTicket.objects.filter(pk=ticket["id"]).update(format_version="s05.csv.v1")
+        check_response(web.get(download, params=F_DOMAIN), DOWNLOAD, 409, code="method_changed")
+        ExportTicket.objects.filter(pk=ticket["id"]).update(format_version="s05.csv.v2")
         denied = other.get(download, params=F_DOMAIN)
         check_response(denied, DOWNLOAD, 404, code="not_found")
         assert denied.content == b'{"code":"not_found"}'
@@ -318,6 +335,38 @@ def test_compare_f_sample(django_user_model, http_witness):
             (a.pk, 1, 1),
             (b.pk, 1, 1),
         ]
+
+
+def test_research_projection_contract_with_and_without_detail_rights(django_user_model):
+    from test_s05_selection import parent
+
+    curator = django_user_model.objects.create_superuser("wire-projection-curator")
+    reader = user_model(django_user_model, "wire-projection-reader")
+    observations = product("wire-projection", "C")
+    target = city(observations)
+    grants = authorize(curator, observations)
+    ingest(curator, observations, [candidate(observations, at=START, value=9)])
+    body = parent(observations, [target], method="statistics", grain="month", hours=1)
+    with loopback(reader) as (web, _):
+        before = check_response(web.post(STATISTICS, json=body), STATISTICS, 200)
+        assert before["whole_drilldown"] == {"support": "observed"}
+        assert "drilldown" in before["buckets"][0]
+        assert "drilldown" in before["months"][0]
+        assert "drilldown" in before["heatmap"][0]
+        details = body | before["whole_drilldown"] | {"input_version": before["input_version"]}
+        assert len(check_response(web.post(DETAILS, json=details), DETAILS, 200)["results"]) == 1
+
+        revoke_grant(curator.pk, grants["display"].pk, "wire projection retains aggregate rights")
+        grant(curator, observations, "display", fields=DISPLAY - {"normalized", "provenance"})
+        after = check_response(web.post(STATISTICS, json=body), STATISTICS, 200)
+        assert "whole_drilldown" not in after and "chart" not in after
+        assert after["columns"] == before["columns"]
+        for field in ("buckets", "months", "heatmap"):
+            assert after[field] == [
+                {key: value for key, value in row.items() if not key.endswith("drilldown")}
+                for row in before[field]
+            ]
+        check_response(web.post(DETAILS, json=details), DETAILS, 403, code="use_denied")
 
 
 def test_actual_cookie_errors_and_framework_boundaries(django_user_model, http_witness):

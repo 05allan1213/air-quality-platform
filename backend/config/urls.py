@@ -49,7 +49,7 @@ urlpatterns = [
     path("api/v1/", include("observations.s04_station")),
     path("api/v1/", include("observations.research_api")),
     path("api/v1/", include("observations.s08_series")),
-    path("api/v1/observations/query/", read_view(read_detail)),
+    path("api/v1/observations/query/", read_view(read_detail, session_bound=True)),
     path("api/v1/observations/current/", observation_views.observations),
     path("api/v1/admin/observation-evidence/", observation_views.evidence),
     path("api/v1/me/", profile),

@@ -1,10 +1,10 @@
-# Phase 02 前后端接口契约基线
+# 前后端接口契约基线
 
-**Phase 02 v1.0（2026-11-27）｜联合冻结。** §2–5 记录现行接口，§6 冻结八组目标线协议和验收条件，§7 说明交付边界。正式维护 `air-quality-platform:docs/frontend/CONTRACT_BASELINE.md`，前端逐字节同步至 `air-quality-frontend:docs/CONTRACT_BASELINE.md`。改动先核两端，再从正式来源复制并校验 SHA-256。产品选择见 `air-quality-platform:docs/frontend/PRODUCT_DECISIONS.md`，实施主体见 `air-quality-platform:docs/frontend/BACKEND_REMEDIATION_PLAN.md`。
+**`v1-phase07-contract`（2026-12-03）｜阶段 07 同版接口。** §2–5 记录调用与投影，§6 保留并更新八组联合验收规则，§7 说明交付边界。正式维护 `air-quality-platform:docs/frontend/CONTRACT_BASELINE.md`，前端逐字节同步至 `air-quality-frontend:docs/CONTRACT_BASELINE.md`。改动先核两端，再从正式来源复制并校验 SHA-256。产品选择见 `air-quality-platform:docs/frontend/PRODUCT_DECISIONS.md`，实施主体见 `air-quality-platform:docs/frontend/BACKEND_REMEDIATION_PLAN.md`。
 
 ## 1. 版本、来源与使用方法
 
-前端 `main@d10c6fb5d0823f8d3a18f18a235e142221bb9d2b`、后端 `main@0c0a064769a69a8474ce3dda20ba82c05916fd9d` 为本轮两个工作树的提交基点，基线文档以工作树冻结内容为准。本轮直接核查两端，实现证据可按下列仓库相对标识定位。前端传输分支由 `air-quality-frontend:src/api/analysis.ts` 等按 `mockMode` 选择真实 HTTP 或 `src/mocks/` 的 F 适配器。F、注入和旧浏览器收据保留其原证据等级。
+前端 `main@d10c6fb5d0823f8d3a18f18a235e142221bb9d2b`、后端 `main@0c0a064769a69a8474ce3dda20ba82c05916fd9d` 是 Phase 02 的历史工作树起点。阶段 07 基于前端 `5681acd4da79d611b0f06ec840d4bd1e68f5f9b4` 和后端 `3712c167cbbebca09fcb53b36cc1d1cdc0c8c250` 的工作树。实现证据可按仓库相对标识定位。前端传输分支由 `air-quality-frontend:src/api/analysis.ts` 等按 `mockMode` 选择真实 HTTP 或 `src/mocks/` 的 F 适配器。F、注入和旧浏览器收据保留其原证据等级。
 
 | 上轮输入（基于 `air-quality-platform:docs/frontend/` 解析） | 上轮 SHA-256（历史证据） |
 |---|---|
@@ -19,7 +19,7 @@
 | `../design/城市空气质量监测数据分析平台_系统总体设计方案_V3.0.md` | `4373fca30fd71061c4e795ebd02b73190e39d451dd7830c0dc5bf01e58379bf6` |
 | `../design/总体实施方案.md` | `ef43ad2459ab643f0fb54bb4fb16cfaa745fef8cd1283e40ba22a7c9ec4410d7` |
 
-§2–5 可用于现行请求和解码。此前前端反向核验保留在 `air-quality-frontend:docs/CONTRACT_REVIEW.md`，上表仅用于追溯分仓审计时收到的文件。现行服务端规范为 `air-quality-platform:docs/api/openapi.v1.json`（OpenAPI 3.1.0，`info.version=v1-s08-phase02.1`，SHA-256 `48e935fe288b4be8de78e0bc055a36e4bfe24910c31083443a72c68924c7adcb`），已知实现描述差异以本文件勘误及 BG 台账追踪。§6 均为**已冻结、待实现及真实联调验证**，新增线协议在实现验证后才纳入现行 OpenAPI。
+§2–6 可用于现行请求和解码。前端原反向核验和上表哈希保留用于追溯。两仓机器规格均为 OpenAPI 3.1.0 `v1-phase07-contract`，由 `air-quality-platform:docs/api/openapi.v1.json` 维护，前端副本为 `air-quality-frontend:docs/api/openapi.v1.json`。
 
 ## 2. 现行共同约定
 
@@ -35,14 +35,14 @@
 
 | 使用页面、操作 | 可直接依赖的请求与响应 | 版本、裁剪或已知偏差 |
 |---|---|---|
-| M01 `GET overview/national/`，M02/M03 城市、趋势、目录和站址 GET | `home=1` 可带 `q,geography,grade=1..6,order=city/aqi_desc/aqi_asc,focus_city,page_size,cursor`，`grade` 和 AQI 排序需明确已核系列及汇总权。按获权城市 ID 与响应链接进 M02。`GET cities/{city}/stations/` 按原始 `at?` 续批，响应 `at` 是展示锚点。 | 换条件回首批。首批省略 `at` 则续批亦省，显式则原值不变。地图请求当前只得 unavailable 空投影。C、T、S 分请求，缺 C/T 时单凭城市 ID 尚不能发现所有仅 S 权的空目录。BG-001–008。全国 `air-quality-platform:backend/observations/s04_national.py` · 站址 `air-quality-platform:backend/observations/s04_station.py` |
-| M03/M06 `GET observations/query/` | 单 `product`，`cities` 或 `site_epochs`（逗号分隔，≤5），`indicators` ≤7，`report_kind,window_definition`。`mode=window` 带 `start,end`，`latest_valid` 可带 `as_of` 且仅 `quality=valid`。window 另可用 `all/suspect/missing/censored/invalid/disputed`，默认 valid。最多 720 小时、3600 格。回 `selection,evaluated_at,synthetic,state,results[],page:{page_size,next_cursor:string或null}`。普通行有 `key,revision,qualification_version`。 | 按观测时刻、键双降序。现游标签人、原条件、页长和末键，最近模式另定锚。先前非末行更正无法可靠检出，当前逐批可读，多批同版尚无保证。`state=no_coverage/no_data` 均可能合法。BG-009。查询 `air-quality-platform:backend/observations/detail.py` |
+| M01 `GET overview/national/`，M02/M03 城市、趋势、目录和站址 GET | `home=1` 可带 `q,geography,grade=1..6,order=city/aqi_desc/aqi_asc,focus_city,page_size,cursor`，`grade` 和 AQI 排序需明确已核系列及汇总权。按获权城市 ID 与响应链接进 M02。`GET cities/{city}/stations/` 按原始 `at?` 续批，响应 `at` 是展示锚点。 | 换条件回首批。首批省略 `at` 则续批亦省，显式则原值不变。地图请求当前只得 unavailable 空投影。C、T、S 分请求，仅 S 权限时可按 §6.4 发现城市获权目录。BG-001–008。全国 `air-quality-platform:backend/observations/s04_national.py` · 站址 `air-quality-platform:backend/observations/s04_station.py` |
+| M03/M06 `GET observations/query/` | 单 `product`，`cities` 或 `site_epochs`（逗号分隔，≤5），`indicators` ≤7，`report_kind,window_definition`。`mode=window` 带 `start,end`，`latest_valid` 可带 `as_of` 且仅 `quality=valid`。window 另可用 `all/suspect/missing/censored/invalid/disputed`，默认 valid。最多 720 小时、3600 格。回 `selection,evaluated_at,synthetic,state,results[],page:{page_size,next_cursor:string或null}`。普通行有 `key,revision,qualification_version`。 | 按观测时刻、键双降序。普通明细续批按 §6.1 绑定当前独立会话与整窗获权投影。`state=no_coverage/no_data` 均可能合法。BG-009。查询 `air-quality-platform:backend/observations/detail.py` |
 | M02/M06 `GET observations/current/` | `product`、唯一 `city` 或 `site_epoch`、`indicator,report_kind,window_definition,standard_series`，瞬时用 `observed_at`，日报用 `local_report_date`。200 `{count:0,results:[],reason:string,…}` 或 `{count:1,results:[row],reason:null,…}`，两支均有 `attribution,rights_attributions,synthetic`。有效行给整数 `revision_id,revision_no`、十进制字符串 `value`、专用 64 位小写 hex `input_version`、瞬时或报告日。 | 零行可能因 `no_observation_at_time`、`unresolved_dispute` 或当前质量。组合校验有漏判，不能将任何 200/0 都判为合法无报。`revision_id` 仅标当前修订，未给治理逻辑键；显示行 ID 与研究版本隔离。BG-007/010/011。精确读取 `air-quality-platform:backend/observations/queries.py` |
 | M04/M05 `POST analysis/statistics/`、`POST analysis/compare/` | 前者 `method=statistics/pearson`，后者 `compare`。父意图为 `{method,selection,method_version?,grain?}`，缺省 `s05.v1/day`。`selection` 含单源产品、同层有序对象、指标、单位和标准、`quality=reliable`、域和半开窗（或 `anchor,span_hours`）。统计 1×1、比较 2–5 对象×1 指标、Pearson 同对象×2 不同浓度。回规范父意图、`input_version,requested_window,source_timezone,attribution`。 | 统计看 `columns,buckets,conclusion` 及获准图层。比较看 `E_common,P,paired_ratio,ranking,partial_summary`，Pearson 看 `pearson:number或null`、P 及原因。有逐点展示权才给 `chart`。比较的 `paired_points` 是按序 A−B 及以 B 为分母的变化率，B=0 时百分比空。不能解码为 Pearson 的 x/y。BG-012–014/041。父意图 `air-quality-platform:backend/observations/research_spec.py` · 统计 `air-quality-platform:backend/observations/research_statistics.py` |
 | M04/M05 → M06 `POST analysis/details/` | 原父意图＋`input_version`，`support=observed/effective/paired`，可选 `bucket:{start,end,pos?,local_hour?}` 和 `page_size`（默认 50、≤100）、`cursor`。只有 `method=detail` 首批预读可省版本。回规范父意图/版、`state,results,page`，含行的 `key,revision,pos,entity,indicator,observed_at,value,quality` 等。 | `paired` 禁桶内 `pos`，detail 父意图禁 paired。版本变更 409；行按时刻、列位、键分页，同一对可跨页。现有 `paired` 接受应到未知但有效的槽，Pearson 系数只用 `expected_common AND paired`，不可从这组行直接承诺同样本散点。BG-012/013/016。明细 `air-quality-platform:backend/observations/research_api.py` · 配对谓词 `air-quality-platform:backend/observations/analysis_query.py` |
 | M02/03/07 `me/favorites/` 与 `{item_id}/` | 本人同域列表按 `(created_at DESC,id DESC)`，嵌套 `page.next_cursor`。创建同偏好 200、初建 201、已存异偏好 409。本人目标撤权 GET 200 仅 `{id,kind,state:"unavailable"}`，仍可 DELETE 204。跨人/域或记录不存在 404。 | `target_id,product,name,link,epochs,results` 依可见情况。M02/M03 按钮最多查三批，不足以判定第 301 项。M07 首选产品拒绝也要清过期摘要。机器规范已校正收藏列表的排序和可见/裁剪行形状。BG-019–021。收藏 `air-quality-platform:backend/accounts/favorites.py` |
 | M04/05/07 `me/saved-queries/`、`{item_id}/`、`{item_id}/run/` | 创建/更新只接受 `statistics/compare/pearson`，PATCH 带 `intent_revision`，陈旧为 `409/input_changed`。run 的 `current/data_changed/baseline_unavailable` 有结果与意图修订，`target_unavailable` 只给 state，`method_changed` 给 `method_version`。 | `detail` 留给明细父意图，不能保存。取单个方案只读本人意图，重跑时再授权。机器规范已校正保存方案的方法枚举。BG-022/041。方案 `air-quality-platform:backend/accounts/research_saved.py` |
-| M04–07 `POST me/exports/` 与票据 GET/DELETE/download | `kind=detail/aggregate,groups:[规范父意图+研究input_version],fields?`。实装 1–2 组、同一域，≤12000 格/5 对象/7 指标。`fields` 省略或 `[]` 取全部必备列，附加列逐列授权。签发 201 `{id:UUID,kind,created_at,expires_at}` 或 200 `{state:"no_data"}`。GET 单票只给四字段。 | 本轮将现行 OpenAPI 的 `ExportIntent.groups.maxItems` 从 5 校为 2。M06 当前在用户确认后才预读整组 `method=detail,support=observed`，随即签票。预读可包括可披露的非 valid 已报行。确认前展示实际父范围是 §6.5 的验收条件。下载成功为 `text/csv`，最多 10000 行/4 MiB，拒绝无附件。票据元数据 GET 对本人仍保留的过期票可回 200。下载先核归属、用途、格式和再生版本，通过这些检查才会按到期回 410。清理后 404、输入变更 409、撤权按当前访问拒绝。当前 `s05.csv.v1` 未强制域标识，D 明细可能把地方日写在 `observed_at`。BG-015–018/043。票据及 CSV `air-quality-platform:backend/accounts/research_exports.py` |
+| M04–07 `POST me/exports/` 与票据 GET/DELETE/download | `kind=detail/aggregate,groups:[规范父意图+研究input_version],fields?`。实装 1–2 组、同一域，≤12000 格/5 对象/7 指标。`fields` 省略或 `[]` 取全部必备列，附加列逐列授权。签发 201 `{id:UUID,kind,created_at,expires_at}` 或 200 `{state:"no_data"}`。GET 单票只给四字段。 | 本轮将现行 OpenAPI 的 `ExportIntent.groups.maxItems` 从 5 校为 2。M06 当前在用户确认后才预读整组 `method=detail,support=observed`，随即签票。预读可包括可披露的非 valid 已报行。确认前展示实际父范围是 §6.5 的验收条件。下载成功为 `text/csv`，最多 10000 行/4 MiB，拒绝无附件。票据元数据 GET 对本人仍保留的过期票可回 200。下载先核归属、用途、格式和再生版本，通过这些检查才会按到期回 410。清理后 404、输入变更 409、撤权按当前访问拒绝。当前 `s05.csv.v2` 逐行写入 `data_scope`，旧版票据的兼容处理见 §6.5。D 正式导出验收独立排期。BG-015–018/043。票据及 CSV `air-quality-platform:backend/accounts/research_exports.py` |
 
 ## 4. 治理 —— 权限、状态与回执
 
@@ -70,27 +70,29 @@
 
 管理预览、受理、异步执行与最终完成分别显示。F 保留首页图表、地图、材质和互动，在专属适配层使用演练参数。正式精修保留 S08-01–05、S09-01/02 已确认范围。路由全表 `air-quality-frontend:docs/ROUTES.md` · 页面需求 `air-quality-frontend:docs/PAGE_REQUIREMENTS.md`
 
-## 6. 联合冻结的八组目标契约（待实现）
+## 6. 联合冻结的八组接口契约
 
 以下均沿用 §2 的认证、CSRF、同源和拒绝规则。路径省略 `/api/v1/`。未标 `?` 的字段必填，只有列出 `null` 的字段接受空值。`Instant` 为带偏移 ISO 8601 字符串，`Date` 为 `YYYY-MM-DD`，`Version` 为规范父意图的 64 位小写十六进制版本，`Href` 为服务端生成的同源 `/api/v1/` 内相对地址。错误为 JSON `{code:string}`。客户端的能力提示、旧签名、F 样例均不能代替每次请求的后端复核。
 
 ### 6.1 普通观测跨页一致性（M03/M06，BG-009）
 
-`GET observations/query/` 沿用 §3 的选择器及 `page:{page_size:int,next_cursor:string|null}`。首批省略 `cursor`，后续原样回传，并保持原条件（包括是否显式 `as_of`）及页大小。后端在签名游标内部绑定主体、域、条件、同一评估锚点及整个**获权稳定结果投影**。版本覆盖可见成员、排序、修订、资格、选择范围及字段披露。`evaluated_at`、自然增长的 `age_seconds` 不参与比较。仅隐藏记录的增删改、等效授权续期都不得影响同一投影，真实到期使披露变化则按变化处理。
+`GET observations/query/` 沿用 §3 的选择器及 `page:{page_size:int,next_cursor:string|null}`。首批省略 `cursor`，后续原样回传，并保持原条件（包括是否显式 `as_of`）及页大小。后端签名绑定使用者、当前独立 Django Session（会话标识与账号代际）、域、条件、同一评估锚点及整个**获权稳定结果投影**。会话标识留在服务端，游标仅携带绑定摘要。版本覆盖可见成员、排序、修订、资格、选择范围及字段披露。`evaluated_at`、自然增长的 `age_seconds` 不参与比较。仅隐藏记录的增删改、等效授权续期都不得影响同一投影，真实到期使披露变化则按变化处理。
 
-完整投影可继续时 200。可见非末行更正、插删、部分撤权改变投影时 `409/page_changed`，前端清空该次所有已合页，在同会话和域内从首批重读。全失权走现行 `403/use_denied`。篡改、过期或与原条件不符的游标为 `400/invalid_cursor`。验收必须分别覆盖自然时间推进、纯隐藏更改、可见非末行及撤权，无权时清除旧内容。落地前只承诺单批，退回重新查询。
+完整投影可继续时 200。可见非末行更正、插删、部分撤权改变投影时 `409/page_changed`，前端清空该次所有已合页，在同会话和域内从首批重读。全失权走现行 `403/use_denied`。旧格式、跨独立会话、跨账号、跨域、过期、签名无效或与首批条件不符的游标为 `400/invalid_cursor`。若请求本身的产品或来源在该域不可读，按原权限错误处理。客户端丢弃旧页与游标，保留原合法条件并从第一页重读。首批重读若失权，清除旧内容并显示权限状态。页间复核按当前授权执行。验收覆盖同会话续页、新会话、跨账号、跨域、自然时间推进、纯隐藏更改、可见非末行及撤权。
 
 ### 6.2 图点下钻（M04/M05 → M06，BG-012）
 
-`POST analysis/statistics/`、`POST analysis/compare/` 在 `chart.points[]` 增 `drilldown?:{support:"observed"|"effective",bucket:{start:Instant,end:Instant,pos:int}}`。父结果的 `input_version:Version` 必填。同列 `pos` 从 0 计，须与父 `columns[].pos`、点的 `pos` 一致。服务端用该列实际时轴生成半开桶。exact 中有已报逻辑键的单点给 `observed`，桶精确到唯一时刻，不纳入相邻非整点记录（可用 `[at,min(at+1微秒,父窗末))`）。无记录的空槽没有入口。range 的最小/最大值给 `effective`，支撑区间为实际压缩桶 `[桶首,min(桶首+实际桶宽,父窗末))`，仅有缺口、无有效样本则省略。已有统计桶、热图保持各自的 `drilldown/observed_drilldown` 与 `local_hour` 语义。无权展示点或取证时省略相应入口。
+`POST analysis/statistics/`、`POST analysis/compare/` 在 `chart.points[]` 增 `drilldown?:{support:"observed"|"effective",bucket:{start:Instant,end:Instant,pos:int}}`。父结果的 `input_version:Version` 必填。同列 `pos` 从 0 计，须与父 `columns[].pos`、点的 `pos` 一致。服务端用该列实际时轴生成半开桶。exact 中有已报逻辑键的单点给 `observed`，桶精确到唯一时刻，不纳入相邻非整点记录（可用 `[at,min(at+1微秒,父窗末))`）。无记录的空槽没有入口。range 的最小/最大值给 `effective`，支撑区间为实际压缩桶 `[桶首,min(桶首+实际桶宽,父窗末))`，仅有缺口、无有效样本则省略。统计桶、月段、热图保留各自的 `drilldown/observed_drilldown`、`pos` 与 `local_hour` 语义。RS-07 要求服务端在签发响应时按父查询核定明细取证权，权不足时省略支撑描述（含 `whole_drilldown`、`paired_drilldown`）并保留合法汇总、统计桶、月段和热图。统计结果有记录且获明细权时可返回 `whole_drilldown:{support:"observed"}`，表示父窗整组已报明细。前端按已返回的支撑描述显示入口。`analysis/details/` 仍独立复核现权，撤权后按 403 处理。
 
 前端将**原规范父意图、父 `input_version`、该点原 `support,bucket`** 原样 POST `analysis/details/`，日期字符串不经 JS 毫秒精度重写。续批固定原版本与桶。缺描述只显示图和现有已标明的表格支撑。列号越界或桶越父窗 `400/invalid_request`。有效列号只返回该列支撑，前端按实际点击的点提交原列描述，父版过期 `409/input_changed` 回父页重算，用途撤回 403。验收需用同刻不同列、非整点邻近点、跨 DST 的两个瞬时、压缩尾桶及无报槽验证返回明细边界。
+
+**研究结果投影（RS-03）。** 浓度统计的 `anomalies.state` 为 `ok`、`zero_iqr` 或 `insufficient_samples`。仅 `ok` 给候选计数及四分位数，候选点与其取证入口按授权投影。候选代表 IQR 筛查结果，确认异常仍由既有质量治理流程处理。零 IQR 或样本不足的 `count` 为 `null`。`months[]` 以源地方月份分段，保留 `complete_month`、`all_received`、`all_effective`、`E/O/V` 和各桶结论。月份未获完整覆盖、缺报与无有效样本分别展示。站址期和标准系列通过获权目录及规范父查询隔离，每个结果保留自己的时窗、系列、分母与版本。不可比选择按 `422/incompatible_series` 或父结论处理，共同覆盖不足时维持服务端的空整期结论及适用的部分结论。
 
 ### 6.3 Pearson 配对（M05，BG-013）
 
 `POST analysis/statistics/`，`method="pearson"`。父 `P:int|null` 为完整同口径样本数，`pearson:number|null` 为按全体样本和现行门槛计算的系数。新增 `pearson_pairs?:{points:[{at:Instant,x:string,y:string}],shown:int,truncated:boolean}`，x/y 分别取父意图第 0/1 列有效规范十进制值，时刻唯一，按瞬时升序。点和系数在同一父版同一关系上对齐，条件均为 `expected_common AND paired`。两列都已获逐点展示权、P 已知才返回。P=0 时返回空数组、0、false，P 未知或权限不足时省略整个投影。P=29 或零方差时保持父结论，严禁从显示点另算一个系数。
 
-在现行查询/响应预算内优先完整返回，不固定截断在 1,000。若完整结果超出返回预算，返回能容纳的升序前缀，`shown=points.length`，`truncated=(shown<P)`，页面写明“按时刻升序，显示前 shown / P 对”以及全体样本系数。连父摘要也超预算走现行 `400/query_too_large`。已有 `paired_drilldown` 的 `paired` 谓词包括应到未知但双有效的槽，入口标为“配对明细”，不能标为“相关系数完整样本”。比较的 `paired_points` 继续表示比较差值。验收核相同父版、数值顺序、29/30、零方差、未知应到双有效、截断与未截断、无逐点权。未实现时展示真实系数和覆盖结论，散点交互保留 F 域。
+在现行查询/响应预算内优先完整返回，不固定截断在 1,000。若完整结果超出返回预算，返回能容纳的升序前缀，`shown=points.length`，`truncated=(shown<P)`，页面写明“按时刻升序，显示前 shown / P 对”以及全体样本系数。连父摘要也超预算走现行 `400/query_too_large`。获明细权时返回的 `paired_drilldown` 的 `paired` 谓词包括应到未知但双有效的槽，入口标为“配对明细”，不能标为“相关系数完整样本”。比较的 `paired_points` 继续表示比较差值。验收核相同父版、数值顺序、29/30、零方差、未知应到双有效、截断与未截断、无逐点权。未实现时展示真实系数和覆盖结论，散点交互保留 F 域。
 
 ### 6.4 获权站址目录发现、精确查询（M02/M06，BG-005/010）
 
@@ -145,6 +147,6 @@ BG-037 同步约束 M08 新命令的动作/理由。Job `pause/operator_pause`�
 
 **PASS（本轮静态）** 两端真实调用与 F 分支、数据类型、路由、handler、模型及既有断言已交叉核对。前端依据为 `air-quality-frontend:src/api/query.ts`、`air-quality-frontend:src/api/analysis.ts`、`air-quality-frontend:src/api/quality.ts`、`air-quality-frontend:src/api/collection.ts`、`air-quality-frontend:src/types/`、`air-quality-frontend:src/mocks/`、`air-quality-frontend:src/analysis/results.ts` 及 `air-quality-frontend:src/collection/useCollectionCommand.ts`。后端依据见 §2–4 各处理器，并核 `air-quality-platform:backend/observations/discovery.py`、`air-quality-platform:backend/observations/models.py`、`air-quality-platform:tests/test_s04_station.py`、`air-quality-platform:tests/test_s05_statistics.py`、`air-quality-platform:tests/test_s05_private.py`、`air-quality-platform:tests/test_s08_receipts_session.py`。
 
-本轮已在现行 OpenAPI 校正导出 1–2 组、收藏排序及返回形状、保存方案方法枚举。研究方法分支、治理/采集等复杂 DTO 的机器化精化由 BG-033/041 跟踪，现行客户端按 §3–4 区分返回类型。
+阶段 07 的 OpenAPI 将阶段 08 已实现的观测、研究和治理 DTO 与本轮授权裁剪及普通明细会话隔离结合。导出为 1–2 组，保存方案限 `statistics/compare/pearson`，收藏按创建时间及 ID 双降序，撤权时返回最小形状。两仓各自携带同字节 OpenAPI，接口路径仍为 `/api/v1/`。
 
-**NOT RUN（目标实装及正式联调）** 上述静态核对不能替代双会话撤权、PG 并发、Worker/Beat、同源宿主、实际 CSV 字节或正式授权源验收。前端阶段验收及本轮运行检查结果由 `air-quality-frontend:docs/BASELINE_REVIEW.md` 维护。
+阶段 07 前置专项的运行验收保存在共同父目录 `audit/07_FRONTEND_FREEZE.md` 与 `audit/06_COMPLETENESS_AUDIT.md`。生产宿主、真实来源授权、实际调度及其余延期专项分别验收。

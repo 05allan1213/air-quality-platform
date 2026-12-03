@@ -270,6 +270,8 @@ def build_relation(
     access = access or Access(ctx, spec, purpose, fields)
     rel = Relation(ctx, spec, access)
     if purpose == "analysis":
+        # Point projections and support links use the same parent-scope authorization
+        # as a subsequent details read, which checks that authorization again.
         rel.series = access.optionally([("display", LOCAL, REQUIRED | DERIVED)])
     rel.source_description = (
         purpose == "details"

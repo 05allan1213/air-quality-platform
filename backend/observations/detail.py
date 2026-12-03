@@ -33,6 +33,7 @@ KEYS = {
     "page_size",
 }
 QUALITIES = {"all", "valid", "suspect", "missing", "censored", "invalid", "disputed"}
+CURSOR_ROUTE = "detail.v3"
 
 
 def sequence(value, maximum, converter=str):
@@ -77,7 +78,7 @@ def validate_series(product, inds, window, report_kind, unit, standard):
 
 
 @transaction.atomic
-def read_detail(user_id, query):
+def read_detail(user_id, query, *, session_binding=None):
     values = params(query, KEYS)
     product_id = pk(values.get("product"))
     size = page_size(values)
@@ -130,7 +131,8 @@ def read_detail(user_id, query):
     else:
         raise Denied("invalid_request")
     binding = selection | {"page_size": size}
-    prior = decode_cursor(values.get("cursor"), "detail.v2", user_id, binding)
+    principal = [user_id, session_binding]
+    prior = decode_cursor(values.get("cursor"), CURSOR_ROUTE, principal, binding)
     if mode == "latest_valid":
         if prior:
             anchor = instant(prior["anchor"])
@@ -189,7 +191,7 @@ def read_detail(user_id, query):
         }
         if mode == "latest_valid":
             payload["anchor"] = anchor.isoformat()
-        cursor = encode_cursor("detail.v2", user_id, binding, payload)
+        cursor = encode_cursor(CURSOR_ROUTE, principal, binding, payload)
     ctx.finish()
     return dict(
         selection=selection,

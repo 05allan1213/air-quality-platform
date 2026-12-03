@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "城市空气质量监测数据分析平台 API",
-    "version": "v1-phase08",
-    "description": "Phase 08 后端同源接口契约。S07 标签和历史 V12 收据保持不变。GET 的正式域通常省略 scope，部分管理端显式接收 formal。F 用 synthetic。受保护操作使用 Django Session，变更操作还需当前 CSRF Cookie 与 X-CSRFToken。两类 Cookie 的 Secure 取 COOKIE_SECURE。sessionid 为 HttpOnly、SameSite=Lax，Session 有效期 8 小时。登录后重新获取 token。请求 JSON 上限 16 KiB。URL 保留末尾斜杠。"
+    "version": "v1-phase07-contract",
+    "description": "阶段 07 前端封版前置专项的同源接口契约。S07 标签和历史 V12 收据保持不变。GET 的正式域通常省略 scope，部分管理端显式接收 formal。F 用 synthetic。受保护操作使用 Django Session，变更操作还需当前 CSRF Cookie 与 X-CSRFToken。两类 Cookie 的 Secure 取 COOKIE_SECURE。sessionid 为 HttpOnly、SameSite=Lax，Session 有效期 8 小时。登录后重新获取 token。请求 JSON 上限 16 KiB。URL 保留末尾斜杠。"
   },
   "paths": {
     "/api/v1/auth/csrf/": {
@@ -1406,7 +1406,7 @@
       "get": {
         "operationId": "queryObservations",
         "summary": "通用精确窗明细或逐项最近有效值",
-        "description": "需要本人有效 Session，按产品、对象、期间及字段核对数据使用权。 window 使用 [start,end)，latest_valid 仅接可选 as_of。城市与站址数组使用逗号列表，每次一类。上限 5 对象、7 指标、30 天、3,600 候选格。各产品独立，D 读精确日报接口。值为十进制字符串，可空。 分页及顺序。默认 50，最多 100，筛选并鉴权后按稳定顺序分页。 按观测时刻及逻辑键倒序。 续页保持首批条件。可见投影改变返回 409/page_changed。",
+        "description": "需要本人有效 Session，按产品、对象、期间及字段核对数据使用权。 window 使用 [start,end)，latest_valid 仅接可选 as_of。城市与站址数组使用逗号列表，每次一类。上限 5 对象、7 指标、30 天、3,600 候选格。各产品独立，D 读精确日报接口。值为十进制字符串，可空。 分页及顺序。默认 50，最多 100，筛选并鉴权后按稳定顺序分页。 按观测时刻及逻辑键倒序。 续页保持首批条件。可见投影改变返回 409/page_changed。 普通明细游标绑定使用者、当前独立 Session 及其账号代际、数据域、原查询条件（含原 as_of 传法）与页长。旧格式、跨 Session、跨账号、跨域、过期或错条件的续页返回 400/invalid_cursor。清除已合并页，保留合法原条件并无游标重读。当前查询已失权时清除数据并按权限错误处理。",
         "security": [
           {
             "Session": []
@@ -1702,7 +1702,7 @@
       "post": {
         "operationId": "readStatistics",
         "summary": "单指标统计或双指标 Pearson",
-        "description": "需要本人有效 Session、CSRF 和研究所需的 retain_normalized、analyze、display 权利。按相同产品、方法和窗口计算，E/O/V/E-common/P 按后端分母，未知值保留 null。 普通选择至多 5 对象、7 指标、30 天和 3,600 候选格。单列月/季 366 天和 8,784 格。详情 CSV 可用 12,000 候选格，下载仍受行数与字节限制。 返回的 input_version 用于后续下钻。",
+        "description": "需要本人有效 Session、CSRF 和研究所需的 retain_normalized、analyze、display 权利。按相同产品、方法和窗口计算，E/O/V/E-common/P 按后端分母，未知值保留 null。 普通选择至多 5 对象、7 指标、30 天和 3,600 候选格。单列月/季 366 天和 8,784 格。详情 CSV 可用 12,000 候选格，下载仍受行数与字节限制。 返回的 input_version 用于后续下钻。 明细支撑对象仅在获对应证据读取权时返回。缺少支撑描述仍可获得获权汇总、统计桶、月段和热图。取证端点独立复核现权。 异常采用服务端 IQR 候选投影，候选不改变样本资格。月段按来源时区给出完整及缺报、缺有效标记。站址期和标准系列按父选择隔离，跨期/跨系列查询按独立获权窗口提交；不兼容选择返回 422/incompatible_series。",
         "security": [
           {
             "Session": [],
@@ -1784,7 +1784,7 @@
       "post": {
         "operationId": "compareObservations",
         "summary": "兼容对象的同窗比较",
-        "description": "需要本人有效 Session、CSRF 和研究所需的 retain_normalized、analyze、display 权利。按相同产品、方法和窗口计算，E/O/V/E-common/P 按后端分母，未知值保留 null。 普通选择至多 5 对象、7 指标、30 天和 3,600 候选格。单列月/季 366 天和 8,784 格。详情 CSV 可用 12,000 候选格，下载仍受行数与字节限制。 返回的 input_version 用于后续下钻。",
+        "description": "需要本人有效 Session、CSRF 和研究所需的 retain_normalized、analyze、display 权利。按相同产品、方法和窗口计算，E/O/V/E-common/P 按后端分母，未知值保留 null。 普通选择至多 5 对象、7 指标、30 天和 3,600 候选格。单列月/季 366 天和 8,784 格。详情 CSV 可用 12,000 候选格，下载仍受行数与字节限制。 返回的 input_version 用于后续下钻。 明细支撑对象仅在获对应证据读取权时返回。缺少支撑描述仍可获得获权汇总、统计桶、月段和热图。取证端点独立复核现权。",
         "security": [
           {
             "Session": [],
@@ -2694,7 +2694,7 @@
       "post": {
         "operationId": "createExportTicket",
         "summary": "按获准字段准备票据，不在此响应中返回文件。各选择使用对应研究版本。CSV 最多 10,000 行和 4 MiB。",
-        "description": "限定本人及同一正式或 F 域。其他主体的标识按当前路径的私有资源拒绝语义处理。 根据当前来源权及 Session 校验。",
+        "description": "限定本人及同一正式或 F 域。其他主体的标识按当前路径的私有资源拒绝语义处理。 根据当前来源权及 Session 校验。 同域 1–2 个不同的规范父组。fields 省略或空数组保留全部必备列。s05.csv.v2 按行记录生成方确定的 data_scope=formal|synthetic。",
         "security": [
           {
             "Session": [],
@@ -3036,7 +3036,7 @@
       "get": {
         "operationId": "downloadExport",
         "summary": "按现权下载 CSV",
-        "description": "限定本人及同一正式或 F 域。其他主体的标识按当前路径的私有资源拒绝语义处理。 额外核验当前保留、分析、展示及导出许可。票据会在源输入改变后拒绝。接收 application/json 或 */* 后，成功实际返回 text/csv; charset=utf-8。",
+        "description": "限定本人及同一正式或 F 域。其他主体的标识按当前路径的私有资源拒绝语义处理。 额外核验当前保留、分析、展示及导出许可。票据会在源输入改变后拒绝。接收 application/json 或 */* 后，成功实际返回 text/csv; charset=utf-8。 s05.csv.v2 在 group 后写入必备 data_scope。默认明细 24 列、汇总 25 列，至多 10,000 行、4 MiB。当前仍获权的旧 s05.csv.v1 票返回 409/method_changed。新票父输入改变返回 409/input_changed。受拒响应无附件。",
         "security": [
           {
             "Session": []
@@ -13327,10 +13327,12 @@
             "$ref": "#/components/schemas/ResearchConclusion"
           },
           "drilldown": {
-            "$ref": "#/components/schemas/ResearchSupport"
+            "$ref": "#/components/schemas/ResearchSupport",
+            "description": "仅获相应明细取证权时返回。保留该对象原样传入取证请求，服务端复核现权。"
           },
           "observed_drilldown": {
-            "$ref": "#/components/schemas/ResearchSupport"
+            "$ref": "#/components/schemas/ResearchSupport",
+            "description": "仅获相应明细取证权时返回。保留该对象原样传入取证请求，服务端复核现权。"
           },
           "mean": {
             "anyOf": [
@@ -13502,9 +13504,7 @@
           "outside_schedule",
           "denominator_state",
           "exclusions",
-          "conclusion",
-          "drilldown",
-          "observed_drilldown"
+          "conclusion"
         ],
         "additionalProperties": false
       },
@@ -13906,7 +13906,8 @@
             }
           },
           "paired_drilldown": {
-            "$ref": "#/components/schemas/ResearchSupport"
+            "$ref": "#/components/schemas/ResearchSupport",
+            "description": "仅获相应明细取证权时返回。保留该对象原样传入取证请求，服务端复核现权。"
           }
         },
         "required": [
@@ -13914,8 +13915,7 @@
           "P",
           "actual_pairs",
           "paired_ratio",
-          "expected_common_windows",
-          "paired_drilldown"
+          "expected_common_windows"
         ]
       },
       "StatisticsResult": {
@@ -14088,7 +14088,8 @@
                     },
                     "hour": {
                       "type": "integer",
-                      "minimum": 0
+                      "minimum": 0,
+                      "maximum": 23
                     },
                     "mean": {
                       "anyOf": [
@@ -14194,10 +14195,12 @@
                       "additionalProperties": false
                     },
                     "drilldown": {
-                      "$ref": "#/components/schemas/ResearchSupport"
+                      "$ref": "#/components/schemas/ResearchSupport",
+                      "description": "仅获相应明细取证权时返回。保留该对象原样传入取证请求，服务端复核现权。"
                     },
                     "observed_drilldown": {
-                      "$ref": "#/components/schemas/ResearchSupport"
+                      "$ref": "#/components/schemas/ResearchSupport",
+                      "description": "仅获相应明细取证权时返回。保留该对象原样传入取证请求，服务端复核现权。"
                     }
                   },
                   "required": [
@@ -14211,9 +14214,7 @@
                     "valid_ratio",
                     "outside_schedule",
                     "denominator_state",
-                    "exclusions",
-                    "drilldown",
-                    "observed_drilldown"
+                    "exclusions"
                   ],
                   "additionalProperties": false
                 }
@@ -14223,6 +14224,19 @@
                 "items": {
                   "$ref": "#/components/schemas/ResearchBucket"
                 }
+              },
+              "whole_drilldown": {
+                "type": "object",
+                "description": "整个父窗口的已报明细入口。仅当前查询有记录且拥有相应明细权时返回。",
+                "properties": {
+                  "support": {
+                    "const": "observed"
+                  }
+                },
+                "required": [
+                  "support"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [

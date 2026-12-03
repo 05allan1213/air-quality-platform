@@ -185,9 +185,10 @@ def paired_summary(relation, series):
         "actual_pairs": pair["actual_pairs"],
         "paired_ratio": ratio(pair["paired"], expected),
         "expected_common_windows": [bounds(*w) for w in common],
-        "paired_drilldown": support(spec.start, spec.end, "paired"),
         "conclusion": {"state": state},
     }
+    if series:
+        result["paired_drilldown"] = support(spec.start, spec.end, "paired")
     if spec.method == "pearson":
         coefficient = None
         if state in {"sufficient", "partial_coverage"}:
@@ -252,7 +253,7 @@ def bucket_bounds(bucket, spec, zone, grain):
     return max(spec.start, start), min(spec.end, end)
 
 
-def statistics_buckets(relation, grain):
+def statistics_buckets(relation, grain, *, disclose_details):
     spec, zone = relation.spec, ZoneInfo(relation.product.source_timezone)
     bucket_expression = {
         # A repeated local hour has two distinct UTC observation labels.
@@ -319,9 +320,12 @@ def statistics_buckets(relation, grain):
             end=end,
             **coverage,
             conclusion={"state": state},
-            drilldown=support(start, end, "effective", pos=pos),
-            observed_drilldown=support(start, end, "observed", pos=pos),
         )
+        if disclose_details:
+            result.update(
+                drilldown=support(start, end, "effective", pos=pos),
+                observed_drilldown=support(start, end, "observed", pos=pos),
+            )
         if spec.indicators[pos % len(spec.indicators)] != "AQI":
             result.update(
                 mean=row["mean"],
@@ -362,7 +366,7 @@ def distribution(relation):
     ]
 
 
-def heatmap(relation):
+def heatmap(relation, *, disclose_details):
     rows = relation.query(
         f""", local_slots AS (
         SELECT *, at AT TIME ZONE %s AS local_at FROM slots
@@ -404,16 +408,13 @@ def heatmap(relation):
         )
         for hour in range(24):
             row = indexed.get((month, hour), empty)
-            cells.append(
-                dict(
-                    month=month,
-                    hour=hour,
-                    mean=row["mean"],
-                    **window_coverage(row, known),
+            cell = dict(month=month, hour=hour, mean=row["mean"], **window_coverage(row, known))
+            if disclose_details:
+                cell.update(
                     drilldown=support(start, end, "effective", local_hour=hour),
                     observed_drilldown=support(start, end, "observed", local_hour=hour),
                 )
-            )
+            cells.append(cell)
         month = add_months(label, 1).date()
     return cells
 
@@ -507,12 +508,14 @@ def summarize(relation, *, series):
     if spec.method in {"compare", "pearson"}:
         result.update(paired_summary(relation, series))
         if spec.method == "compare":
-            result["buckets"] = statistics_buckets(relation, spec.grain)
+            result["buckets"] = statistics_buckets(relation, spec.grain, disclose_details=series)
     else:
+        if series and result["state"] == "ok":
+            result["whole_drilldown"] = {"support": "observed"}
         column = columns[0]
         state = conclusion_state(column["E"], column["V"], relation.profiles[0]["full"])
         result["conclusion"] = {"state": state}
-        result["buckets"] = statistics_buckets(relation, spec.grain)
+        result["buckets"] = statistics_buckets(relation, spec.grain, disclose_details=series)
         if spec.indicators[0] != "AQI":
             column_stats = relation.query(f"SELECT avg(value) AS mean FROM slots WHERE {SAMPLES}")[
                 0
@@ -524,11 +527,11 @@ def summarize(relation, *, series):
                 anomalies=anomalies(relation, column, series),
             )
             if spec.grain in {"month", "season"}:
-                result["heatmap"] = heatmap(relation)
+                result["heatmap"] = heatmap(relation, disclose_details=series)
                 result["months"] = (
                     result["buckets"]
                     if spec.grain == "month"
-                    else statistics_buckets(relation, "month")
+                    else statistics_buckets(relation, "month", disclose_details=series)
                 )
     if series:
         result["chart"] = chart(relation)

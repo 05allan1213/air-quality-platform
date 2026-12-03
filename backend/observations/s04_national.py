@@ -6,7 +6,6 @@ from itertools import pairwise
 from zoneinfo import ZoneInfo
 
 from accounts.research_session import SessionCheck
-from accounts.session_generation import SESSION_GENERATION
 from collection.models import WorkWindow
 from django.core.exceptions import EmptyResultSet
 from django.db import connection, transaction
@@ -28,6 +27,7 @@ from .policy import Denied, Scope
 from .queries import pk
 from .s04_city import HOURLY_WINDOWS, _on_source_hour, city_navigation
 from .s04_http import (
+    cursor_session_binding,
     decode_cursor,
     encode_cursor,
     fingerprint,
@@ -693,7 +693,7 @@ def read_national(user_id, query, request=None):
     if request is not None:
         with transaction.atomic():
             SessionCheck(request)
-        session_binding = [request.session.session_key, request.session.get(SESSION_GENERATION, 0)]
+        session_binding = cursor_session_binding(request)
     with transaction.atomic():
         with connection.cursor() as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")

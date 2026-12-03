@@ -4,6 +4,7 @@ import hashlib
 import json
 from datetime import datetime
 
+from accounts.session_generation import SESSION_GENERATION
 from django.core import signing
 from django.core.serializers.json import DjangoJSONEncoder
 from django.views.decorators.cache import never_cache
@@ -83,16 +84,29 @@ def decode_cursor(token, route, user, conditions):
         raise Denied("invalid_cursor") from None
 
 
-def read_view(service):
+def cursor_session_binding(request):
+    # This value stays server-side; only the fingerprint goes into the cursor.
+    key = request.session.session_key
+    if not key:
+        raise Denied("not_authenticated")
+    return [key, request.session.get(SESSION_GENERATION, 0)]
+
+
+def read_view(service, *, session_bound=False):
     @never_cache
     @api_view(["GET"])
     def view(request, **kwargs):
         try:
+            if session_bound:
+                kwargs["session_binding"] = cursor_session_binding(request)
             return Response(service(request.user.pk, request.query_params, **kwargs))
         except Denied as exc:
-            status = {"use_denied": 403, "permission_denied": 403, "page_changed": 409}.get(
-                exc.code, 400
-            )
+            status = {
+                "not_authenticated": 403,
+                "use_denied": 403,
+                "permission_denied": 403,
+                "page_changed": 409,
+            }.get(exc.code, 400)
             return Response({"code": exc.code}, status=status)
 
     return view
