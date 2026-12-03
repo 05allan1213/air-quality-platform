@@ -175,6 +175,7 @@ SELECT ((w.target_end - interval '1 microsecond') AT TIME ZONE 'Asia/Shanghai'):
        avg(extract(epoch FROM r.started_at - r.scheduled_for))
 FROM collection_run r JOIN collection_workwindow w ON w.id = r.window_id
 WHERE w.product_id = %s AND r.status IN ('finished','failed','paused','expired','coalesced')
+  AND (%s::bigint IS NULL OR r.job_id = %s)
 GROUP BY day ORDER BY day
 """
 
@@ -206,9 +207,9 @@ def compare_coverage(product, data, indicator=""):
         assert bucket["source_publication_delay"] is None
 
 
-def compare_attempts(product, data):
+def compare_attempts(product, data, job_id=None):
     with observe_db() as db, db.cursor() as sql:
-        sql.execute(TERMINAL_SQL, [product])
+        sql.execute(TERMINAL_SQL, [product, job_id, job_id])
         expected = {row[0].isoformat(): tuple(row[1:]) for row in sql.fetchall()}
     for bucket in data["buckets"]:
         row = expected.get(bucket["date"], (0, 0, 0, None, 0, None, 0, 0, None))
@@ -344,6 +345,128 @@ def test_trend_and_ledger_filter_the_frozen_job_indicator(django_user_model, set
             route = ADMIN + path + "/"
             assert [r["id"] for r in success(web.get(route, params=inside))["results"]] == [key]
             assert success(web.get(route, params=outside))["results"] == []
+
+
+def test_trend_and_ledger_keep_authorized_cells_from_historical_site_epoch(
+    django_user_model, settings, monkeypatch
+):
+    from collection.registration import install
+    from observations.models import City, SiteEpoch
+
+    from tests.collection.test_cnemc_jobs import manifest, submit
+
+    settings.CNEMC_FIXTURE_HTTP = True
+    operator = account(django_user_model, "historical-site-epoch", superuser=True)
+    config = manifest("station-city-hour")
+    config["jobs"][0].update(
+        executor=operator.pk,
+        selection={"mode": "all"},
+        expected={"F-01": ["AQI"]},
+        roster_basis="F",
+    )
+    job = Job.objects.get(pk=install(operator.pk, config)["jobs"][0])
+    monkeypatch.setattr(services, "publish", lambda _: None)
+    services.change_job(operator.pk, job.pk, "resume")
+    at = clock().replace(minute=0, second=0, microsecond=0)
+    run = submit(job, operator, at=at)
+    old = SiteEpoch.objects.get(station__stationidentifier__code="F-01")
+    assert run.window.expected == {
+        f"{old.pk}/{at.isoformat()}/AQI": ["F-01", at.isoformat(), "AQI"]
+    }
+    # The hour started at this site. Its next epoch belongs to a different city.
+    cutoff = at + timedelta(minutes=30)
+    old.active_period = TimestamptzRange(old.active_period.lower, cutoff)
+    old.save(update_fields=["active_period"])
+    other = City.objects.create(source=job.product.source, name="new F city", geography="other")
+    SiteEpoch.objects.create(
+        station=old.station,
+        city=other,
+        active_period=TimestamptzRange(cutoff, None),
+        name="new F site",
+        location_evidence="F",
+        certainty="confirmed",
+    )
+    day = at.astimezone(ZoneInfo(job.product.source_timezone)).date()
+    query = {
+        "scope": "synthetic",
+        "product": job.product_id,
+        "job": job.pk,
+        "start": day.isoformat(),
+        "end": (day + timedelta(days=1)).isoformat(),
+    }
+    with loopback(operator) as (web, _):
+
+        def rows(path, filters):
+            return [
+                r["id"] for r in success(web.get(ADMIN + path + "/", params=filters))["results"]
+            ]
+
+        all_cells = success(web.get(TRENDS, params=query))["buckets"][0]
+        assert all_cells["window_count"] == all_cells["coverage"]["E"] == 1
+        inside = query | {"object_code": "F-01", "indicator": "AQI"}
+        for filters, expected in ((inside, 1), (inside | {"indicator": "O3"}, 0)):
+            bucket = success(web.get(TRENDS, params=filters))["buckets"][0]
+            assert (bucket["window_count"], bucket["coverage"]["E"]) == (1, expected)
+            assert rows("collection-windows", filters) == [run.window_id]
+            assert rows("collection-runs", filters) == [str(run.pk)]
+        broad = job.product.usegrant_set.get(operation="review", indicator="*")
+        only = grant(
+            operator,
+            job.product,
+            "review",
+            geography=job.city.geography,
+            object_code="F-01",
+            indicator="AQI",
+        )
+        revoke_grant(operator.pk, broad.pk, "F limit review to original site and field")
+        partial = success(web.get(TRENDS, params=inside))["buckets"][0]
+        assert partial["partially_authorized_windows"] == partial["coverage"]["E"] == 1
+        assert rows("collection-windows", inside) == [run.window_id]
+        assert rows("collection-runs", inside) == []
+        revoke_grant(operator.pk, only.pk, "F end review")
+        denied = web.get(TRENDS, params=inside)
+        assert denied.status_code == 403 and denied.json() == {"code": "use_denied"}
+        assert rows("collection-windows", inside) == rows("collection-runs", inside) == []
+
+
+def test_shared_window_counts_only_selected_job_attempts(django_user_model, monkeypatch, settings):
+    operator = account(django_user_model, "shared-job-trend", superuser=True)
+    job, (first, *_) = seed_windows(operator, monkeypatch, settings)
+    other = Job.objects.create(
+        product=job.product,
+        city=job.city,
+        executor=operator,
+        profile=job.profile,
+        enabled=True,
+        expected_codes=job.expected_codes,
+        roster_basis=job.roster_basis,
+    )
+    # This job's only request joins the completed window without starting a fetch.
+    shared = services.submit(operator.pk, request(other, target=first.window.target_start))
+    assert shared.window_id == first.window_id and shared.status == "coalesced"
+    query = {"scope": "synthetic", "product": job.product_id, **BOUNDS}
+    with loopback(operator) as (web, _):
+        for selected in (None, job, other):
+            filters = query | ({"job": selected.pk} if selected else {})
+            trend = success(web.get(TRENDS, params=filters))
+            compare_attempts(job.product_id, trend, selected.pk if selected else None)
+            if selected == other:
+                rows = success(web.get(ADMIN + "collection-runs/", params=filters))["results"]
+                assert [r["id"] for r in rows] == [str(shared.pk)]
+                bucket = trend["buckets"][0]
+                assert (
+                    bucket["window_count"]
+                    == bucket["first_observation_window_rate"]["numerator"]
+                    == 1
+                )
+                assert bucket["window_results"] == {"new": 1}
+                assert tuple(bucket["coverage"][f] for f in ("E", "O", "V")) == (7, 7, 7)
+                assert bucket["terminal_attempt_states"] == {"coalesced": 1}
+                assert bucket["response_attempt_rate"] == {
+                    "numerator": 0,
+                    "denominator": 1,
+                    "ratio": 0,
+                }
 
 
 def page_request(web, link, **params):

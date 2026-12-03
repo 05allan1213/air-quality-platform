@@ -142,9 +142,12 @@ def test_favorite_http_owner_domains_pagination_and_preference(setup, loopback):
             )
             assert created.status_code == 201, created.json()
         assert a.get(FAVORITES).json()["results"] == []
+        # Force the timestamp tie so paging must fall back to the stable ID.
+        assert Favorite.objects.filter(owner=owner).update(created_at=START) == 3
         page_args = {"scope": "synthetic", "page_size": 1}
         page = a.get(FAVORITES, params=page_args).json()
         rows, cursor = page["results"], page["page"]["next_cursor"]
+        first_cursor = cursor
         assert b.get(FAVORITES, params=page_args | {"cursor": cursor}).json() == {
             "code": "invalid_cursor"
         }
@@ -162,6 +165,11 @@ def test_favorite_http_owner_domains_pagination_and_preference(setup, loopback):
                 "SELECT owner_id, preferred_product_id FROM accounts_favorite WHERE city_id=%s ORDER BY owner_id",
                 (city.pk,),
             ).fetchall() == [(owner.pk, alternative.pk), (other.pk, product.pk)]
+        assert (
+            a.delete(f"{FAVORITES}{rows[0]['id']}/" + SYNTHETIC, headers=a_token).status_code == 204
+        )
+        stale = a.get(FAVORITES, params=page_args | {"cursor": first_cursor})
+        assert stale.status_code == 409 and stale.json() == {"code": "page_changed"}
         assert a.delete(path_ + SYNTHETIC, headers=a_token).status_code == 204
         assert b.get(f"{FAVORITES}{b_intent}/" + SYNTHETIC).status_code == 200
 

@@ -5124,7 +5124,7 @@
       "get": {
         "operationId": "readOperationsTrend",
         "summary": "查看有界跨窗趋势",
-        "description": "需要 accounts.diagnose_operations 及 observations.review_observation。按源地方日查询半开日期区间，最多 30 日和 1,440 个获准候选窗。未知发布时间保持 null。 仅返回获权日期的桶。获权空日的窗口数为零，整个区间不可见时返回 403/use_denied。",
+        "description": "需要 accounts.diagnose_operations 及 observations.review_observation。按源地方日查询半开日期区间，最多 30 日和 1,440 个获准候选窗。未知发布时间保持 null。仅返回获权日期的桶。获权空日的窗口数为零，整个区间不可见时返回 403/use_denied。传 job 时，窗口和覆盖按关联业务窗各计一次，终态、响应率及耗时只计该 Job 在完整可见窗口中的终态尝试。",
         "security": [
           {
             "Session": []

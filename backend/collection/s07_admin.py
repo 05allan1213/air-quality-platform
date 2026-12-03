@@ -128,16 +128,16 @@ def review_window(window, job, grants, now, values):
     code, indicator = values.get("object_code"), values.get("indicator")
     if indicator is not None and indicator not in INDICATORS[window.product.shape]:
         raise Denied()
-    authorization = window_permission(window, job, grants, now, code, indicator)
-    _, _, allowed_indicators = authorization
+    authorization = window_permission(window, job, grants, now, code, indicator, match_object=True)
+    _, allowed_cells, allowed_indicators = authorization
     if (
         indicator is not None
         and allowed_indicators is not None
         and indicator not in allowed_indicators
     ):
         raise Denied()
-    # The frozen processing selection can include cells outside the independent E roster.
-    if code is not None:
+    # Managed windows already matched their authorized historical projection.
+    if code is not None and allowed_cells is None:
         scope = None
         if mode := window.selection.get("mode"):
             if mode == "include":
@@ -278,8 +278,7 @@ def list_activity(request, kind):
     span = days(values)
     window_id = pk(values["window"]) if "window" in values else None
     pk(values.get("product"))
-    if "job" in values:
-        pk(values["job"])
+    selected_job_id = pk(values["job"]) if "job" in values else None
     with request_transaction():
         principal(request.user.pk)
         try:
@@ -307,7 +306,7 @@ def list_activity(request, kind):
             run = row if kind == "runs" else None
             window = run.window if run else row
             window.product = product
-            job = jobs.get(run.job_id if run else window.first_job)
+            job = jobs.get(run.job_id if run else selected_job_id or window.first_job)
             try:
                 authorization = review_window(window, job, grants, auth.now, values)
             except Denied as error:
@@ -356,8 +355,8 @@ def list_activity(request, kind):
 
         if kind == "runs":
             rows = Run.objects.filter(window_id__in=windows.values("pk")).select_related("window")
-            if "job" in values:
-                rows = rows.filter(job_id=pk(values["job"]))
+            if selected_job_id is not None:
+                rows = rows.filter(job_id=selected_job_id)
         else:
             rows = windows
         result = projection_page(route, request, values, rows, project)
@@ -382,10 +381,12 @@ def ratio(num, den):
     return {"numerator": num, "denominator": den, "ratio": num / den if den else None}
 
 
-def terminal_attempts(window_ids):
+def terminal_attempts(window_ids, job_id):
     rows = Run.objects.filter(window_id__in=window_ids, status__in=TERMINAL).exclude(
         request_state="disposed"
     )
+    if job_id is not None:
+        rows = rows.filter(job_id=job_id)
     queue_valid = Q(started_at__gte=F("created_at"))
     execution_valid = Q(finished_at__gte=F("started_at"))
     scheduled = Q(scheduled_for__isnull=False)
@@ -418,7 +419,7 @@ def terminal_attempts(window_ids):
     }
 
 
-def bucket(day, windows):
+def bucket(day, windows, job_id):
     totals = Counter()
     states = Counter()
     full_windows = []
@@ -452,7 +453,7 @@ def bucket(day, windows):
         ),
         # The collection ledger records fetch time. It does not record trusted publication time.
         "source_publication_delay": None,
-        **terminal_attempts(full_windows),
+        **terminal_attempts(full_windows, job_id),
     }
 
 
@@ -591,7 +592,10 @@ def trends(request):
         visible_days = buckets.keys() | set(empty_days)
         if not visible_days:
             raise Denied()
-        rendered = [bucket(day, buckets.get(day, ())) for day in dates if day in visible_days]
+        job_id = selected_job.pk if selected_job else None
+        rendered = [
+            bucket(day, buckets.get(day, ()), job_id) for day in dates if day in visible_days
+        ]
         now = auth.finish(())
         for window, job, before in checked:
             if before != review_window(window, job, grants, now, values):

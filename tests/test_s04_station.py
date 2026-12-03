@@ -1,7 +1,7 @@
 """Station windows against PostgreSQL with S02-validated F data."""
 
 import secrets
-from datetime import timedelta
+from datetime import date, timedelta
 from functools import partial
 
 import httpx
@@ -208,6 +208,34 @@ def test_directory_requires_catalog_and_keeps_identity_across_relocation(operato
     assert retain_catalog.revoked_at is None
     empty = reader.get(route, NS | {"product": regional.pk, "site_epoch": successor.pk}).json()
     assert empty["state"] == "no_data" and empty["identity"]["period_end"] is None
+
+
+def test_directory_implicit_at_is_frozen_across_pages(operator, django_user_model):
+    from s05_http import loopback
+
+    reader = django_user_model.objects.create_user("s04-directory-clock", password="s05-test-only")
+    product = create_product("s04-directory-clock")
+    a, b = (create_site(product, code=code) for code in ("clock-A", "clock-B"))
+    for site in (a, b):
+        active = TimestamptzRange(START, None)
+        StationIdentifier.objects.filter(station=site.station).update(active_period=active)
+        SiteEpoch.objects.filter(pk=site.pk).update(active_period=active, city=a.city)
+    for use in ("display", "retain_normalized"):
+        allow(operator, product, use, fields=["catalog"], data_until=date.max)
+    route = f"/api/v1/cities/{a.city_id}/stations/"
+    with loopback(reader) as (web, _):
+        query = NS | {"product": product.pk, "page_size": 1}
+        for filters in (query, query | {"at": BOUNDARY.isoformat()}):
+            first = web.get(route, params=filters)
+            assert first.status_code == 200 and first.json()["results"][0]["site_epoch"] == a.pk
+            page = first.json()
+            after = filters | {"cursor": page["page"]["next_cursor"]}
+            second = web.get(route, params=after)
+            assert second.status_code == 200 and second.json()["at"] == page["at"]
+            assert [r["site_epoch"] for r in second.json()["results"]] == [b.pk]
+            assert second.json()["page"]["next_cursor"] is None
+            changed = web.get(route, params=after | {"at": START.isoformat()})
+            assert changed.status_code == 400 and changed.json() == {"code": "invalid_cursor"}
 
 
 def test_epoch_choices_disclose_catalog_at_the_represented_instant(operator, reader):

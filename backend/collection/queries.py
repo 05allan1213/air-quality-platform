@@ -224,7 +224,30 @@ def catalogue_scopes(product, entries):
     return result
 
 
-def project_window(window, job, grant_rows, now, requested_code, indicator):
+def selection_covers_code(window, job, code, indicator, readable):
+    """The all-selector also covers authorized directory cells outside the E roster."""
+    fields = (indicator,) if indicator else INDICATORS[window.product.shape]
+    zone = ZoneInfo(window.product.source_timezone)
+    at = window.target_start
+    while at < window.target_end:
+        try:
+            _, geography, _ = cnemc_jobs.resolved(job, [code], at)[code]
+        except Denied as exc:
+            if exc.code != "identity_unresolved":
+                raise
+        else:
+            day = at.astimezone(zone).date()
+            for field in fields:
+                try:
+                    readable(Scope(geography, code, field, day, day + timedelta(days=1)))
+                except Denied:
+                    continue
+                return True
+        at += cnemc_jobs.HOUR
+    return False
+
+
+def project_window(window, job, grant_rows, now, requested_code, indicator, *, match_object):
     """Authorize the frozen projection and return only individually readable cells."""
     selection = window.selection
     objects = selection.get("objects", {})
@@ -287,13 +310,25 @@ def project_window(window, job, grant_rows, now, requested_code, indicator):
             raise Denied()
     elif requested_code and mode == "include" and not indicators:
         raise Denied()
+    elif (
+        match_object
+        and requested_code
+        and mode == "all"
+        and not any(
+            scope.object_code == requested_code
+            and (indicator is None or scope.indicator == indicator)
+            for scope in scopes.values()
+        )
+        and not selection_covers_code(window, job, requested_code, indicator, readable)
+    ):
+        raise Denied()
     return full, allowed, indicators
 
 
-def window_permission(window, job, grants, now, code=None, indicator=None):
+def window_permission(window, job, grants, now, code=None, indicator=None, *, match_object=False):
     """Use the same evidence authorization for a window and every aggregate of it."""
     if cnemc_jobs.managed(job):
-        return project_window(window, job, grants, now, code, indicator)
+        return project_window(window, job, grants, now, code, indicator, match_object=match_object)
     try:
         for op in ("review", "retain_normalized"):
             selected_use(job, window.target_start, window.target_end, op, LEDGER, now, grants)
