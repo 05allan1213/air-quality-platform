@@ -187,7 +187,7 @@ def paired_summary(relation, series):
         "expected_common_windows": [bounds(*w) for w in common],
         "conclusion": {"state": state},
     }
-    if series:
+    if series and pair["actual_pairs"]:
         result["paired_drilldown"] = support(spec.start, spec.end, "paired")
     if spec.method == "pearson":
         coefficient = None

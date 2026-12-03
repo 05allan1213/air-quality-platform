@@ -107,6 +107,11 @@ def write_receipt(path, result):
 
 
 def profile(seed, evidence):
+    from datetime import datetime, timedelta
+
+    from observations.normalization import STANDARD_2012
+    from observations.s04_national import fixture_hourly_shares
+
     require(seed["origin"] == "F" and len(seed["cities"]) == 51, "national_profile_scope")
     params = {"product": seed["products"]["L"], "scope": "synthetic", "at": seed["snapshot_at"]}
     home = {**params, "home": 1, "page_size": 25, "map_limit": 400, "standard_series": "HJ633-2012"}
@@ -120,6 +125,21 @@ def profile(seed, evidence):
     ):
         result = diagnostic(web, conditions, rows)
         write_receipt(evidence / f"national-{case}.json", result)
+
+    at = datetime.fromisoformat(seed["snapshot_at"])
+    hour = timedelta(hours=1)
+    shares = fixture_hourly_shares(
+        seed["accounts"]["reader"]["id"],
+        seed["products"]["L"],
+        at - hour,
+        at + 2 * hour,
+        standard=STANDARD_2012,
+    )
+    require(
+        [(r["good"], r["comparable"]) for r in shares] == [(0, 0), (23, 51), (0, 0)],
+        "national_hourly_fixture_share",
+    )
+    write_receipt(evidence / "national-hours.json", {"origin": "F", "hours": shares})
 
     # Five authenticated sessions share one Gunicorn 1w/8t process. Each wave
     # measures the complete HTTP response before parsing and verifying its rows.

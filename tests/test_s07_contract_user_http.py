@@ -337,6 +337,39 @@ def test_compare_f_sample(django_user_model, http_witness):
         ]
 
 
+def test_research_request_method_constraints_match_http(django_user_model):
+    from s07_contract import schema_errors, validate_schema
+    from test_s05_selection import parent
+
+    reader = user_model(django_user_model, "method-reader")
+    curator = django_user_model.objects.create_superuser("method-curator")
+    p = product("method-constraint", "C")
+    a, b = city(p), city(p, "002")
+    authorize(curator, p)
+    ingest(curator, p, [candidate(p), candidate(p, "002")])
+    detail_schema = {"$ref": "#/components/schemas/DetailIntent"}
+    export_schema = {"$ref": "#/components/schemas/ExportIntent"}
+    with loopback(reader) as (web, _):
+        direct = parent(p, [a], hours=1)
+        version = check_response(web.post(DETAILS, json=direct), DETAILS, 200)["input_version"]
+        pinned = direct | {"input_version": version}
+        query = parent(p, [a, b], method="compare", hours=1)
+        report = check_response(web.post(COMPARE, json=query), COMPARE, 200)
+        group = query | {"input_version": report["input_version"]}
+        paired = group | report["paired_drilldown"]
+        validate_schema(paired, detail_schema)
+        validate_schema(pinned, detail_schema)
+        validate_schema({"kind": "detail", "groups": [pinned]}, export_schema)
+        validate_schema({"kind": "aggregate", "groups": [group]}, export_schema)
+        for endpoint, schema, body in [
+            (DETAILS, detail_schema, pinned | {"support": "paired"}),
+            (DETAILS, detail_schema, paired | {"bucket": paired["bucket"] | {"pos": 0}}),
+            (EXPORTS, export_schema, {"kind": "aggregate", "groups": [group, pinned]}),
+        ]:
+            check_response(web.post(endpoint, json=body), endpoint, 400, code="invalid_request")
+            assert schema_errors(body, schema)
+
+
 def test_research_projection_contract_with_and_without_detail_rights(django_user_model):
     from test_s05_selection import parent
 

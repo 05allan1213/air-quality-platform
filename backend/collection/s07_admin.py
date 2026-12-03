@@ -8,7 +8,14 @@ from zoneinfo import ZoneInfo
 from accounts.research_session import request_transaction
 from django.db.models import Avg, Count, Exists, F, OuterRef, Q, Subquery
 from observations.catalog import resolve
-from observations.models import Product, Receipt, Source, UseGrant
+from observations.models import (
+    CityIdentifier,
+    Product,
+    Receipt,
+    Source,
+    StationIdentifier,
+    UseGrant,
+)
 from observations.normalization import INDICATORS
 from observations.policy import Denied, Scope, actor, applicable
 from observations.quality_governance import product_lock
@@ -123,22 +130,28 @@ def review_window(window, job, grants, now, values):
         raise Denied()
     authorization = window_permission(window, job, grants, now, code, indicator)
     _, _, allowed_indicators = authorization
-    # A filtered query must not disclose that a different object has collection activity.
+    if (
+        indicator is not None
+        and allowed_indicators is not None
+        and indicator not in allowed_indicators
+    ):
+        raise Denied()
+    # The frozen processing selection can include cells outside the independent E roster.
     if code is not None:
         scope = None
-        if window.expected is not None:
-            if not any(
-                row[0] == code and (indicator is None or row[2] == indicator)
-                for row in window.expected.values()
-            ):
-                raise Denied()
-        elif cnemc_mode := window.selection.get("mode"):
-            if cnemc_mode == "include":
+        if mode := window.selection.get("mode"):
+            if mode == "include":
                 selected = window.selection.get("objects", {}).get(code, ())
                 if not selected or indicator is not None and indicator not in selected:
                     raise Denied()
             else:
                 scope = True
+        elif window.expected is not None:
+            if not any(
+                row[0] == code and (indicator is None or row[2] == indicator)
+                for row in window.expected.values()
+            ):
+                raise Denied()
         elif job.expected_codes is not None:
             if code not in job.expected_codes:
                 raise Denied()
@@ -443,32 +456,74 @@ def bucket(day, windows):
     }
 
 
-def permitted_days(product, values, start, end, grants, now):
-    """Keep an empty response distinguishable from access to a hidden product."""
+def day_identities(product, day, code, job):
+    """Codes whose directory identity and city/epoch overlap this source-local day."""
     zone = ZoneInfo(product.source_timezone)
+    period = tuple(datetime.combine(d, time.min, zone) for d in (day, day + DAY))
+    common = {"kind": "code", "source_id": product.source_id, "active_period__overlap": period}
+    if code is not None:
+        common["code"] = code
+    if job is not None:
+        if job.selection.get("mode") == "include":
+            common["code__in"] = list(job.selection["objects"])
+        elif not job.selection and job.expected_codes is not None:
+            common["code__in"] = job.expected_codes
+    if product.level == "city":
+        city = "city"
+        query = CityIdentifier.objects.all()
+        identity = Q()
+    else:
+        city = "station__siteepoch__city"
+        query = StationIdentifier.objects.all()
+        # Pairwise overlap of the three half-open intervals proves a common instant.
+        identity = Q(
+            station__source_id=product.source_id,
+            station__siteepoch__active_period__overlap=period,
+            active_period__overlap=F("station__siteepoch__active_period"),
+        )
+    common[city + "__source_id"] = product.source_id
+    if job is not None and job.city_id is not None:
+        common[city + "_id"] = job.city_id
+    rows = query.filter(identity, **common)
+    return rows.values_list("code", city + "__geography").distinct().iterator(chunk_size=100)
+
+
+def permitted_empty_day(product, values, day, grants, now, job=None):
     code, indicator = values.get("object_code"), values.get("indicator")
-    for offset in range((end - start).days):
-        day = start + offset * DAY
-        for grant in grants:
-            if grant.operation != "review" or grant.effect != "allow":
+    fields = INDICATORS[product.shape]
+    if indicator is not None:
+        if indicator not in fields:
+            return False
+        fields = (indicator,)
+
+    def readable(geography, object_code, field):
+        span = Scope(geography, object_code, field, day, day + DAY)
+        try:
+            for operation in ("review", "retain_normalized"):
+                applicable(product, operation, span, LEDGER, now, grants)
+        except Denied:
+            return False
+        return True
+
+    if job is None and code is None and readable("*", "*", indicator or "*"):
+        return True
+    objects = (
+        job.selection.get("objects") if job and job.selection.get("mode") == "include" else None
+    )
+    for object_code, geography in day_identities(product, day, code, job):
+        for field in fields:
+            if objects is not None and field not in objects.get(object_code, ()):
                 continue
-            object_code = code or grant.object_code
-            field = indicator or grant.indicator
-            if code:
-                try:
-                    _, geography = resolve(product, code, datetime.combine(day, time.min, zone))
-                except Denied:
-                    continue
-            else:
-                geography = grant.geography
-            span = Scope(geography, object_code, field, day, day + DAY)
-            try:
-                for operation in ("review", "retain_normalized"):
-                    applicable(product, operation, span, LEDGER, now, grants)
-            except Denied:
-                continue
-            return True
+            if readable(geography, object_code, field):
+                return True
     return False
+
+
+def permitted_days(product, values, start, end, grants, now):
+    return any(
+        permitted_empty_day(product, values, start + offset * DAY, grants, now)
+        for offset in range((end - start).days)
+    )
 
 
 def trends(request):
@@ -485,12 +540,15 @@ def trends(request):
         jobs = {row.pk: row for row in Job.objects.filter(product=product).select_related("city")}
         for job in jobs.values():
             job.product = product
+        selected_job = jobs.get(pk(values["job"])) if "job" in values else None
+        if "job" in values and (selected_job is None or selected_job.disposed):
+            raise Denied()
         buckets = defaultdict(list)
         checked = []
         supported_code, indicator = values.get("object_code"), values.get("indicator")
         for window in candidates.iterator(chunk_size=100):
             window.product = product
-            job = jobs.get(window.first_job)
+            job = selected_job or jobs.get(window.first_job)
             try:
                 authorization = review_window(window, job, grants, auth.now, values)
             except Denied as error:
@@ -521,15 +579,27 @@ def trends(request):
             ).exists()
             day = (window.target_end - timedelta(microseconds=1)).astimezone(zone).date()
             buckets[day].append((window.pk, window.result if full else None, coverage, first))
-        rendered = [
-            bucket(start + offset * DAY, buckets[start + offset * DAY])
-            for offset in range((end - start).days)
+        # An authorized window proves access to its projection. An empty day needs
+        # its own right to distinguish a genuine visible zero from an unreadable day.
+        dates = [start + offset * DAY for offset in range((end - start).days)]
+        empty_days = [
+            day
+            for day in dates
+            if day not in buckets
+            and permitted_empty_day(product, values, day, grants, auth.now, selected_job)
         ]
+        visible_days = buckets.keys() | set(empty_days)
+        if not visible_days:
+            raise Denied()
+        rendered = [bucket(day, buckets.get(day, ())) for day in dates if day in visible_days]
         now = auth.finish(())
         for window, job, before in checked:
             if before != review_window(window, job, grants, now, values):
                 raise Denied()
-        if not checked and not permitted_days(product, values, start, end, grants, now):
+        if any(
+            not permitted_empty_day(product, values, day, grants, now, selected_job)
+            for day in empty_days
+        ):
             raise Denied()
         return {
             "product": product.pk,

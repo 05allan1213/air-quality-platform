@@ -258,6 +258,86 @@ def test_v11_aggregate_csv_round_trips_negative_difference_as_a_number(users):
     ]
 
 
+def test_partial_compare_csv_uses_common_pairs_and_rechecks_prior_bytes(users, monkeypatch):
+    from accounts import research_exports
+
+    op, owner, _ = users
+    web = login(owner)
+    p = product("partial-export", "C")
+    a, b = city(p, "first-day"), city(p, "002")
+    fields = ["rank", "mean_difference"]
+    authorize(op, p, aggregate_fields=export_fields("aggregate", fields))
+    hour = START + 23 * HOUR
+    ingest(
+        op,
+        p,
+        [
+            candidate(p, "first-day", hour, 0),
+            candidate(p, "002", hour, 8),
+            candidate(p, "002", hour + HOUR, 100),
+        ],
+    )
+    query = parent(p, [a, b], method="compare", hours=25)
+    query["selection"]["start"] = hour.isoformat()
+    report, group = read_version(web, query)
+    assert report["ranking"] is report["mean_difference"] is None
+    assert report["P"] == report["E_common"] == 1
+    assert [(r["entity"], r["mean"]) for r in report["partial_summary"]["ranking"]] == [
+        (b.pk, 8),
+        (a.pk, 0),
+    ]
+    # Issue one ticket with the previous projection, including its genuine byte digest/signature.
+    aggregate_rows = research_exports.aggregate_rows
+
+    def previous_rows(rel):
+        rows = aggregate_rows(rel)
+        for row in rows:
+            if row.get("P") and row["conclusion"] == "partial_coverage":
+                row.update(mean=None, rank=None, mean_difference=None)
+        return rows
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(research_exports, "aggregate_rows", previous_rows)
+        previous = check(prepare_csv(web, group, kind="aggregate", fields=fields), 201)
+        _, old_rows = csv_rows(web, previous)
+        assert all(r["mean"] == "" for r in old_rows if r["P"])
+    ticket = check(prepare_csv(web, group, kind="aggregate", fields=fields), 201)
+    response, rows = csv_rows(web, ticket)
+    common = [r for r in rows if r["P"]]
+    assert [
+        (
+            int(r["entity"]),
+            r["conclusion"],
+            Decimal(r["mean"]),
+            int(r["rank"]),
+            Decimal(r["mean_difference"]),
+        )
+        for r in common
+    ] == [(a.pk, "partial_coverage", 0, 2, -8), (b.pk, "partial_coverage", 8, 1, -8)]
+    assert (
+        sha256(response.content).hexdigest()
+        == ExportTicket.objects.get(pk=ticket["id"]).data_sha256
+    )
+    assert check(csv_response(web, previous), 409) == {"code": "input_changed"}
+
+
+def test_empty_compare_pairs_hide_drilldown_on_direct_and_saved_read(users):
+    op, owner, _ = users
+    web = login(owner)
+    p = product("no-common-pairs", "C")
+    a, b = city(p, "001"), city(p, "002")
+    authorize(op, p)
+    ingest(op, p, [candidate(p, "001"), candidate(p, "002", START + HOUR)])
+    query = parent(p, [a, b], method="compare", hours=2)
+    saved = create_plan(web, query)
+    report, pinned = read_version(web, query)
+    rerun = check(post(web, SAVED + saved["id"] + "/run/" + SCOPE, {}), 200)["result"]
+    for data in (report, rerun):
+        assert data["state"] == "ok" and data["actual_pairs"] == data["P"] == 0
+        assert "paired_drilldown" not in data
+    assert check(post(web, DETAIL, pinned | {"support": "paired"}), 200)["results"] == []
+
+
 def test_v13_same_content_watermark_and_later_correction(users):
     op, owner, _ = users
     web = login(owner)

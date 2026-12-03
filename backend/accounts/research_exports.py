@@ -214,7 +214,8 @@ def aggregate_rows(rel):
             }
         )
     if paired:
-        ranks = {row["pos"]: row for row in (report.get("ranking") or [])}
+        comparison = report.get("partial_summary") or report
+        ranks = {row["pos"]: row for row in (comparison.get("ranking") or [])}
         for column in indexed:
             rank = ranks.get(column["pos"], {})
             rows.append(
@@ -226,7 +227,7 @@ def aggregate_rows(rel):
                     "E_common": report["E_common"],
                     "P": report["P"],
                     "pearson": report.get("pearson"),
-                    "mean_difference": report.get("mean_difference"),
+                    "mean_difference": comparison.get("mean_difference"),
                     "mean": rank.get("mean"),
                     "rank": rank.get("rank"),
                     "processing": "common expected slots, paired effective samples",

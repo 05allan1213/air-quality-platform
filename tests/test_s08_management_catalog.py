@@ -10,8 +10,17 @@ from accounts.research_session import SessionCheck
 from collection import services
 from collection.models import ControlEvent, Job, Run, WorkWindow
 from django.contrib.sessions.models import Session
-from observations.models import QualityIssue, Source
+from observations.models import (
+    City,
+    CityIdentifier,
+    QualityIssue,
+    SiteEpoch,
+    Source,
+    Station,
+    StationIdentifier,
+)
 from observations.policy import Scope, clock, revoke_grant
+from psycopg.types.range import TimestamptzRange
 from s02_support import BOUNDARY, create_product, observe_db
 from s08_backend_fixtures import seed_f
 from test_s06_accounts import denied, json_status, login, permission, sign_in
@@ -185,6 +194,129 @@ def test_ledger_quality_operations_use_different_witnesses(catalog):
     assert get(review, {**NEXT_DAY, "purpose": "quality"}) == EMPTY
     revoke_grant(executor.pk, retention.pk, "F fixture rights ended")
     assert get(review, {**DATES, "purpose": "quality"}) == EMPTY
+
+
+def test_empty_trends_require_matching_job_object_and_product_indicator(catalog):
+    owner, source, job, _, client = catalog
+    _, web = client("empty-filters", REVIEW, DIAGNOSE)
+    different = create_product("T", "T", source)
+    for use in ("review", "retain_normalized"):
+        grant(owner, different, use)
+    incompatible = Job.objects.create(product=different, city=job.city, executor=owner)
+    other = City.objects.create(source=source, name="second F city", geography="other")
+    CityIdentifier.objects.create(
+        source=source,
+        city=other,
+        code="456",
+        active_period=TimestamptzRange(BOUNDARY, None),
+        evidence="F",
+    )
+    path = ADMIN + "operations/trends/"
+    query = DATES | {"product": job.product_id, "job": job.pk}
+    assert (
+        json_status(web.get(path, params=query | {"object_code": "123"}), 200)["buckets"][0][
+            "window_count"
+        ]
+        == 0
+    )
+    for filters in (
+        {"product": different.pk, "job": incompatible.pk, "indicator": "PM2.5"},
+        {"job": incompatible.pk},
+        {"job": incompatible.pk + 100},
+        {"object_code": "456"},
+        {"object_code": "unregistered"},
+    ):
+        denied(web.get(path, params=query | filters), "use_denied")
+    grant(owner, job.product, "review", object_code="123", effect="deny")
+    denied(web.get(path, params=query), "use_denied")
+
+
+def test_empty_day_with_partial_denial_uses_current_directory_and_finish_time(catalog, monkeypatch):
+    owner, source, job, _, client = catalog
+    _, web = client("partial-day", REVIEW, DIAGNOSE)
+    product = job.product
+    grant(owner, product, "review", object_code="123", effect="deny")
+    other = City.objects.create(source=source, name="daytime F city", geography="other")
+    # The code starts after local midnight and expires before the following local day.
+    CityIdentifier.objects.create(
+        source=source,
+        city=other,
+        code="456",
+        active_period=TimestamptzRange(BOUNDARY, BOUNDARY + timedelta(hours=4)),
+        evidence="F",
+    )
+    deadline = clock() + timedelta(minutes=10)
+    grant(owner, product, "review", object_code="456", effect="deny", valid_from=deadline)
+    path = ADMIN + "operations/trends/"
+    one = DATES | {"product": product.pk}
+    wider = one | {"end": "2024-01-04"}
+    for filters in ({}, {"object_code": "456"}):
+        response = json_status(web.get(path, params=wider | filters), 200)
+        assert [(d["date"], d["window_count"]) for d in response["buckets"]] == [
+            (DATES["start"], 0)
+        ]
+    for code in ("123", "unregistered"):
+        denied(web.get(path, params=one | {"object_code": code}), "use_denied")
+    assert get(web, wider | {"purpose": "operations"})["results"][0]["product"] == product.pk
+    assert get(web, NEXT_DAY | {"purpose": "operations"}) == EMPTY
+    finish = SessionCheck.finish
+
+    def cross_deny_boundary(session, relations):
+        assert finish(session, relations) < deadline
+        return deadline
+
+    monkeypatch.setattr(SessionCheck, "finish", cross_deny_boundary)
+    denied(web.get(path, params=one), "use_denied")
+    denied(web.get(PRODUCTS, params=one | {"purpose": "operations"}), "use_denied")
+
+
+def test_empty_day_intersects_station_code_site_epoch_job_and_indicator(catalog):
+    owner, source, city_job, _, client = catalog
+    _, web = client("station-day", REVIEW, DIAGNOSE)
+    product = create_product("S", "S", source)
+    for use in ("review", "retain_normalized"):
+        grant(owner, product, use)
+    station = Station.objects.create(source=source, name="F station")
+    other = City.objects.create(source=source, name="previous F city", geography="other")
+    cutoff = BOUNDARY + timedelta(hours=4)
+    for city, start, end in ((other, BOUNDARY, cutoff), (city_job.city, cutoff, None)):
+        SiteEpoch.objects.create(
+            station=station,
+            city=city,
+            active_period=TimestamptzRange(start, end),
+            location_evidence="F",
+            name="F",
+            certainty="confirmed",
+        )
+    for code, start, end in (("old", BOUNDARY, cutoff), ("current", cutoff, None)):
+        StationIdentifier.objects.create(
+            source=source,
+            station=station,
+            code=code,
+            active_period=TimestamptzRange(start, end),
+            evidence="F",
+        )
+    selected = {"old": ["AQI"], "current": ["AQI", "O3"]}
+    job = Job.objects.create(
+        product=product,
+        city=city_job.city,
+        executor=owner,
+        selection={"mode": "include", "objects": selected},
+        expected_codes={"old": ["AQI"], "current": ["AQI"]},
+        roster_basis="F",
+    )
+    path = ADMIN + "operations/trends/"
+    query = DATES | {"product": product.pk, "job": job.pk}
+    for field in ("AQI", "O3"):
+        # The processing selection can exceed the independently registered E roster.
+        inside = query | {"object_code": "current", "indicator": field}
+        assert json_status(web.get(path, params=inside), 200)["buckets"][0]["window_count"] == 0
+    for filters in (
+        {"object_code": "old"},
+        {"indicator": "PM2.5"},
+        {"object_code": "current", "indicator": "PM10"},
+    ):
+        denied(web.get(path, params=query | filters), "use_denied")
 
 
 def test_operations_skips_catalog_only_locks(web_clients, sql_hook, record_property):

@@ -1,7 +1,7 @@
 """Nationwide L snapshots with authorization before anchoring or aggregation."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from zoneinfo import ZoneInfo
 
@@ -171,11 +171,13 @@ def _selection(query):
 
 
 def _hour_rows(scope, selection):
-    rows = scope.revisions().filter(
-        key__report_kind="hourly", key__window_definition=selection.window
-    )
-    if selection.standard is not None:
-        rows = rows.filter(key__standard_series=selection.standard)
+    return _hour_series(scope, selection.window, selection.standard)
+
+
+def _hour_series(scope, window, standard):
+    rows = scope.revisions().filter(key__report_kind="hourly", key__window_definition=window)
+    if standard is not None:
+        rows = rows.filter(key__standard_series=standard)
     return rows
 
 
@@ -231,6 +233,62 @@ def _rankable(eligible):
     )
 
 
+def _grade_counts(rankable, dimension):
+    return (
+        rankable.order_by()
+        .values(dimension, "provenance__grade")
+        .annotate(city_count=Count("key__city_id", distinct=True))
+    )
+
+
+@transaction.atomic
+def fixture_hourly_shares(user_id, product_id, start, end, *, standard, window=HOURLY):
+    """PD-04 verification on authored F. Formal time-series release needs its own use basis."""
+    ctx = ReadContext(user_id, [product_id], synthetic=True)
+    product = ctx.products[product_id]
+    if product.shape != "L" or product.family != "F":
+        raise Denied()
+    if start.utcoffset() is None or end.utcoffset() is None:
+        raise Denied("invalid_request")
+    start, end = start.astimezone(UTC), end.astimezone(UTC)
+    if (
+        standard not in KNOWN
+        or window not in HOURLY_WINDOWS
+        or not 0 < (end - start) / HOUR <= 24
+        or (end - start) % HOUR
+        or not all(_on_source_hour(product, t) for t in (start, end))
+    ):
+        raise Denied("invalid_request")
+    scope = ctx.scope(product, AQI, window=window, start=start, end=end, summary=True)
+    rows = _rankable(_hour_series(scope, window, standard))
+    counts = {}
+    for row in _grade_counts(rows, "key__observed_at_utc"):
+        good, total = counts.get(row["key__observed_at_utc"], (0, 0))
+        n = row["city_count"]
+        counts[row["key__observed_at_utc"]] = (
+            good + (n if row["provenance__grade"] in (1, 2) else 0),
+            total + n,
+        )
+    result = []
+    zone = ZoneInfo(product.source_timezone)
+    for i in range((end - start) // HOUR):
+        at = start + i * HOUR
+        permitted = any(s.start <= at < s.end for s in scope.segments) or _empty_domain_permitted(
+            ctx, product, start=at, end=at + TICK, summary=True
+        )
+        good, total = counts.get(at, (0, 0)) if permitted else (None, None)
+        result.append(
+            {
+                "at": at.astimezone(zone).isoformat(),
+                "good": good,
+                "comparable": total,
+                "ratio": good / total if total else None,
+            }
+        )
+    ctx.finish()
+    return result
+
+
 def _summary(visible, eligible, rankable, selection):
     # eligible is restricted to revision IDs in visible. Equal distinct city
     # counts therefore prove full coverage without a nested anti-join over the
@@ -240,11 +298,7 @@ def _summary(visible, eligible, rankable, selection):
     groups = {}
     if selection.standard in KNOWN:
         groups[selection.standard] = {"ranked_city_count": 0, "distribution": {}}
-    for item in (
-        rankable.order_by()
-        .values("key__standard_series", "provenance__grade")
-        .annotate(city_count=Count("key__city_id", distinct=True))
-    ):
+    for item in _grade_counts(rankable, "key__standard_series"):
         group = groups.setdefault(
             item["key__standard_series"], {"ranked_city_count": 0, "distribution": {}}
         )

@@ -2,7 +2,7 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from threading import Event
 from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
@@ -274,6 +274,76 @@ def test_v17_trends_match_independent_sql(
             partial_buckets=partial["buckets"],
             withdrawn=denied.status_code,
         )
+
+
+def test_trends_only_return_authorized_days_including_authorized_empty_day(
+    django_user_model, monkeypatch, settings
+):
+    operator = account(django_user_model, "mixed-days", superuser=True)
+    job, _ = seed_windows(operator, monkeypatch, settings)
+    product = job.product
+    grant(
+        operator,
+        product,
+        "review",
+        effect="deny",
+        data_from=date(2024, 1, 3),
+        data_until=date(2024, 1, 5),
+    )
+    query = {
+        "product": product.pk,
+        "scope": "synthetic",
+        "start": "2024-01-02",
+        "end": "2024-01-06",
+    }
+    with loopback(operator) as (web, _):
+        response = success(web.get(TRENDS, params=query))
+        assert (response["start"], response["end"]) == (query["start"], query["end"])
+        assert [(d["date"], d["window_count"]) for d in response["buckets"]] == [
+            ("2024-01-02", 3),
+            ("2024-01-05", 0),
+        ]
+        assert response["buckets"][1]["coverage"]["valid"] == {
+            "numerator": 0,
+            "denominator": 0,
+            "ratio": None,
+        }
+        private = web.get(TRENDS, params=query | {"start": "2024-01-03", "end": "2024-01-05"})
+        assert private.status_code == 403 and private.json() == {"code": "use_denied"}
+
+
+def test_trend_and_ledger_filter_the_frozen_job_indicator(django_user_model, settings, monkeypatch):
+    from collection.registration import install
+
+    from tests.collection.test_cnemc_jobs import manifest, submit
+
+    settings.CNEMC_FIXTURE_HTTP = True
+    operator = account(django_user_model, "frozen-indicator", superuser=True)
+    config = manifest("city-live-hour")
+    config["jobs"][0]["executor"] = operator.pk
+    job = Job.objects.get(pk=install(operator.pk, config)["jobs"][0])
+    monkeypatch.setattr(services, "publish", lambda _: None)
+    services.change_job(operator.pk, job.pk, "resume")
+    at = clock().replace(minute=0, second=0, microsecond=0)
+    run = submit(job, operator, at=at)
+    day = at.astimezone(ZoneInfo(job.product.source_timezone)).date()
+    query = {
+        "scope": "synthetic",
+        "product": job.product_id,
+        "job": job.pk,
+        "start": day.isoformat(),
+        "end": (day + timedelta(days=1)).isoformat(),
+    }
+    with loopback(operator) as (web, _):
+        inside = query | {"indicator": "AQI"}
+        outside = query | {"indicator": "PM2.5"}
+        assert success(web.get(TRENDS, params=inside))["buckets"][0]["window_count"] == 1
+        hidden = web.get(TRENDS, params=outside)
+        assert hidden.status_code == 403 and hidden.json() == {"code": "use_denied"}
+        for path, key in (("collection-windows", run.window_id), ("collection-runs", str(run.pk))):
+            route = ADMIN + path + "/"
+            assert [r["id"] for r in success(web.get(route, params=inside))["results"]] == [key]
+            assert success(web.get(route, params=outside))["results"] == []
 
 
 def page_request(web, link, **params):

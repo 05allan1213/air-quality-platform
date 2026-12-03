@@ -7,6 +7,7 @@ from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from secrets import token_urlsafe
 from threading import Event, Thread, current_thread
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -25,17 +26,30 @@ HEALTH = "/api/v1/admin/operations/health/"
 
 
 @contextmanager
-def delayed_callback(run_id):
-    """Hold one real HTTP transaction's committed callback before it reserves a send."""
-    from collection import services
+def local_web():
     from django.core.wsgi import get_wsgi_application
 
-    waiting, release = Event(), Event()
-    publish = services.publish
     with make_server(
         "127.0.0.1", 0, get_wsgi_application(), handler_class=QuietRequestHandler
     ) as server:
         thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield Client(f"http://127.0.0.1:{server.server_port}"), thread
+        finally:
+            server.shutdown()
+            thread.join(3)
+            require(not thread.is_alive(), "callback_web_not_stopped")
+
+
+@contextmanager
+def delayed_callback(run_id):
+    """Hold one real HTTP transaction's committed callback before it reserves a send."""
+    from collection import services
+
+    waiting, release = Event(), Event()
+    publish = services.publish
+    with local_web() as (client, thread):
 
         def gated(pk):
             if current_thread() is thread and pk == run_id:
@@ -44,19 +58,16 @@ def delayed_callback(run_id):
             return publish(pk)
 
         with patch.object(services, "publish", gated):
-            thread.start()
             try:
-                yield Client(f"http://127.0.0.1:{server.server_port}"), waiting, release
+                yield client, waiting, release
             finally:
                 release.set()
-                server.shutdown()
-                thread.join(3)
-                require(not thread.is_alive(), "redelivery_web_not_stopped")
 
 
 def verify_collection(runtime, web, password, checks):
     from collection.models import Job, Run
     from collection.services import MAX_DELIVERIES, reconcile_due
+    from collection.tasks import execute_run
     from django.conf import settings
     from django.contrib.auth import get_user_model
     from django.contrib.auth.models import Permission
@@ -139,8 +150,8 @@ def verify_collection(runtime, web, password, checks):
 
     next_hour = BOUNDARY + timedelta(hours=1)
 
-    def submit(target):
-        http, resp = web.call(
+    def submit(target, client=None):
+        http, resp = (client or web).call(
             RUNS,
             dict(job=job.pk, reason="manual", request_id=str(uuid4()), target=target.isoformat()),
         )
@@ -159,8 +170,60 @@ def verify_collection(runtime, web, password, checks):
         thread = Thread(target=origin.serve_forever)
         thread.start()
         try:
-            first = settled(submit(BOUNDARY))
+            # Keep the publisher inside apply_async until the real Worker has finished.
+            send = execute_run.apply_async
+            finished_before_ack = []
+
+            def slow_ack(*args, **kwargs):
+                result = send(*args, **kwargs)
+                seen = settled(Run.objects.get(pk=kwargs["task_id"]))
+                finished_before_ack.append((seen.pk, seen.status, seen.dispatch))
+                return result
+
+            with (
+                local_web() as (sender, _),
+                patch("collection.tasks.execute_run", SimpleNamespace(apply_async=slow_ack)),
+            ):
+                sender.login(op.username, password)
+                first = submit(BOUNDARY, sender)
             require(first.status == "finished" and first.items.count() == 7, "collection_f_write")
+            require(
+                finished_before_ack == [(first.pk, "finished", "sent")],
+                "worker_dispatch_before_ack",
+            )
+            status, trace = web.call(f"{RUNS}{first.pk}/")
+            receipt_http, receipt = web.call(
+                "/api/v1/admin/command-receipts/lookup/",
+                {
+                    "family": "manual_run",
+                    "target": job.pk,
+                    "command": {
+                        "job": job.pk,
+                        "reason": "manual",
+                        "request_id": str(first.request_id),
+                        "target": BOUNDARY.isoformat(),
+                    },
+                },
+            )
+            require(
+                status == receipt_http == 200
+                and first.dispatch == trace["target"]["dispatch"] == receipt["dispatch"] == "sent"
+                and receipt["run_id"] == str(first.pk)
+                and receipt["window_id"] == first.window_id
+                and first.deliveries == 1
+                and first.window.runs.count() == 1
+                and first.items.filter(accepted=True).count() == 7
+                and len(accesses) == 1,
+                "worker_preceded_publisher_confirmation",
+            )
+            result["early_worker"] = {
+                "run": str(first.pk),
+                "window": first.window_id,
+                "deliveries": first.deliveries,
+                "dispatch": first.dispatch,
+                "accepted_items": 7,
+                "origin_calls": len(accesses),
+            }
             malformed = settled(submit(next_hour))
             require(
                 malformed.status == "paused"
@@ -414,40 +477,44 @@ def verify_collection(runtime, web, password, checks):
         lambda: clock() >= available,
         seconds=20,
     )
-    # Drop only this Run's published message in its private Redis queue. Accelerate
-    # retry eligibility, but let the production scanner count and exhaust deliveries.
     queue = settings.CELERY_TASK_ROUTES["collection.execute_run"]["queue"]
-    with runtime.broker() as broker:
-        baseline = broker.llen(queue)
-        manual = submit(next_hour)
+
+    def exhaust(broker, baseline, run, *, keep_last=False):
+        # Accelerate only the owned run's retry clock and remove only its own messages.
         for number in range(1, MAX_DELIVERIES + 1):
-            manual.refresh_from_db()
+            run.refresh_from_db()
             require(
-                manual.dispatch == "sent"
-                and manual.deliveries == number
-                and manual.request_state == "unsent"
-                and manual.reserved_at is None,
+                run.dispatch == "sent"
+                and run.deliveries == number
+                and run.request_state == "unsent"
+                and run.reserved_at is None,
                 "dispatch_attempt_not_recorded",
             )
             message = broker.lindex(queue, 0)
             require(
                 broker.llen(queue) == baseline + 1
                 and message
-                and json.loads(message)["headers"]["id"] == str(manual.pk),
+                and json.loads(message)["headers"]["id"] == str(run.pk),
                 "unexpected_broker_message",
             )
-            require(broker.lpop(queue) == message, "failed_to_inject_message_loss")
-            Run.objects.filter(pk=manual.pk).update(dispatch_due=clock())
+            if not keep_last or number < MAX_DELIVERIES:
+                require(broker.lpop(queue) == message, "failed_to_inject_message_loss")
+            Run.objects.filter(pk=run.pk).update(dispatch_due=clock())
             reconcile_due()
-        manual.refresh_from_db()
+        run.refresh_from_db()
         require(
-            manual.dispatch == "manual"
-            and manual.deliveries == MAX_DELIVERIES
-            and not manual.dispatch_due
-            and not manual.started_at
-            and broker.llen(queue) == baseline,
+            run.dispatch == "manual"
+            and run.deliveries == MAX_DELIVERIES
+            and not run.dispatch_due
+            and not run.started_at
+            and broker.llen(queue) == baseline + int(keep_last),
             "dispatch_not_exhausted",
         )
+
+    with runtime.broker() as broker:
+        baseline = broker.llen(queue)
+        manual = submit(next_hour)
+        exhaust(broker, baseline, manual)
         path = f"{RUNS}{manual.pk}/"
         status, diagnosis = web.call(path)
         require(status == 200 and diagnosis["target"]["dispatch"] == "manual", "manual_dispatch")
@@ -496,4 +563,78 @@ def verify_collection(runtime, web, password, checks):
         "original_run_deliveries": manual.deliveries,
         "worker_error": manual.error_code,
     }
+    # A previous delivery can survive the manual threshold and reach the Worker
+    # after the redelivery transaction commits, before its on_commit publisher runs.
+    runtime.stop("worker")
+    wait_for(
+        "old delivery reservation spacing",
+        lambda: clock() >= max(manual.occupied_until, manual.reserved_at + timedelta(seconds=1)),
+        seconds=20,
+    )
+    # Keep the earlier injected outage's retry scheduled outside this isolated race.
+    Run.objects.filter(window_id=manual.window_id, next_retry_at__isnull=False).update(
+        next_retry_at=clock() + timedelta(hours=1)
+    )
+    target = next_hour + timedelta(hours=1)
+    packets.append(city_packet(target, "123"))
+    with runtime.broker() as broker, ThreadingHTTPServer(("127.0.0.1", 18080), Origin) as origin:
+        thread = Thread(target=origin.serve_forever)
+        thread.start()
+        try:
+            baseline = broker.llen(queue)
+            original = submit(target)
+            exhaust(broker, baseline, original, keep_last=True)
+            path = f"{RUNS}{original.pk}/"
+            status, diagnostic = web.call(path)
+            require(status == 200 and diagnostic["target"]["dispatch"] == "manual", "old_manual")
+            command = control_payload("redeliver", diagnostic["target"]["control_version"])
+            with (
+                delayed_callback(original.pk) as (sender, waiting, release),
+                ThreadPoolExecutor() as pool,
+            ):
+                sender.login(op.username, password)
+                posting = pool.submit(sender.call, path, command)
+                try:
+                    require(waiting.wait(5), "old_delivery_callback_not_observed")
+                    runtime.worker()
+                    settled(original)
+                finally:
+                    release.set()
+                posted, response = posting.result(timeout=10)
+            status, trace = web.call(path)
+            receipt_http, receipt = web.call(
+                "/api/v1/admin/command-receipts/lookup/",
+                {"family": "redeliver", "target": str(original.pk), "command": command},
+            )
+            original.refresh_from_db()
+            require(
+                posted == 202
+                and status == receipt_http == 200
+                and original.status == "finished"
+                and response["run_id"] == receipt["run_id"] == str(original.pk)
+                and receipt["window_id"] == original.window_id
+                and original.window.runs.count() == 1
+                and original.items.filter(accepted=True).count() == 7
+                and accesses.count(target.isoformat()) == 1
+                and original.deliveries == 0
+                and broker.llen(queue) == baseline,
+                "old_delivery_must_run_once_without_republishing",
+            )
+            checks["old_delivery_before_callback"] = {
+                "run": str(original.pk),
+                "window": original.window_id,
+                "new_deliveries": original.deliveries,
+                "origin_calls": accesses.count(target.isoformat()),
+                "accepted_items": original.items.filter(accepted=True).count(),
+                "dispatch": original.dispatch,
+                "diagnostic": trace["target"]["dispatch"],
+                "receipt": receipt["dispatch"],
+            }
+            require(
+                original.dispatch == trace["target"]["dispatch"] == receipt["dispatch"] == "sent",
+                "worker_did_not_confirm_old_delivery",
+            )
+        finally:
+            origin.shutdown()
+            thread.join(timeout=3)
     return web

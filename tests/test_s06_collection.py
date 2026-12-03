@@ -105,6 +105,27 @@ def target(web, job, kind):
     return json_status(web.get(f"{JOBS}{job.pk}/"), 200)["targets"][kind]
 
 
+@pytest.mark.parametrize("received", [False, True])
+def test_dispatch_with_unknown_broker_ack(collection_job, operators, monkeypatch, received):
+    from collection.tasks import execute_run
+
+    def lost_ack(*, args, **kwargs):
+        run = Run.objects.get(pk=args[0])
+        assert run.dispatch == "unconfirmed" and run.deliveries == 1
+        if received:
+            assert services.claim(run.pk)
+        raise OSError("F: publish acknowledgement lost")
+
+    monkeypatch.setattr(execute_run, "apply_async", lost_ack)
+    op, _ = operators
+    run = services.submit(op.pk, request(collection_job))
+    run.refresh_from_db()
+    assert (run.status, run.dispatch) == (
+        ("running", "sent") if received else ("pending", "unconfirmed")
+    )
+    assert run.deliveries == run.window.runs.count() == 1
+
+
 @pytest.mark.parametrize("kind", ["source", "product"])
 def test_v04_v17_cross_job_control_and_same_reason_worker_pause(
     kind, collection_job, operators, web_clients, sql_hook, monkeypatch, record_property

@@ -519,7 +519,7 @@ def verify_shared_pause(root, runtime, queue, evidence, scope):
     from collection.models import CollectionControl, ControlEvent, Job, Run, RunItem, WorkWindow
     from observations.policy import clock
     from s02_support import observe_db
-    from s03_runtime import LIMITS
+    from s03_runtime import LIMITS, control_payload
 
     account, password, basis = seed()
     post = session(account, password)
@@ -557,16 +557,7 @@ def verify_shared_pause(root, runtime, queue, evidence, scope):
         )
 
     def control(job, action, version):
-        return post(
-            f"{JOBS}{job}/",
-            {
-                "action": action,
-                "request_id": str(uuid4()),
-                "expected_version": version,
-                "reason_code": "operator_pause" if action == "pause" else "operator_resume",
-            },
-            200,
-        )
+        return post(f"{JOBS}{job}/", control_payload(action, version), 200)
 
     with origin(
         {label(t) for t in (first, old_gap, boundary, after_resume)}, label(first), **fault
@@ -636,13 +627,16 @@ def verify_shared_pause(root, runtime, queue, evidence, scope):
         )
         reject(new, boundary, "manual")
         reject(old, old_gap, "backfill")
-        require(
-            ControlEvent.objects.filter(
-                job_id=new, action="skipped_slots", slot_start=boundary, slot_end=after_resume
-            ).exists(),
-            "successor_pause_skip_missing",
+        skips = list(
+            ControlEvent.objects.filter(action="skipped_slots")
+            .order_by("slot_start")
+            .values_list("job_id", "slot_start", "slot_end")
         )
-        evidence["skipped_slots"] = [[old, label(old_gap)], [new, label(boundary)]]
+        require(
+            skips == [(old, old_gap, boundary), (new, boundary, after_resume)],
+            "shared_pause_slot_ledger",
+        )
+        evidence["skipped_slots"] = [[job, label(start), label(end)] for job, start, end in skips]
 
         evidence["stage"] = "resume_shared_scope"
         old_job = Job.objects.get(pk=old)

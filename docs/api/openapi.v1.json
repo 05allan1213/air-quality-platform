@@ -5124,7 +5124,7 @@
       "get": {
         "operationId": "readOperationsTrend",
         "summary": "查看有界跨窗趋势",
-        "description": "需要 accounts.diagnose_operations 及 observations.review_observation。按源地方日查询半开日期区间，最多 30 日和 1,440 个获准候选窗。未知发布时间保持 null。",
+        "description": "需要 accounts.diagnose_operations 及 observations.review_observation。按源地方日查询半开日期区间，最多 30 日和 1,440 个获准候选窗。未知发布时间保持 null。 仅返回获权日期的桶。获权空日的窗口数为零，整个区间不可见时返回 403/use_denied。",
         "security": [
           {
             "Session": []
@@ -9887,6 +9887,34 @@
                 "input_version"
               ]
             }
+          },
+          {
+            "if": {
+              "required": [
+                "support"
+              ],
+              "properties": {
+                "support": {
+                  "const": "paired"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "method": {
+                  "not": {
+                    "const": "detail"
+                  }
+                },
+                "bucket": {
+                  "not": {
+                    "required": [
+                      "pos"
+                    ]
+                  }
+                }
+              }
+            }
           }
         ]
       },
@@ -9961,7 +9989,33 @@
           "kind",
           "groups"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "aggregate"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "groups": {
+                  "items": {
+                    "properties": {
+                      "method": {
+                        "not": {
+                          "const": "detail"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
       },
       "ExportTicket": {
         "type": "object",

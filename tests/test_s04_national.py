@@ -162,6 +162,79 @@ def test_v07_overview_requires_explicit_full_grants_in_both_operations(national)
     assert_counts(ranked(client, product), 1, 1, 1)
 
 
+def test_hourly_fixture_shares_follow_source_days_and_one_standard(national):
+    from datetime import UTC
+    from zoneinfo import ZoneInfo
+
+    from observations.policy import Denied
+    from observations.s04_national import fixture_hourly_shares
+    from s05_support import candidate as local_candidate
+
+    operator, reader, product = national
+    product.source_timezone = "Asia/Shanghai"
+    product.save(update_fields=["source_timezone"])
+    zone = ZoneInfo(product.source_timezone)
+    for code in ("001", "002"):
+        city(product, code)
+    at = (START + 15 * HOUR).astimezone(zone)  # 23:00 source time
+    midnight = at + HOUR
+    both = summary_grants(operator, product, data_until=midnight.date())
+    second_day = summary_grants(operator, product, object_code="002", data_from=midnight.date())
+
+    def row(code, stamp, val, standard=STANDARD_2012, token=1):
+        options = (
+            {}
+            if standard == UNKNOWN_STANDARD
+            else {
+                "standard_series": standard,
+                "standard_basis": "source_stated",
+                "standard_evidence": "F",
+            }
+        )
+        return local_candidate(product, code, stamp, val, indicator="AQI", token=token, **options)
+
+    put(
+        operator,
+        product,
+        "F mixed L",
+        row("001", at, 0),
+        row("002", at, 150),
+        row("002", at, 33, STANDARD_2026),
+        row("002", at, 9, UNKNOWN_STANDARD),
+        row("001", midnight, 50),
+        row("002", midnight, 180),
+    )
+    put(operator, product, "F new watermark", row("001", at, 0, token=2))
+
+    def read():
+        return fixture_hourly_shares(
+            reader.pk, product.pk, at.astimezone(UTC), midnight + 2 * HOUR, standard=STANDARD_2012
+        )
+
+    hours = read()
+    assert [r["at"] for r in hours] == [(at + i * HOUR).isoformat() for i in range(3)]
+    assert [(r["good"], r["comparable"], r["ratio"]) for r in hours] == [
+        (1, 2, 0.5),
+        (0, 1, 0),
+        (0, 0, None),
+    ]
+    revoke_grant(operator.pk, second_day[0].pk, "withdraw second source day F summary")
+    assert [(r["good"], r["comparable"], r["ratio"]) for r in read()] == [
+        (1, 2, 0.5),
+        (None, None, None),
+        (None, None, None),
+    ]
+    revoke_grant(operator.pk, both[0].pk, "withdraw first source day F summary")
+    assert all(r["comparable"] is None for r in read())
+    with pytest.raises(Denied, match="invalid_request"):
+        fixture_hourly_shares(reader.pk, product.pk, at, midnight, standard=UNKNOWN_STANDARD)
+    product.synthetic = False
+    product.family = "L"
+    product.save(update_fields=["synthetic", "family"])
+    with pytest.raises(Denied):
+        read()
+
+
 def test_v08_anchor_then_filter_and_ties(national):
     operator, reader, product = national
     a = city(product, "001", "甲市", "east")

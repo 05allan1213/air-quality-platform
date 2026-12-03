@@ -307,7 +307,9 @@ def publish(run_id):
         execute_run.apply_async(args=[str(run_id)], task_id=str(run_id), retry=False)
     except (OperationalError, OSError):
         return
-    Run.objects.filter(pk=run_id, status="pending", deliveries=delivery).update(dispatch="sent")
+    Run.objects.filter(
+        pk=run_id, dispatch="unconfirmed", deliveries=delivery, dispatch_due=run.dispatch_due
+    ).update(dispatch="sent")
 
 
 @transaction.atomic
@@ -315,6 +317,10 @@ def claim(run_id):
     run = locked(run_id)
     if run.status != "pending" or run.request_state != "unsent" or run.next_retry_at is not None:
         return None
+    # Receipt at the Worker is conclusive even if the publisher never gets its broker ACK.
+    if run.dispatch != "sent":
+        run.dispatch = "sent"
+        run.save(update_fields=["dispatch"])
     try:
         authorized(run)
     except Denied as exc:
@@ -694,14 +700,13 @@ def scheduled(job_id):
     if job.plan_state == "active" and (
         job.product.collection_pause or job.product.source.collection_pause
     ):
-        if job.next_due_at:
-            ControlEvent.objects.create(
-                job=job,
-                actor_id=job.executor_id,
-                action="skipped_slots",
-                slot_start=due,
-                slot_end=job.next_due_at,
-            )
+        ControlEvent.objects.create(
+            job=job,
+            actor_id=job.executor_id,
+            action="skipped_slots",
+            slot_start=due,
+            slot_end=min(next_due, boundary) if boundary else next_due,
+        )
         return
     try:
         register(
