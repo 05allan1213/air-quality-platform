@@ -1,6 +1,6 @@
 # 第 09 阶段联调移交
 
-前端封版 `main@93b4116`，后端整改起点 `ddf2ff3`。第 08 阶段在隔离 PostgreSQL、Redis、Worker、Beat、真实同源 HTTP 会话及自编 F 数据上验证软件。正式来源接入、页面联动与宿主三条链由各专项分别签收。当前全阶段状态以[总表](MASTER_TRACKER.md)为准。
+前端封版 `main@93b4116`，后端整改起点 `ddf2ff3`，联调用的后端业务提交为 `6acbbc4cb62b2e4cf885a97f4e6351bc2fcb115e`。第 08 阶段在隔离 PostgreSQL、Redis、Worker、Beat、真实同源 HTTP 会话及自编 F 数据上验证软件。**第 09 阶段基本链有条件准入。** 使用冻结前端、现行获权接口和隔离服务，按下表顺序联调观察、治理与研究流程。正式首页仍需 BG-002 点位和 BG-003 分时 L 的授权及对应发布协议，逐源接入与 T11 分别签收。[阶段准入判定](FINAL_REPORT.md#第-09-阶段准入) · [逐项状态](MASTER_TRACKER.md)
 
 ## 接口与冻结副本
 
@@ -10,10 +10,10 @@
 |---|---|
 | `POST analysis/details/` | `support=paired` 要求支持配对的父方法，桶内省略 `pos`。实际配对数为零时收回下钻。应到日历未知但确有配对时，保留获权明细入口。 |
 | `POST me/exports/` 与 download | `kind=aggregate` 的每个父组都要求汇总方法。部分覆盖比较 CSV 用共同有效样本计算，保留 `partial_coverage`。同格式旧票的再生字节变化返回 `409/input_changed`，客户端应重新查询并申票。 |
-| `GET admin/operations/trends/` | 保留请求的 `[start,end)`。表和图使用实际返回的日期。合法空日可显示零个窗口，零分母的比率为空，整个请求没有可披露日期时处理 `403/use_denied`。 |
+| `GET admin/operations/trends/` | 保留请求的 `[start,end)`。表和图使用实际返回的日期。合法空日可显示零个窗口，零分母的比率为空，整个请求没有可披露日期时处理 `403/use_denied`。有 `job` 时，覆盖和首次观测按共享业务窗各计一次，终态、响应率、排队、执行及排期偏差只计该 Job 的尝试。用该条件下的 Run 列表核分母。 |
 | 人工重投 | 按原 Run、原 Window 和本人命令回执确认结果。`sent` 表示消息已投递，实际结果读 Run 状态及业务账本。 |
 
-前端维护者同步 `docs/api/openapi.v1.json` 时核对后端 SHA-256 `d72e08855234edc3e1e84f47a19db7791cf081cad1dedfbe5c4cd1101b1bbcb2`，冻结副本为 `920e8ec4bbebb9ea10d9f22a021a21a823f6929a5c73507b9e581a291ffa4257`。两份 `CONTRACT_BASELINE.md` 摘要均为 `1cc32219d74b6e4984ee2fc8097dc2e8d9cc2308b1c5f5a8e4971d35ede1892a`。正本说明与断言见[后端 API](../api/v1.md)和[验证索引](07_VERIFICATION.md)。
+前端维护者同步 `docs/api/openapi.v1.json` 时核对后端 SHA-256 `c2e20a57e6aca5f73c555c6450329def2119a87d746f95162fd4d7936953c9de`，冻结副本为 `920e8ec4bbebb9ea10d9f22a021a21a823f6929a5c73507b9e581a291ffa4257`。两份 `CONTRACT_BASELINE.md` 摘要均为 `1cc32219d74b6e4984ee2fc8097dc2e8d9cc2308b1c5f5a8e4971d35ede1892a`。正本说明与断言见[后端 API](../api/v1.md)和[验证索引](07_VERIFICATION.md)。
 
 冻结客户端在比较弹窗有读取 F 扩展逐列 `values[]` 的分支。正式 `paired_points` 提供有序差值和变幅。逐列原值应从获权的同父版 `paired` 明细读取，若需扩展 DTO 由双方确定。M06 实际流程先读取父组供确认，再签票。
 

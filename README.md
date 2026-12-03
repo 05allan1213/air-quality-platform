@@ -4,7 +4,7 @@
 
 ## 当前工程入口
 
-本仓库保留 S01–S07 和 S08 的后端成果。S08 原正式前端已清退，新正式前端尚未实施。双端联调与 S08 最终验收待完成，S09 尚未启动。[当前验收及历史证据](docs/verification/S08.md)
+本仓库提供 Django 后端。正式前端已在相邻仓库 `air-quality-frontend` 的 `93b4116` 封版。封版后的第 08 阶段集中整改后端，第 09 阶段使用冻结页面做同源联调。当前准入条件见[后端整改与验证](docs/backend-remediation/README.md)和[联调移交](docs/backend-remediation/08_INTEGRATION_HANDOFF.md)。原设计阶段的交付记录见 [S08 历史证据](docs/verification/S08.md)。
 
 在 Linux / WSL2 中准备项目锁定的 Python、独立 PostgreSQL、专用 Redis 和实例配置。执行迁移和 `collectstatic` 后，后端可独立启动。健康探针为 `/health/ready/`，业务契约位于 `/api/v1/`，受控 Django Admin 位于 `/admin/`。宿主和 Compose 的具体配置、升级及回归命令见 [S08 后端运行与接入手册](docs/operations/S08.md)。
 
@@ -18,7 +18,7 @@ uv sync --locked
 
 ## 全国总览示范首页
 
-在 `prototypes/frontend-preview/` 使用已验证的 Node 24.19.0 与 npm 12.0.2 执行 `npm ci` 和 `npm run dev`，打开 `http://127.0.0.1:4174/`。示范使用本地 F 样本，包含已认可的总览构图、地图、等级和排名、筛选、表格与短详情。[示范首页及验证](prototypes/frontend-preview/evidence/national/评审说明.md) · [前端设计规范](frontend/DESIGN.md)
+在 `prototypes/frontend-preview/` 使用已验证的 Node 24.19.0 与 npm 12.0.2 执行 `npm ci` 和 `npm run dev`，打开 `http://127.0.0.1:4174/`。示范使用本地 F 样本，包含已认可的总览构图、地图、等级和排名、筛选、表格与短详情。正式前端规范位于相邻仓库 `air-quality-frontend/DESIGN.md`。[示范首页及验证](prototypes/frontend-preview/evidence/national/评审说明.md)
 
 ## 查询与用户业务
 

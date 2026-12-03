@@ -5,7 +5,7 @@
 | air-quality-platform | `ddf2ff3436119eb865bc864a76ddc5bb0908c1df` / `c08d4a328d4225f460f161493b276d3703abf19b` | index、跟踪与未跟踪文件均干净 |
 | air-quality-frontend | `93b41162858c09fa73ffa1c31a4b0747ca416d6b` / `bb0853835946b4627d42064af1be132c2287326d` | 同上 |
 
-这两棵树与 `../audit/07_FRONTEND_FREEZE.md` 最终封版表相符。正式路由、页面与数据消费在独立前端仓库。后端 `README.md` 所指的旧 `frontend/` 已移出。
+这两棵树与 `../audit/07_FRONTEND_FREEZE.md` 最终封版表相符。正式路由、页面与数据消费在独立前端仓库。整改前的后端 `README.md` 仍指向已移出的 `frontend/`。当前入口改为相邻前端仓库和本次联调移交。
 
 | 输入 | SHA-256 |
 |---|---|

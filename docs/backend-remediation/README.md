@@ -12,6 +12,7 @@
 | 可靠性、配置、启动与迁移 | [工程质量](05_ENGINEERING.md) |
 | 实际负载、正确性与预算 | [性能](06_PERFORMANCE.md) |
 | 回归范围、运行编号和结果 | [验证](07_VERIFICATION.md) |
+| 本次整改的实际结果和准入判定 | [第 08 阶段整改报告](FINAL_REPORT.md) |
 | 对接顺序、待适配事项、专项前置与交付结论 | [正式联调移交](08_INTEGRATION_HANDOFF.md) |
 
 总表沿用 BG 编号。一个编号含现行能力与专项时分别写明状态和验收范围。`TODO` 待处理，`IN_PROGRESS` 取证中，`IMPLEMENTED` 已实现待复验，`PASS` 有对应实证，`FAIL` 已观察到失败，`BLOCKED` 依赖外部决定或材料，`DEFERRED` 依已确认决定另验。每批完成即写回收据、范围和下一动作。
