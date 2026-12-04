@@ -76,17 +76,17 @@ class Visibility:
                 for s in self.segments
             ]
         )
-        keys = RawSQL(
-            f"""SELECT k.id FROM {obs._meta.db_table} k
+        key_sql = f"""SELECT k.id FROM {obs._meta.db_table} k
             JOIN jsonb_array_elements(%s::jsonb) AS s(v)
               ON k.{entity}_id = (s.v->>0)::bigint AND k.object_code = s.v->>1
              AND k.indicator = s.v->>2 AND k.observed_at_utc >= (s.v->>3)::timestamptz
              AND k.observed_at_utc < (s.v->>4)::timestamptz
              AND k.source_local_date >= (s.v->>5)::date AND k.source_local_date < (s.v->>6)::date
-            WHERE k.product_id = %s""",
-            (allowed, self.product.pk),
-        )
-        query = query.filter(key_id__in=keys)
+            WHERE k.product_id = %s"""
+        if self.product.national_publication:
+            # Do not rescan the nationwide identity array for every candidate revision.
+            key_sql = f"WITH scoped_keys AS MATERIALIZED ({key_sql}) SELECT id FROM scoped_keys"
+        query = query.filter(key_id__in=RawSQL(key_sql, (allowed, self.product.pk)))
         if quality == "all":
             return query
         if quality == "disputed":
