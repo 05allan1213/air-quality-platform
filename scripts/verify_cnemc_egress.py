@@ -13,9 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PROBE = ["python", "scripts/cnemc_egress_fixture.py"]
 
 
-def run(*args, env=None):
+def run(*args, env=None, timeout=240):
     return subprocess.run(
-        args, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, check=True, timeout=240
+        args, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, check=True, timeout=timeout
     ).stdout.strip()
 
 
@@ -65,7 +65,8 @@ def verify(tmp, cleanup):
     uplink = project + "_fixture"
     outside_net = run("docker", "network", "create", "--internal", uplink)
     cleanup.callback(run, "docker", "network", "rm", outside_net)
-    base("build", "migrate")
+    # Pinned base-image resolution can outlast the runtime probes' deadline.
+    run(*cmd, "build", "migrate", env=env, timeout=720)
     cleanup.callback(run, "docker", "image", "rm", image)
     run(
         "openssl",

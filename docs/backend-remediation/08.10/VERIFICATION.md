@@ -1,5 +1,12 @@
 # 08.10 验证
 
+## 业务提交 `04cd4d42` / 前端 `52a294ca`
+
+- **PASS，版本与静态检查**：后端 `04cd4d426b41f3a4b26ff3e0cb70f675aa69fb65`、前端 `52a294ca5b2c153b182abca18ea99d5ca4244c16`，均为本地提交。后端 [Ruff、格式、mypy、离线锁和 Git 检查](../../../tmp/s07-evidence/s07-static-5c14a6a9b266/regression.json)通过。前端在该 HEAD 重跑 [96/96 单测](../../../tmp/r0810-release-5QUsXZSg/frontend-unit.log)、[类型检查](../../../tmp/r0810-release-5QUsXZSg/frontend-type.log)、[lint](../../../tmp/r0810-release-5QUsXZSg/frontend-lint.log)、[real 构建](../../../tmp/r0810-release-5QUsXZSg/frontend-build.log)。图表包 505.01 kB 的构建提示仍在。OpenAPI、共享契约和产品决策书逐字节相同。
+- **PASS，业务提交全仓回归**。`verify_s06.py pytest` 在独立 PostgreSQL 16.16 上运行 `tests` 的全部 726 项，726 通过，0 失败，0 跳过。`--reconcile s06-28458f8e9c69` 核对单份明细、隔离和回收。只读源码快照为 `8305619ae35b8cc90dccd61c66e1fad50025d80d28f658b2b1781036e77135f0`。运行期间工作树的出口验证工具改了镜像构建等待时间，这份收据对应 `04cd4d42`。[逐项结果](../../../tmp/s06-evidence/s06-28458f8e9c69/pytest.json) · [核对结果](../../../tmp/r0810-release-5QUsXZSg/regression-04cd4d42.json)
+- **FAIL，标准镜像首次复测**。固定 Python 镜像的元数据和内容解析分别耗时 124.5、124.0 秒，验证工具在 240 秒结束构建。修正只对 `compose build migrate` 使用同仓既有的 720 秒预算，采集请求、私有出口和运行检查的时限不变。[BuildKit 记录](../../../tmp/r0810-release-5QUsXZSg/standard-build-original.log)
+- **PASS，标准镜像和私有出口复测**。标准 Dockerfile 在 4 分 13 秒内完成。`egressf5ef3e6c1359b` 的专用 Worker 经 TLS 1.3 访问私有测试源。错误 SNI、端口、明文和测试 CA 的反例均通过。网关停止及 NXDOMAIN 时通路关闭，恢复 `off` 后原测试 PG/Redis 可用，项目已回收，真实站点请求数为 0。[构建](../../../tmp/r0810-release-5QUsXZSg/standard-build-fixed.log) · [完整出口检查](../../../tmp/r0810-release-5QUsXZSg/standard-egress-recheck.log)
+
 ## 归档复核与现行候选
 
 - **候选全仓与修复**：隔离 PG 快照 `321dd532` [722 PASS / 2 FAIL / 0 跳过](../../../tmp/s06-evidence/s06-b9f7493281cb/pytest.json)。一个自编迁站记录未注明新站址来源，另一个 9,999 行 CSV 前置查询超时。显式指明该迁站用例的来源，并合入下面的按修订查回执后，[原失败及 A10 反例 3/3](../../../tmp/s06-evidence/s06-18d2b2cdebca/pytest.json)。A01 替换当前资料、原批署名、混合窗口和贡献冲突均通过[回环 F 全链复验](../../../tmp/s07-evidence/s07-b-eecc3daf76c3/V01/result.json)，未对真实站点发出请求。
