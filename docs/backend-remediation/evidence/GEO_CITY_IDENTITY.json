@@ -1,0 +1,23 @@
+{
+  "dataset": "Natural Earth 1:10m Populated Places v5.1.2",
+  "license": "public domain",
+  "crs": "OGC:CRS84",
+  "coordinate_field": "geometry.coordinates",
+  "upstream_blob_sha256": "9b8e3de09048ef00dfc70357dbb9fa324493f214b5e0ae4daf1aa79a8d10116b",
+  "frontend_commit": "93b41162858c09fa73ffa1c31a4b0747ca416d6b",
+  "frontend_mocks": 46,
+  "frontend_existing_ne_ids": 46,
+  "frontend_max_abs_coordinate_delta_degrees": 5.000000000165983e-05,
+  "frontend_sample_sha256": "5d52581eebbce0a72f6e1494885d001cca22261e0167924ff89939fd7d99bd40",
+  "candidate_codes_cross_checked": 39,
+  "distinct_place_ids": 39,
+  "checked_csv_sha256": "6ce13faaee530700bdf4db53cc097b14966f69d9e64addb5af2737f512a17540",
+  "administrative_catalog": {
+    "url": "http://xzqh.mca.gov.cn/map",
+    "verified_on": "2026-12-04",
+    "http_status": 200,
+    "catalog_html_sha256": "74f84388fe0ae2009ac90f12202e28ba33481a9fda6672c067fe0fdf8b064038",
+    "code_source": "MCA public national division information platform. A matching administrative code does not establish a CNEMC CityIdentifier without its own source evidence."
+  },
+  "verified_formal_L_rows": 0
+}

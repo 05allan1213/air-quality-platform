@@ -1,0 +1,152 @@
+{
+  "run": "s07-b-3e4948dca9f3",
+  "scope": "R08 Shenzhen D authorized local AQI verification",
+  "status": "PASS",
+  "rejections": [
+    "external_network",
+    "persistent_data",
+    "foreign_bind",
+    "container_owner"
+  ],
+  "postgres_image": "sha256:1d5b02d3a9941fbd52437db4107f8c52d6297dac553ca1e5c299ebb3756b4857",
+  "postgres_container": "c69de15f4af6d04a09d87d79338fe03bd91de48f347632634ed574639ba2a6a8",
+  "source_sha256": "e5279e0b1de85361ed101528166e66a5e08b3e86b1c61ce796fa4417fa1c9499",
+  "sandbox_exit": 0,
+  "sandbox": {
+    "status": "PASS",
+    "network": {
+      "private_namespace": true,
+      "interfaces": [
+        "lo"
+      ],
+      "external_route": false,
+      "host_runtime_visible": false,
+      "loopback_tcp": true,
+      "namespace": "net:[4026532424]"
+    },
+    "database": {
+      "database": "s07_db_3e4948dca9f3",
+      "role": "s07_app_3e4948dca9f3",
+      "socket_only": true,
+      "postgres_version": "16.16",
+      "createdb": false,
+      "business_tables": 0,
+      "read_only": true
+    },
+    "source": "opendata.shenzhen",
+    "product": "city-aqi-daily",
+    "data_kind": "D",
+    "publisher": "深圳市生态环境局",
+    "resource_id": "29200/01003608",
+    "access_classification": "无条件开放",
+    "acquired_at_utc": "2026-12-04T03:30:04.069499+00:00",
+    "source_time_zone": "Asia/Shanghai",
+    "acquisition_http": 200,
+    "cnemc_mode": "off",
+    "days": [
+      "2026-12-01",
+      "2026-12-02"
+    ],
+    "verified_rows": 2,
+    "pg_batches": 1,
+    "pg_keys": 2,
+    "pg_current_revisions": 2,
+    "pg_receipts": 2,
+    "checks": {
+      "management_command": "import_shenzhen_daily",
+      "registration_command": "register_shenzhen_daily",
+      "registration_requires_explicit_use_confirmation": true,
+      "registration_replay_returns_original_grant": true,
+      "withdrawn_confirmation_cannot_reopen_grant": true,
+      "audit_transaction_rollback": true,
+      "single_audit_for_successful_batch": true,
+      "withdrawn_observations_and_directory_disposed": true,
+      "metadata_audit_remains_after_disposition": true,
+      "same_batch_replay": true,
+      "different_content_same_capture_denied": true,
+      "district_file_denied": true,
+      "station_file_denied": true,
+      "outside_declared_dates_denied": true,
+      "unauthorized_range_denied_before_file_open": true,
+      "revoked_use_denied_before_file_open": true,
+      "withdrawn_acquire_file_blocks_replay": true,
+      "withdrawn_process_local_blocks_replay": true,
+      "withdrawn_retain_normalized_blocks_replay": true,
+      "reader_cannot_import": true,
+      "anonymous_http": 403,
+      "authenticated_exact_http": 200,
+      "source_dates_and_values_match": true,
+      "source_attribution": true,
+      "unknown_standard_and_no_inferred_grade": true,
+      "missing_report_http": 200,
+      "missing_report_count": 0,
+      "hourly_control_and_daily_scope": true,
+      "other_source_city_http": 403,
+      "detail_export_http": 403,
+      "redistribution_denied": true,
+      "raw_fields_absent_from_postgres": true,
+      "withdrawn_display_http": 403,
+      "normalized_retention_remains": true
+    }
+  },
+  "postgres_exit": 0,
+  "remaining_resources": {
+    "containers": [],
+    "volumes": [],
+    "networks": []
+  },
+  "cleanup": true,
+  "catalog_only_run": {
+    "run": "s07-b-7a3c6cf2a4e9",
+    "scope": "R08 Shenzhen D authorized local AQI verification",
+    "status": "PASS",
+    "rejections": [
+      "external_network",
+      "persistent_data",
+      "foreign_bind",
+      "container_owner"
+    ],
+    "postgres_image": "sha256:1d5b02d3a9941fbd52437db4107f8c52d6297dac553ca1e5c299ebb3756b4857",
+    "postgres_container": "6f13b0f601ae31fa70f50e4ccfc4e7b7b67db63765e69149cc1da19e2be14b36",
+    "source_sha256": "e5279e0b1de85361ed101528166e66a5e08b3e86b1c61ce796fa4417fa1c9499",
+    "sandbox_exit": 0,
+    "sandbox": {
+      "status": "PASS",
+      "network": {
+        "private_namespace": true,
+        "interfaces": [
+          "lo"
+        ],
+        "external_route": false,
+        "host_runtime_visible": false,
+        "loopback_tcp": true,
+        "namespace": "net:[4026532487]"
+      },
+      "database": {
+        "database": "s07_db_7a3c6cf2a4e9",
+        "role": "s07_app_7a3c6cf2a4e9",
+        "socket_only": true,
+        "postgres_version": "16.16",
+        "createdb": false,
+        "business_tables": 0,
+        "read_only": true
+      },
+      "source": "opendata.shenzhen",
+      "verified_rows": 2,
+      "catalog_only_withdrawal": true,
+      "aqi_retention_and_display_permitted": true,
+      "authorized_exact_before": 200,
+      "still_stored_before_sweep": 2,
+      "exact_before_and_after_sweep": 403,
+      "reports_and_directory_disposed": true,
+      "single_metadata_audit_retained": true
+    },
+    "postgres_exit": 0,
+    "remaining_resources": {
+      "containers": [],
+      "volumes": [],
+      "networks": []
+    },
+    "cleanup": true
+  }
+}

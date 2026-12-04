@@ -1,0 +1,154 @@
+{
+  "received_utc": "2026-12-04T03:13:52.957050+00:00",
+  "database_container": "air-quality-platform-db-1",
+  "volume": "air-quality-platform_pgdata",
+  "image": "postgres:16-alpine@sha256:1d5b02d3a9941fbd52437db4107f8c52d6297dac553ca1e5c299ebb3756b4857",
+  "origin": [
+    "container exited before and after",
+    "read-only volume mount",
+    "pg_controldata shut down",
+    "source pg_control unchanged"
+  ],
+  "session": [
+    "single-user PostgreSQL engine against volatile overlay",
+    "no network",
+    "no cgroup swap",
+    "tmpfs noswap",
+    "read-only transaction",
+    "sandbox removed"
+  ],
+  "transaction": {
+    "isolation": "repeatable read",
+    "read_only": "on"
+  },
+  "migration_heads": {
+    "rows": [
+      {
+        "app": "collection",
+        "latest": "0008_skipped_schedule_range",
+        "applied": 8
+      },
+      {
+        "app": "observations",
+        "latest": "0010_online_endpoint_grants",
+        "applied": 10
+      }
+    ]
+  },
+  "products": {
+    "rows": [
+      {
+        "jobs": 1,
+        "runs": 1,
+        "family": "C",
+        "product": "city-live-hour",
+        "receipts": 7,
+        "city_keys": 7,
+        "namespace": "cnemc",
+        "scheduled": 0,
+        "city_hours": 1,
+        "enabled_jobs": 0,
+        "station_keys": 0,
+        "city_distinct": 1,
+        "station_hours": 0,
+        "city_last_hour": "2026-11-22T09:00:00+00:00",
+        "city_revisions": 7,
+        "station_epochs": 0,
+        "city_first_hour": "2026-11-22T09:00:00+00:00",
+        "city_report_dates": 0,
+        "requests_reserved": 1,
+        "finished_responded": 1,
+        "jobs_with_due_time": 0,
+        "station_report_dates": 0,
+        "city_current_revisions": 7,
+        "city_undisputed_aqi_hours": 1,
+        "city_revision_raw_unit_field_count": 0,
+        "city_revision_raw_value_field_count": 0
+      }
+    ]
+  },
+  "non_synthetic_products_by_family": {
+    "rows": [
+      {
+        "family": "C",
+        "products": 1
+      },
+      {
+        "family": "D",
+        "products": 0
+      },
+      {
+        "family": "H",
+        "products": 0
+      },
+      {
+        "family": "L",
+        "products": 0
+      },
+      {
+        "family": "S",
+        "products": 0
+      },
+      {
+        "family": "T",
+        "products": 0
+      }
+    ]
+  },
+  "collection_runs": {
+    "rows": [
+      {
+        "runs": 1,
+        "status": "finished",
+        "endpoint": "A03",
+        "request_state": "responded",
+        "last_fetched_utc": "2026-11-22T09:30:19.647191+00:00",
+        "first_fetched_utc": "2026-11-22T09:30:19.647191+00:00"
+      }
+    ]
+  },
+  "cnemc_grant_operations": {
+    "rows": [
+      {
+        "grants": 1,
+        "product": "city-live-hour",
+        "audience": "platform",
+        "operation": "acquire_online",
+        "active_allow_rows": 0,
+        "max_total_request_ceiling": 1
+      },
+      {
+        "grants": 1,
+        "product": "city-live-hour",
+        "audience": "local_authenticated",
+        "operation": "display",
+        "active_allow_rows": 1,
+        "max_total_request_ceiling": null
+      },
+      {
+        "grants": 1,
+        "product": "city-live-hour",
+        "audience": "platform",
+        "operation": "process_local",
+        "active_allow_rows": 1,
+        "max_total_request_ceiling": null
+      },
+      {
+        "grants": 1,
+        "product": "city-live-hour",
+        "audience": "platform",
+        "operation": "retain_normalized",
+        "active_allow_rows": 1,
+        "max_total_request_ceiling": null
+      },
+      {
+        "grants": 1,
+        "product": "city-live-hour",
+        "audience": "operator",
+        "operation": "review",
+        "active_allow_rows": 1,
+        "max_total_request_ceiling": null
+      }
+    ]
+  }
+}
