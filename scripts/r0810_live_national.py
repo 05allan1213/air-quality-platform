@@ -542,8 +542,14 @@ def api_snapshot(client, product, timepoint, rows):
 
 
 def api_hourly(client, product, rows, last):
-    expected = {}
     hours = (FIRST - HOUR, FIRST) if last == FIRST else (FIRST - HOUR, FIRST, SECOND)
+    points = verify_hour_grid(client, product, rows, hours)
+    require(all(p["comparable"] > 0 for p in points[1:]), "empty_comparable_hour")
+    return points
+
+
+def verify_hour_grid(client, product, rows, hours):
+    expected = {}
     for hour in hours:
         values = [
             (value, grade)
@@ -558,8 +564,8 @@ def api_hourly(client, product, rows, last):
         expected[hour] = (sum(grade <= 2 for _, grade in values), len(values))
     args = {
         "product": product,
-        "start": (FIRST - HOUR).isoformat(),
-        "end": (last + HOUR).isoformat(),
+        "start": hours[0].isoformat(),
+        "end": (hours[-1] + HOUR).isoformat(),
         "standard_series": STANDARD,
     }
     status, hourly = client.call(API + "hourly/?" + urlencode(args))
@@ -574,13 +580,16 @@ def api_hourly(client, product, rows, last):
         good, total = expected[hour]
         require((point["good"], point["comparable"]) == (good, total), "hourly_vs_sql")
         require(point["expected"] is None and point["coverage"] == "unknown", "roster_unknown")
-        require(point["state"] == ("ok" if total else "no_data"), "hourly_state")
+        present = any(row[0] == hour for row in rows)
+        require(
+            point["state"] == ("ok" if total else "no_comparable" if present else "no_data"),
+            "hourly_state",
+        )
         require(point["ratio"] == (good / total if total else None), "hourly_ratio")
         verify_points.append(
             {key: point[key] for key in ("at", "good", "comparable", "ratio", "state")}
         )
     require([as_time(p["at"]) for p in verify_points] == list(expected), "hourly_order")
-    require(all(expected[hour][1] > 0 for hour in hours[1:]), "empty_comparable_hour")
     return verify_points
 
 

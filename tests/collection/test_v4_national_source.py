@@ -25,6 +25,52 @@ LIMITS = dict(min_interval_seconds=0, max_concurrent=1, period_seconds=60, max_r
 
 
 @pytest.mark.django_db
+def test_local_thesis_edition_keeps_historical_sample_separate(settings, django_user_model):
+    settings.CNEMC_MODE = "off"
+    owner = django_user_model.objects.create_superuser("thesis-source-check")
+    call_command("init_public_catalog")
+    product = Product.objects.get(code="city-list-hour")
+    sample = next(
+        row for row in publication_material()["cnemc"] if row["version"] == "local-sample-20261204"
+    )
+    card = dict(
+        code=product.code,
+        attribution=product.attribution,
+        evidence=product.evidence,
+        source_reference={"dataset": sample["dataset"], "version": "local-thesis-facts-v1"},
+    )
+    target = datetime(2026, 12, 5, 0, tzinfo=UTC)
+    manifest = dict(
+        namespace="cnemc",
+        collection_limits=LIMITS,
+        products=[card],
+        jobs=[
+            dict(
+                product=product.code,
+                executor=owner.pk,
+                selection={"mode": "all"},
+                cadence=3600,
+                first_due=(target + timedelta(minutes=30)).isoformat(),
+            )
+        ],
+    )
+    registered = install(owner.pk, manifest)
+    old = SourceReference.objects.create(source=product.source, **sample)
+    assert install(owner.pk, manifest) == registered
+    job = Job.objects.get(pk=registered["jobs"][0])
+    assert not job.enabled and not Run.objects.exists()
+    assert not publication_sources(product.source).filter(pk=old.pk).exists()
+    with pytest.raises(Denied, match="unregistered_profile"):
+        admission(job, owner.pk, target, target + timedelta(hours=1), allow_paused=True)
+    settings.CNEMC_MODE = "periodic"
+    assert admission(job, owner.pk, target, target + timedelta(hours=1), allow_paused=True) == (
+        LIMITS,
+        None,
+    )
+    assert grant_count() == 0
+
+
+@pytest.mark.django_db
 def test_a01_material_bound_to_connector_and_receipt(settings, django_user_model):
     owner = django_user_model.objects.create_superuser("a01-source-check")
     settings.CNEMC_FIXTURE_HTTP = True

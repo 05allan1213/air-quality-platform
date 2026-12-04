@@ -57,6 +57,31 @@ try {
     const map = page.getByRole('region', { name: '全国城市地图' })
     const trend = page.getByRole('region', { name: '全国逐时优良占比' })
     const list = page.getByRole('region', { name: '获准显示的城市快照' })
+    if (sample.aggregate) {
+      stage = 'summary_and_ranking'
+      const { distribution, comparable, leaders } = sample.aggregate
+      const totals = snapshot.summary
+      const group = totals.groups[standard]
+      require(totals.covered_city_count === rows.length && totals.summary_eligible_city_count === rows.length
+        && totals.expected === null && totals.completeness === 'unknown' && group.ranked_city_count === comparable
+        && same(group.distribution, distribution))
+      require(snapshot.ranking.state === 'ok' && snapshot.ranking.rows.length === leaders.length)
+      const details = list.locator('details.formal-summary')
+      await details.locator('summary').click()
+      const text = await details.innerText()
+      require(text.includes(`获准汇总城市数 ${rows.length} · 覆盖城市 ${rows.length} · 应到未知`)
+        && text.includes(`${comparable} 个可排序城市`))
+      for (const [grade, cities] of Object.entries(distribution)) require(text.includes(`${grade} 级 ${cities} 城`))
+      const ranked = details.getByRole('list', { name: 'AQI 排名预览' }).locator('li')
+      require(await ranked.count() === leaders.length)
+      for (const [i, expected] of leaders.entries()) {
+        const row = snapshot.ranking.rows[i]
+        require(row.city === expected.city && row.name === expected.name && row.grade === expected.grade
+          && row.rank === expected.rank && Number(row.aqi) === Number(expected.aqi))
+        require((await ranked.nth(i).innerText()).trim() === `第 ${expected.rank} 名 · ${expected.name} · AQI ${row.aqi}`)
+      }
+      await details.locator('summary').click()
+    }
     stage = 'map'
     await map.locator('.map-pin').first().waitFor()
     const mapped = (await map.locator('.map-pin').evaluateAll(nodes => nodes.map(n => Number(n.getAttribute('data-city-id'))))).sort((a, b) => a - b)
@@ -112,7 +137,8 @@ try {
     await map.locator(`.map-pin[data-city-id="${selected}"][aria-pressed="true"]`).waitFor()
     await list.locator('tbody tr[aria-current="true"]').waitFor()
     summaries.push({ at, city_rows: presented.length, pins: mapped.length, hourly_grid: hourlyRows.length,
-      comparable_hours: comparable.length, map_selection: true })
+      comparable_hours: comparable.length, map_selection: true,
+      ...(sample.aggregate ? { ranking_rows: sample.aggregate.leaders.length, summary_matched: true } : {}) })
   }
   stage = 'same_origin'
   require(outbound.length === 0 && errors.length === 0)
