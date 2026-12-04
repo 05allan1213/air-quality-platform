@@ -182,7 +182,7 @@ class Children:
 
     def stop(self):
         forced = False
-        order = ["beat", "worker", "s03_reconcile_due", "s02_dispose_due", "web"]
+        order = ["beat", "worker", "s03_reconcile_due", "web"]
         for name in order:
             if name not in self.children:
                 continue

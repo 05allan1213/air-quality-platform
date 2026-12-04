@@ -1,6 +1,5 @@
 """Durable due work. The filesystem is reconciled before a job can become complete."""
 
-import json
 import os
 import stat
 from datetime import date, datetime, time, timedelta
@@ -11,7 +10,6 @@ from django.conf import settings
 from django.db import DatabaseError, transaction
 from django.db.models import Q
 from django.db.models.expressions import RawSQL
-from django_celery_beat.models import ClockedSchedule, IntervalSchedule, PeriodicTask
 
 from .controlled_storage import bound_directory, directory, unlink_from
 from .import_uci import MAX_ARCHIVE_BYTES
@@ -49,27 +47,8 @@ PACKAGE_SCOPE = Scope("beijing", "*", "*", date(2013, 3, 1), date(2017, 3, 1))
 
 
 def schedule(product, due_at, reason):
-    job = DispositionJob.objects.create(product=product, due_at=due_at, reason=reason)
-    clocked, _ = ClockedSchedule.objects.get_or_create(clocked_time=due_at)
-    PeriodicTask.objects.create(
-        name=f"s02.due.{job.pk}",
-        task="observations.dispose",
-        queue=settings.CELERY_TASK_ROUTES["observations.dispose"]["queue"],
-        clocked=clocked,
-        one_off=True,
-        args=json.dumps([product.pk]),
-    )
-    interval, _ = IntervalSchedule.objects.get_or_create(every=30, period=IntervalSchedule.SECONDS)
-    PeriodicTask.objects.update_or_create(
-        name="s02.reconcile",
-        defaults=dict(
-            interval=interval,
-            task="observations.dispose",
-            queue=settings.CELERY_TASK_ROUTES["observations.dispose"]["queue"],
-            enabled=True,
-        ),
-    )
-    return job
+    # Keep historical obligations available to legacy readers during migration.
+    return DispositionJob.objects.create(product=product, due_at=due_at, reason=reason)
 
 
 def private_dir():

@@ -456,7 +456,12 @@ def ingest_batch(actor_id, product_id, identity, profile, candidates, *, stage_i
         product=product,
         identity=identity,
         profile=profile,
-        defaults={"fetched_at": candidates[0].data.fetched_at},
+        defaults={
+            "fetched_at": candidates[0].data.fetched_at,
+            "source_reference_id": (
+                stage.source_reference_id if product.family == "H" else product.source_reference_id
+            ),
+        },
     )
     ctx.batch = batch
     for i, c in enumerate(candidates, 1):

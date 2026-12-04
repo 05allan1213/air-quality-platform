@@ -5,7 +5,7 @@ services:
       S03_FIXTURE_HTTP: "1"
   worker:
     # Both consumers use one late-ACK slot so a held request cannot prefetch its competitor.
-    command: [sh, -ec, 'python backend/manage.py s02_dispose_due && python backend/manage.py s03_reconcile_due && exec celery -A config worker -l INFO -Q s01.fixture,s02.history,s03.collection --concurrency=1 --prefetch-multiplier=1']
+    command: [sh, -ec, 'python backend/manage.py s03_reconcile_due && exec celery -A config worker -l INFO -Q s01.fixture,s02.history,s03.collection --concurrency=1 --prefetch-multiplier=1']
     environment:
       S03_FIXTURE_HTTP: "1"
     depends_on:
@@ -29,6 +29,6 @@ services:
     extends:
       file: compose.yaml
       service: worker
-    command: [sh, -ec, 'python backend/manage.py s02_dispose_due && python backend/manage.py s03_reconcile_due && exec python scripts/s03_worker.py']
+    command: [sh, -ec, 'python backend/manage.py s03_reconcile_due && exec python scripts/s03_worker.py']
     depends_on:
       s03-origin: {condition: service_healthy}

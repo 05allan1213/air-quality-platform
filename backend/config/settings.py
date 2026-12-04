@@ -135,11 +135,15 @@ CELERY_TASK_ROUTES = {
     "collection.execute_run": {"queue": "s03.collection"},
     "collection.reconcile_due": {"queue": "s03.collection"},
     "observations.import_history": {"queue": "s02.history"},
-    "observations.dispose": {"queue": "s02.history"},
 }
 
-# Worker startup also runs dispose_due; this bounded sweep covers idle ticket expiry.
+# Expire private export metadata independently of observation retention.
 CELERY_BEAT_SCHEDULE = {
+    "v4.expired-import-stages": {
+        "task": "observations.expire_stages",
+        "schedule": 60.0,
+        "options": {"queue": "s02.history"},
+    },
     "s05.expired-private-metadata": {
         "task": "observations.expire_research",
         "schedule": 60.0,

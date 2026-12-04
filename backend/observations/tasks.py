@@ -1,8 +1,7 @@
 from celery import shared_task
 from celery.utils.log import get_task_logger
 
-from .disposition import dispose_due
-from .history import consume
+from .history import consume, expire_stages
 
 logger = get_task_logger(__name__)
 
@@ -16,14 +15,13 @@ def process_history(attempt_id):
     logger.info("history_end attempt=%s state=%s", attempt_id, state)
 
 
-@shared_task(name="observations.dispose", ignore_result=True)
-def dispose(product_id=None):
-    dispose_due(product_id)
-    logger.info("disposition_end product=%s", product_id)
-
-
 @shared_task(name="observations.expire_research", ignore_result=True)
 def expire_research():
     from .research_disposition import cleanup_expired
 
     cleanup_expired()
+
+
+@shared_task(name="observations.expire_stages", ignore_result=True)
+def expire_import_stages():
+    expire_stages()

@@ -151,3 +151,36 @@ def test_orphan_catalog_lock_timeout_leaves_registered_cleanup_committed(
         assert job_state(job)[0] is not None
         assert not path.exists()
     dispose_due()
+
+
+def test_stage_expiry_runs_without_reconciling_observations(staged_file):
+    stage, path, job = staged_file
+    history.expire_stages()
+    assert path.is_file()
+    expire(stage)
+    history.expire_stages()
+    stage.refresh_from_db()
+    assert stage.state == "cleared" and not path.exists()
+    assert job_state(job) == (None, "")
+
+
+def test_one_unavailable_file_does_not_starve_later_expirations(staged_file):
+    stage, path, job = staged_file
+    expire(stage)
+    StagedInput.objects.filter(pk=stage.pk).update(volume_generation=None)
+    later = StagedInput.objects.create(
+        owner=stage.owner,
+        product=stage.product,
+        created_at=stage.created_at,
+        expires_at=clock(),
+        state="ready",
+        volume_generation=stage.volume_generation,
+    )
+    later_path = path.parent / str(later.pk)
+    later_path.write_bytes(PAYLOAD)
+    later_path.chmod(0o600)
+    with pytest.raises(OSError, match="stage_cleanup_pending"):
+        history.expire_stages(batch_size=1)
+    later.refresh_from_db()
+    assert later.state == "cleared" and not later_path.exists()
+    assert path.is_file() and job_state(job) == (None, "")

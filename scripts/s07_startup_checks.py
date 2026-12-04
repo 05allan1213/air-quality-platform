@@ -65,7 +65,13 @@ def prepare(env, work):
         "from django.contrib.auth.models import Permission; "
         "actor = get_user_model().objects.create_user(username='fixture_operator', "
         "password=os.environ['V02_FIXTURE_PASSWORD']); "
-        "actor.user_permissions.add(Permission.objects.get(codename='run_fixture'))"
+        "actor.user_permissions.add(Permission.objects.get(codename='run_fixture')); "
+        "from observations.models import DispositionJob, Product, Source; "
+        "from django.utils.timezone import now; "
+        "source=Source.objects.create(namespace='fixture.startup', publisher='F'); "
+        "product=Product.objects.create(source=source, code='L', family='F', shape='L', "
+        "level='city', synthetic=True); "
+        "DispositionJob.objects.create(product=product, due_at=now(), reason='startup_sentinel')"
     )
     password = secrets.token_hex(24)
     for args in (
@@ -321,8 +327,12 @@ class StartupChecks:
             listener.listen()
             self.negative("wrong_port", "web_port_unavailable", "web")
             self.negative("dev_wrong_port", "web_port_unavailable", "web", "--dev")
-        for command in ("s02_dispose_due", "s03_reconcile_due"):
-            self.negative(command + "_failure", command + "_exited_1", "worker", inject=command)
+        self.negative(
+            "s03_reconcile_due_failure",
+            "s03_reconcile_due_exited_1",
+            "worker",
+            inject="s03_reconcile_due",
+        )
         self.negative("wrong_queue", "worker_queue_mismatch", "worker", inject="wrong_queue")
         with connect(self.env, write=True) as db:
             with self.launch("default_all") as (proc, events, entry):
@@ -330,6 +340,12 @@ class StartupChecks:
                 self.pulse(db, entry)
                 self.http_checks(db, entry)
                 self.task(db, password, entry)
+                parked = db.execute(
+                    "SELECT count(*) FROM observations_dispositionjob "
+                    "WHERE reason='startup_sentinel' AND completed_at IS NULL"
+                ).fetchone()
+                require(parked == (1,), "legacy_cleanup_ran_at_startup")
+                entry["legacy_due_job_still_pending"] = parked[0]
                 self.terminate(proc, signal.SIGTERM, entry)
         for role in ("beat", "worker"):
             with self.launch("standalone_" + role, role) as (proc, events, entry):
@@ -429,7 +445,7 @@ def verify(root, guards):
 
 def injected_main(fault, args):
     """Run the same launcher with one failing real subprocess configuration."""
-    require(fault in {"wrong_queue", "s02_dispose_due", "s03_reconcile_due"}, "unknown_fault")
+    require(fault in {"wrong_queue", "s03_reconcile_due"}, "unknown_fault")
     require(args == ["worker"], "invalid_fault_target")
     original_environment = os.environ.copy()
     env = original_environment | {"S02_STAGE_DIR": original_environment["AQ_HOST_ROOT"] + "/stage"}
@@ -446,7 +462,7 @@ def injected_main(fault, args):
     start = Children.start
 
     def injected_start(self, component, argv, **options):
-        if fault == component and component in {"s02_dispose_due", "s03_reconcile_due"}:
+        if fault == component == "s03_reconcile_due":
             options["extra_env"] = {"POSTGRES_PASSWORD": secrets.token_hex(24)}
         if component == "worker" and fault == "wrong_queue":
             argv = list(argv)

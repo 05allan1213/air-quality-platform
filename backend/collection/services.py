@@ -422,12 +422,13 @@ def reserve(run_id, owner):
         return None
     if not can_fetch(job, w.target_end, now, run.endpoint):
         raise Denied("backfill_unavailable")
+    run.source_reference_id = job.product.source_reference_id
     run.request_state = "possible"
     run.reserved_at = now
     from .adapters.transport import HTTP_DEADLINE
 
     run.occupied_until = now + timedelta(seconds=HTTP_DEADLINE + 2)
-    run.save(update_fields=["request_state", "reserved_at", "occupied_until"])
+    run.save(update_fields=["source_reference", "request_state", "reserved_at", "occupied_until"])
     guard_update(run, owner, lease_until=now + LEASE)
     if run.endpoint:
         return (

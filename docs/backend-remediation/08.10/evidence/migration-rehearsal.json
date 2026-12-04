@@ -1,0 +1,213 @@
+{
+  "status": "PASS",
+  "origin": "F",
+  "scope": "08.10 Step 2 PostgreSQL forward migration rehearsal after L2 changes",
+  "old_schema_seed_commits": {
+    "standard": "6395e3940b6c73f0c6fa06c7f1600eb73bfaa075",
+    "baseline": "6b76c80fd70df82f509450ef4e660d7e204eca3f"
+  },
+  "workspace_head_at_snapshot": "3072cb78afaac2827561cd59c24f6624dbe48536",
+  "workspace_source_snapshot_sha256": "c7ff87ecd4dc6bf6ce585fb5d623b35d1daa0eb2ef113b5b3b60641cebba2cfc",
+  "migration_files_sha256_before_and_after": {
+    "backend/observations/migrations/0021_park_legacy_disposition.py": "dfd57af2173cd42466fbc9b19133a13afa3544516554adc8437354ab13f88862",
+    "backend/observations/migrations/0022_dataset_source_reference.py": "60507baed513c23b43a0f7d1004d6217b470fcd7713356273e1928a23ceb23ba",
+    "backend/collection/migrations/0011_run_source_reference.py": "8ec2c17cb157ccb70bba497bde50544019a8c7cfc3ba5f09cb8eda1b293e51d0"
+  },
+  "isolation": "private PG socket, tmpfs data, Docker no network, read-only repeatable-read inventory",
+  "comparison": "All preexisting table columns by SQL count and ordered SHA-256, with auth permission, content type and migration tables filtered to original IDs to allow additive metadata.",
+  "real_database_migration": "NOT RUN",
+  "scenarios": [
+    {
+      "scenario": "cold",
+      "status": "PASS",
+      "postgres_version": "16.16",
+      "heads_before": {},
+      "heads_after": {
+        "accounts": "0007_alter_accountstate_options",
+        "collection": "0011_run_source_reference",
+        "observations": "0022_dataset_source_reference",
+        "samples": "0002_local_grants"
+      },
+      "rerun_unchanged": true,
+      "preexisting_validated_pk_fk_preserved": 0,
+      "final_validated_pk_fk": 200,
+      "joined_receipt_revision_run_window_batch_with_watermark": 0,
+      "staged_input_import_attempt_batch_owner_lineage": 0,
+      "pre_reference_product_source_swap_sqlstate": null,
+      "new_triggers_enabled": [
+        "v4_batch_source",
+        "v4_product_source",
+        "v4_reference_version"
+      ],
+      "migration_plan_count_before": 81,
+      "migration_plan_count_after": 0,
+      "original_columns_and_row_counts_equal": null,
+      "preexisting_tables_compared": 0,
+      "preexisting_nonempty_tables_compared": 0,
+      "selected_fixture_row_counts": {},
+      "dataset_reference_foreign_keys_validated": 5,
+      "dataset_reference_null_and_nonnull_counts": {
+        "observations_product": {
+          "null": 0,
+          "non_null": 0
+        },
+        "observations_batch": {
+          "null": 0,
+          "non_null": 0
+        },
+        "observations_stagedinput": {
+          "null": 0,
+          "non_null": 0
+        },
+        "collection_run": {
+          "null": 0,
+          "non_null": 0
+        }
+      },
+      "dataset_reference_rows_created": 0,
+      "container_cleaned_up": true
+    },
+    {
+      "scenario": "standard",
+      "status": "PASS",
+      "postgres_version": "16.16",
+      "heads_before": {
+        "collection": "0008_skipped_schedule_range",
+        "observations": "0010_online_endpoint_grants",
+        "samples": "0002_local_grants"
+      },
+      "heads_after": {
+        "accounts": "0007_alter_accountstate_options",
+        "collection": "0011_run_source_reference",
+        "observations": "0022_dataset_source_reference",
+        "samples": "0002_local_grants"
+      },
+      "rerun_unchanged": true,
+      "preexisting_validated_pk_fk_preserved": 120,
+      "final_validated_pk_fk": 200,
+      "joined_receipt_revision_run_window_batch_with_watermark": 7,
+      "staged_input_import_attempt_batch_owner_lineage": 1,
+      "pre_reference_product_source_swap_sqlstate": "23514",
+      "new_triggers_enabled": [
+        "v4_batch_source",
+        "v4_product_source",
+        "v4_reference_version"
+      ],
+      "migration_plan_count_before": 25,
+      "migration_plan_count_after": 0,
+      "original_columns_and_row_counts_equal": true,
+      "preexisting_tables_compared": 43,
+      "preexisting_nonempty_tables_compared": 22,
+      "selected_fixture_row_counts": {
+        "auth_user": 2,
+        "django_session": 1,
+        "observations_batch": 1,
+        "observations_cityobservation": 7,
+        "observations_cityrevision": 7,
+        "observations_importattempt": 1,
+        "observations_qualityissue": 1,
+        "observations_receipt": 7,
+        "observations_stagedinput": 1,
+        "collection_job": 2,
+        "collection_workwindow": 2,
+        "collection_run": 2,
+        "collection_runitem": 7
+      },
+      "dataset_reference_foreign_keys_validated": 5,
+      "dataset_reference_null_and_nonnull_counts": {
+        "observations_product": {
+          "null": 1,
+          "non_null": 0
+        },
+        "observations_batch": {
+          "null": 1,
+          "non_null": 0
+        },
+        "observations_stagedinput": {
+          "null": 1,
+          "non_null": 0
+        },
+        "collection_run": {
+          "null": 2,
+          "non_null": 0
+        }
+      },
+      "dataset_reference_rows_created": 0,
+      "container_cleaned_up": true
+    },
+    {
+      "scenario": "baseline",
+      "status": "PASS",
+      "postgres_version": "16.16",
+      "heads_before": {
+        "accounts": "0007_alter_accountstate_options",
+        "collection": "0010_schedule_plans",
+        "observations": "0020_cityidentifier_map_place_id",
+        "samples": "0002_local_grants"
+      },
+      "heads_after": {
+        "accounts": "0007_alter_accountstate_options",
+        "collection": "0011_run_source_reference",
+        "observations": "0022_dataset_source_reference",
+        "samples": "0002_local_grants"
+      },
+      "rerun_unchanged": true,
+      "preexisting_validated_pk_fk_preserved": 194,
+      "final_validated_pk_fk": 200,
+      "joined_receipt_revision_run_window_batch_with_watermark": 7,
+      "staged_input_import_attempt_batch_owner_lineage": 1,
+      "pre_reference_product_source_swap_sqlstate": "23514",
+      "new_triggers_enabled": [
+        "v4_batch_source",
+        "v4_product_source",
+        "v4_reference_version"
+      ],
+      "migration_plan_count_before": 3,
+      "migration_plan_count_after": 0,
+      "original_columns_and_row_counts_equal": true,
+      "preexisting_tables_compared": 63,
+      "preexisting_nonempty_tables_compared": 28,
+      "selected_fixture_row_counts": {
+        "auth_user": 2,
+        "django_session": 1,
+        "accounts_accountstate": 2,
+        "accounts_favorite": 2,
+        "accounts_savedquery": 2,
+        "accounts_savedquerytarget": 2,
+        "accounts_exportticket": 1,
+        "observations_batch": 1,
+        "observations_cityobservation": 7,
+        "observations_cityrevision": 7,
+        "observations_importattempt": 1,
+        "observations_qualityissue": 1,
+        "observations_receipt": 7,
+        "observations_stagedinput": 1,
+        "collection_job": 2,
+        "collection_workwindow": 2,
+        "collection_run": 2,
+        "collection_runitem": 7
+      },
+      "dataset_reference_foreign_keys_validated": 5,
+      "dataset_reference_null_and_nonnull_counts": {
+        "observations_product": {
+          "null": 1,
+          "non_null": 0
+        },
+        "observations_batch": {
+          "null": 1,
+          "non_null": 0
+        },
+        "observations_stagedinput": {
+          "null": 1,
+          "non_null": 0
+        },
+        "collection_run": {
+          "null": 2,
+          "non_null": 0
+        }
+      },
+      "dataset_reference_rows_created": 0,
+      "container_cleaned_up": true
+    }
+  ]
+}

@@ -53,6 +53,7 @@ def batch_for(run):
     if run.batch_id is None:
         run.batch = Batch.objects.create(
             product=run.job.product,
+            source_reference_id=run.source_reference_id,
             profile=run.job.profile,
             identity=None,
             acquired_at=run.reserved_at,

@@ -1,0 +1,26 @@
+{
+  "origin": "F / injected failure",
+  "pg": {
+    "run": "s06-b8cb89509be1",
+    "source": "12cd80619c609c3ae875d0747ce4bdc997c575b1c3c9d1d92bdefa959dba1461",
+    "selectors": [
+      "tests/test_v4_sources.py",
+      "tests/test_s06_controlled_storage.py",
+      "tests/test_observation_disposition.py",
+      "tests/test_s06_history_generation.py",
+      "tests/collection/test_collection_postgres.py::test_reserved_request_keeps_source_version_across_fetch"
+    ],
+    "exit_code": 0,
+    "summary": {
+      "PASS": 22,
+      "FAIL": 0,
+      "NOT RUN": 0
+    }
+  },
+  "host": {
+    "run": "s07-b-506b6084f556",
+    "status": "PASS",
+    "cases": 19,
+    "pending_legacy_jobs_after_start": 1
+  }
+}

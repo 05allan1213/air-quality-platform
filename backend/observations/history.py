@@ -9,11 +9,12 @@ from uuid import UUID
 
 from accounts.research_session import SessionCheck, lock_users_and_groups
 from django.db import transaction
+from django.db.models import Q
 from kombu.exceptions import OperationalError
 from samples.normalization import Rejected
 
 from .controlled_storage import bound_directory, register_volume
-from .disposition import PACKAGE_SCOPE, clear_stage, private_dir, schedule
+from .disposition import PACKAGE_SCOPE, clear_stage, private_dir
 from .import_uci import MAX_ARCHIVE_BYTES, PROFILE, read_archive, validate_archive
 from .loss import require_continuous
 from .models import ImportAttempt, Product, StagedInput
@@ -69,12 +70,12 @@ def stage_uci(actor_id, stream):
         created = clock()
         stage = StagedInput.objects.create(
             product=product,
+            source_reference_id=product.source_reference_id,
             owner_id=actor_id,
             created_at=created,
             expires_at=created + timedelta(minutes=20),
             volume_generation=volume,
         )
-        schedule(product, stage.expires_at, "stage_expiry")
     try:
         with transaction.atomic():
             product = locked_product(product.pk)
@@ -107,18 +108,57 @@ def cleanup(stage_id):
     # Persist the obligation first. A failed unlink must be discoverable on recovery.
     with transaction.atomic():
         pk = StagedInput.objects.values_list("product_id", flat=True).get(pk=stage_id)
-        product = locked_product(pk)
+        locked_product(pk)
         stage = StagedInput.objects.get(pk=stage_id)
         if stage.state == "cleared":
             return
         stage.state = "cleanup_pending"
         stage.save(update_fields=["state"])
-        job = schedule(product, clock(), "stage_cleanup")
     with transaction.atomic():
         locked_product(pk)
-        clear_stage(stage)
-        job.completed_at = clock()
-        job.save(update_fields=["completed_at"])
+        stage.refresh_from_db()
+        if stage.state != "cleared":
+            clear_stage(stage)
+            ImportAttempt.objects.filter(stage=stage, state="pending").update(
+                state="rejected", error_code="invalid_stage", finished_at=clock()
+            )
+
+
+def expire_stages(batch_size=200):
+    cutoff = clock()
+    pending = (
+        StagedInput.objects.exclude(state="cleared")
+        .filter(
+            Q(expires_at__lte=cutoff)
+            | Q(state="cleanup_pending")
+            | Q(product__source__namespace=NAMESPACE)
+        )
+        .order_by("expires_at", "pk")
+    )
+    failed = False
+    for stage_id, product_id, expires_at, state, created_at in pending.values_list(
+        "pk", "product_id", "expires_at", "state", "created_at"
+    ).iterator(chunk_size=batch_size):
+        if expires_at > cutoff and state != "cleanup_pending":
+            # Unexpired legacy UCI uploads can lose their raw-file basis before the local TTL.
+            with transaction.atomic():
+                product = locked_product(product_id)
+                now = clock()
+                try:
+                    applicable(product, "retain_raw", PACKAGE_SCOPE, {"archive"}, now)
+                    require_continuous(
+                        product, "retain_raw", PACKAGE_SCOPE, {"archive"}, now, since=created_at
+                    )
+                except Denied:
+                    pass
+                else:
+                    continue
+        try:
+            cleanup(stage_id)
+        except OSError:
+            failed = True
+    if failed:
+        raise OSError("stage_cleanup_pending")
 
 
 def submit(actor_id, payload, *, request=None):

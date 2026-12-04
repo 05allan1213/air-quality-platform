@@ -24,8 +24,29 @@ class Source(models.Model):
     collection_resume_after = models.DateTimeField(null=True, blank=True)
 
 
+class SourceReference(models.Model):
+    """The dated source material used for a dataset, shared across applicable products."""
+
+    source = models.ForeignKey(Source, on_delete=models.PROTECT)
+    dataset = text()
+    version = text()
+    source_url = models.URLField(max_length=500)
+    checked_on = models.DateField()
+    credit = models.TextField()
+    use_basis = models.TextField()
+    scope = models.TextField()
+    restrictions = models.TextField(blank=True)
+
+    class Meta:
+        default_permissions = ()
+        constraints = [
+            models.UniqueConstraint(fields=("source", "dataset", "version"), name="dataset_version")
+        ]
+
+
 class Product(models.Model):
     source = models.ForeignKey(Source, on_delete=models.PROTECT)
+    source_reference = models.ForeignKey(SourceReference, null=True, on_delete=models.PROTECT)
     code = text()
     family = text(1)
     shape = text(1)
@@ -359,6 +380,7 @@ class StationRevision(Revision):
 
 class Batch(models.Model):
     product = models.ForeignKey(Product, on_delete=models.PROTECT)
+    source_reference = models.ForeignKey(SourceReference, null=True, on_delete=models.PROTECT)
     identity = text(null=True)
     profile = text()
     acquired_at = models.DateTimeField(null=True)
@@ -374,6 +396,7 @@ class Batch(models.Model):
 
 
 class StagedInput(models.Model):
+    source_reference = models.ForeignKey(SourceReference, null=True, on_delete=models.PROTECT)
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     product = models.ForeignKey(Product, on_delete=models.PROTECT)
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)

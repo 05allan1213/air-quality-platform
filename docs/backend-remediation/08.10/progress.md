@@ -8,10 +8,10 @@ Last checkpoint: 2026-12-04
 
 ## Current
 
-- Current plan item: 2，隔离迁移演练与停用旧自动处置。
-- Current state: 四份方案、工程规范与原 08 入口已切换。已核对双仓版本、标准库卷归属和停机状态。
-- Next action: 隔离旧自动处置，增加批次来源引用，在一次性 PG 演练，继续 A01 纵向改造。
-- Blockers: CNEMC 当前自动采集和后续使用范围待核；工程工作可推进。
+- Current plan item: 3，A01 从登记、空目录入库到全国读取。
+- Current state: 基线切换提交 `3072cb78afaac2827561cd59c24f6624dbe48536`。步骤 2 三路径迁移、Worker 与宿主验证及定向复核通过。
+- Next action: 切换 A01 登记和常规数据流，复用事务和修订服务，隔离 PG/Redis/Worker 验证。对照地理输入接入 M01。
+- Blockers: CNEMC 整包跨时累积和答辩展示的来源范围待核；工程工作继续。
 
 ## Verification
 
@@ -22,3 +22,5 @@ Last checkpoint: 2026-12-04
 ## Reviews
 
 - 实施切换定向审查 `/root/implementation_review`（独立新上下文，基线 `6b76c80`）。IR-01 发现 Compose/host 在 Worker 启动时执行旧清扫，需实测隔离。IR-02 和 IR-03 已在 §2 写明两轮迁移验证与第 4 步 M01 接入。运行时及实源仍待验。
+
+- L2 `/root/implementation_review`，Coverage: targeted: IR-01, L2-0810-01, L2-0810-02, L2-0810-03, L2-0810-04。结论 PASS，五项已修复并独立复核。新增三项迁移指纹及 PG、Worker、宿主证据见[验证记录](VERIFICATION.md)。覆盖暂存提前清理和失败恢复、采集及上传时固定来源版本、产品来源不可变、停止启动清扫与积压消息隔离。标准真卷升级与实际业务采集未覆盖。

@@ -109,7 +109,7 @@ def test_mixed_batch_disposition_preserves_other_fields_and_independent_scope(di
     assert list(DispositionJob.objects.values()) == completed
 
 
-def test_reconciles_due_work_even_when_one_off_schedule_is_missing(
+def test_explicit_reconciliation_without_a_worker_disposition_schedule(
     disposal_case, settings, tmp_path
 ):
     actor, product, a, _ = disposal_case
@@ -130,8 +130,7 @@ def test_reconciles_due_work_even_when_one_off_schedule_is_missing(
     stage_path = tmp_path / str(stage.pk)
     stage_path.mkdir()
     job = DispositionJob.objects.get(product=product, completed_at=None)
-    assert PeriodicTask.objects.filter(name=f"s02.due.{job.pk}", one_off=True).exists()
-    PeriodicTask.objects.filter(name=f"s02.due.{job.pk}").delete()
+    assert not PeriodicTask.objects.filter(task="observations.dispose", enabled=True).exists()
     # Move the registered boundary into the past without sleeping or mocking the database clock.
     type(policy).objects.filter(pk=policy.pk).update(valid_until=now)
     DispositionJob.objects.filter(pk=job.pk).update(due_at=now)

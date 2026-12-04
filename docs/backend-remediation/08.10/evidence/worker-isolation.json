@@ -1,0 +1,115 @@
+{
+  "legacy_queued_before_migration": 1,
+  "redis_version": "7.0.15",
+  "redis_instance_marker": true,
+  "enabled_before_and_after": {
+    "legacy-disposal-enabled": [
+      true,
+      false
+    ],
+    "legacy-disposal-other-name": [
+      true,
+      false
+    ],
+    "legacy-disposal-disabled": [
+      false,
+      false
+    ],
+    "supported-research-expiration": [
+      true,
+      true
+    ]
+  },
+  "beat_marker_advanced": true,
+  "scheduled_rows_preserved_except_enabled": true,
+  "queue_after_migration": 1,
+  "stale_message_rejected_by_running_worker": true,
+  "history_matched_after_rejection": true,
+  "supported_task_same_queue_succeeded": true,
+  "expired_ticket_removed_live_ticket_preserved": true,
+  "protected_data": {
+    "auth_user": [
+      2,
+      "8da324e5339070b159ce3256eb59685f"
+    ],
+    "django_session": [
+      1,
+      "352ded620aecdf27a2ad5c74c227138e"
+    ],
+    "observations_source": [
+      1,
+      "3de5fbb593986a7155963da04256cf95"
+    ],
+    "observations_product": [
+      1,
+      "9d83d43654deb621496c6b4d6ac4b2ad"
+    ],
+    "observations_usegrant": [
+      5,
+      "a05787be90e1253b203bc56b02aa3cfd"
+    ],
+    "observations_city": [
+      1,
+      "442ac768636bb16d4ec38b90fc5e8e38"
+    ],
+    "observations_cityidentifier": [
+      1,
+      "5a37f952f3e09bdb91b9ffcee377cec6"
+    ],
+    "observations_batch": [
+      1,
+      "01a6d1534c27cc2ca475eac81ea32e62"
+    ],
+    "observations_cityobservation": [
+      7,
+      "6bf68cf76962aa45e27408e60e477b29"
+    ],
+    "observations_cityrevision": [
+      7,
+      "a2a44c6b5d9afc3136520a49b798e440"
+    ],
+    "observations_receipt": [
+      7,
+      "def322c0a6f584f9934df4e6b9e906ca"
+    ],
+    "observations_qualityissue": [
+      1,
+      "858132871d4be166db86674c33013bce"
+    ],
+    "observations_dispositionjob": [
+      2,
+      "c5a150bd787ea37df5b47e884171b9fa"
+    ],
+    "collection_job": [
+      2,
+      "55e4249a0c91b4a127c7e40d20826ae5"
+    ],
+    "collection_workwindow": [
+      2,
+      "cd0c2c2545dacf38479945a636a86946"
+    ],
+    "collection_run": [
+      2,
+      "42e74d6bf287ff32276901e8f046ce34"
+    ],
+    "collection_runitem": [
+      7,
+      "7666e57db92c84aec9e8722aaf249145"
+    ],
+    "receipt_lineage": 7,
+    "expired_pending_dispositions": 1
+  },
+  "worker_alive_after_both_messages": true,
+  "queue_after_both_messages": 0,
+  "worker_exit": 0,
+  "runtime_lifecycle": [
+    {
+      "component": "redis",
+      "started": true
+    },
+    {
+      "component": "redis",
+      "exit": 0
+    }
+  ]
+}

@@ -164,25 +164,24 @@ def test_old_stage_registration_cannot_read_stream_after_disposition_and_regrant
     registered = Event()
     proceed = Event()
     read = Event()
-    actual = history.schedule
+    actual = StagedInput.objects.create
 
     class TracedUpload(BytesIO):
         def read(self, size=-1):
             read.set()
             return super().read(size)
 
-    def pause_after_registration_commit(product, due_at, reason):
-        job = actual(product, due_at, reason)
-        if reason == "stage_expiry":
+    def pause_after_registration_commit(**values):
+        stage = actual(**values)
 
-            def wait_before_read():
-                registered.set()
-                assert proceed.wait(20)
+        def wait_before_read():
+            registered.set()
+            assert proceed.wait(20)
 
-            transaction.on_commit(wait_before_read)
-        return job
+        transaction.on_commit(wait_before_read)
+        return stage
 
-    monkeypatch.setattr(history, "schedule", pause_after_registration_commit)
+    monkeypatch.setattr(StagedInput.objects, "create", pause_after_registration_commit)
     pid_queue = Queue()
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
@@ -303,3 +302,33 @@ def test_history_lookup_recovers_only_original_actor_stage_command(
     revoke_grant(user.pk, grant.pk, "fixture withdrawal")
     assert lookup(stages[0]).status_code == 404
     assert ImportAttempt.objects.count() == len(submissions) == 2
+
+
+def test_raw_loss_clears_only_the_unexpired_upload(source):
+    user, product, root = source
+    stage_id = stage(user)
+    attempt = submit(user, stage_id)
+    grant = product.usegrant_set.get(operation="retain_raw", fields=["archive"])
+    revoke_grant(user.pk, grant.pk, "synthetic raw loss")
+    assert StagedInput.objects.get(pk=stage_id).expires_at > clock()
+    history.expire_stages()
+    attempt.refresh_from_db()
+    assert not (root / str(stage_id)).exists()
+    assert (attempt.state, attempt.error_code) == ("rejected", "invalid_stage")
+    assert DispositionJob.objects.get(boundary_grant=grant).completed_at is None
+
+
+def test_import_keeps_source_version_attached_at_upload(source):
+    from tests.test_v4_sources import reference
+
+    user, product, _ = source
+    before = reference(product.source, "v1")
+    product.source_reference = before
+    product.save(update_fields=["source_reference"])
+    stage_id = stage(user)
+    product.source_reference = reference(product.source, "v2")
+    product.save(update_fields=["source_reference"])
+    attempt = submit(user, stage_id)
+    assert history.consume(attempt.pk) == "succeeded"
+    attempt.refresh_from_db()
+    assert attempt.stage.source_reference_id == attempt.batch.source_reference_id == before.pk

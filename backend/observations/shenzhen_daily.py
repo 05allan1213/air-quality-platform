@@ -256,6 +256,7 @@ def import_file(operator_id, path, *, date_from, date_until):
             profile=PROFILE,
             fetched_at=captured,
             redacted=False,
+            defaults={"source_reference_id": product.source_reference_id},
         )
         ctx.batch = batch
         if created:

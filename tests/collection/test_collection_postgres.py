@@ -1846,3 +1846,22 @@ def test_v12_real_refusal_pauses_source(response, operator, job, monkeypatch):
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_reserved_request_keeps_source_version_across_fetch(operator, job, monkeypatch):
+    from tests.test_v4_sources import reference
+
+    before = reference(job.product.source, "v1")
+    after = reference(job.product.source, "v2")
+    Product.objects.filter(pk=job.product_id).update(source_reference=before)
+
+    def fetch(*args):
+        Product.objects.filter(pk=job.product_id).update(source_reference=after)
+        return json.dumps(city_packet()).encode(), clock()
+
+    monkeypatch.setattr(adapters, "fetch", fetch)
+    run = services.submit(operator.pk, request(job))
+    services.execute(run.pk)
+    run.refresh_from_db()
+    assert run.status == "finished" and run.batch.source_reference_id == before.pk
+    assert run.source_reference_id == before.pk

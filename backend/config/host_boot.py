@@ -270,9 +270,13 @@ def launch(values, backend, action, development):
                         "web", lambda: ready_http(port, development_pid=development_pid), 16
                     )
                 if "worker" in roles:
-                    for command in ("s02_dispose_due", "s03_reconcile_due"):
-                        children.start(command, ["manage.py", command], role="worker", quiet=True)
-                        children.wait(command, 30)
+                    children.start(
+                        "s03_reconcile_due",
+                        ["manage.py", "s03_reconcile_due"],
+                        role="worker",
+                        quiet=True,
+                    )
+                    children.wait("s03_reconcile_due", 30)
                     after = pg_time(db)
                     node = values["AQ_WORKER_NODE"]
                     children.start(

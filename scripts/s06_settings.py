@@ -28,11 +28,15 @@ CELERY_TASK_ROUTES = {
         ("collection.execute_run", "collection"),
         ("collection.reconcile_due", "collection"),
         ("observations.import_history", "history"),
-        ("observations.dispose", "history"),
         ("observations.expire_research", "history"),
     )
 }
 CELERY_BEAT_SCHEDULE = {
+    "v4.expired-import-stages": {
+        "task": "observations.expire_stages",
+        "schedule": 60.0,
+        "options": {"queue": f"{os.environ['S06_RUN']}.history"},
+    },
     "s06.expired-private-metadata": {
         "task": "observations.expire_research",
         "schedule": 60.0,

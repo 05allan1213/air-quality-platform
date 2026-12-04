@@ -6,7 +6,7 @@ from django.conf import settings
 from django.db import models
 from django.db.models import F, Q
 from django.utils import timezone
-from observations.models import Batch, City, Product, UseGrant, text
+from observations.models import Batch, City, Product, SourceReference, UseGrant, text
 
 USER = settings.AUTH_USER_MODEL
 
@@ -204,6 +204,7 @@ class Run(models.Model):
         UseGrant, null=True, on_delete=models.PROTECT, related_name="+"
     )
     request_state = text(16, default="unsent")
+    source_reference = models.ForeignKey(SourceReference, null=True, on_delete=models.PROTECT)
     reserved_at = models.DateTimeField(null=True, db_index=True)
     occupied_until = models.DateTimeField(null=True)
     fetched_at = models.DateTimeField(null=True)
