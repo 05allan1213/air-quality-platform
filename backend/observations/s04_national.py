@@ -9,7 +9,7 @@ from accounts.research_session import SessionCheck
 from collection.models import WorkWindow
 from django.core.exceptions import EmptyResultSet
 from django.db import connection, transaction
-from django.db.models import Count, F, Max, Window
+from django.db.models import Count, Exists, F, Max, OuterRef, Window
 from django.db.models.functions import DenseRank
 from django.urls import path
 from django.views.decorators.cache import never_cache
@@ -18,7 +18,7 @@ from rest_framework.response import Response
 
 from .authored_fixture import is_authored_fixture
 from .dataset_reads import collection_runs, uses_batch_source
-from .models import City, CityRevision, Product
+from .models import City, CityRevision, Product, Receipt
 from .normalization import (
     LEVELS,
     STANDARD_2012,
@@ -178,15 +178,61 @@ def _selection(query):
     )
 
 
-def _hour_rows(scope, selection):
-    return _hour_series(scope, selection.window, selection.standard)
+def _publication_batches(product, window, *, start=None, end):
+    # One stored batch identifies one A01 response. Pin each source hour to the
+    # first attributable batch, independently of display filters and later reads.
+    bounds = {"window__target_start__lt": end}
+    if start is not None:
+        bounds["window__target_start__gte"] = start
+    origins = publication_receipts(product).filter(
+        batch_id=OuterRef("batch_id"),
+        city_revision__key__observed_at_utc=OuterRef("window__target_start"),
+        city_revision__key__report_kind="hourly",
+        city_revision__key__window_definition=window,
+        city_revision__key__indicator="AQI",
+    )
+    return (
+        collection_runs(product)
+        .filter(
+            Exists(origins),
+            **bounds,
+            window__scope_key="national",
+            window__target_end=F("window__target_start") + HOUR,
+            batch_id__isnull=False,
+            request_state="responded",
+        )
+        .order_by("window__target_start", "batch_id")
+        .distinct("window__target_start")
+        .values_list("window__target_start", "batch_id")
+    )
 
 
-def _hour_series(scope, window, standard):
-    rows = scope.revisions().filter(key__report_kind="hourly", key__window_definition=window)
+def _publication_rows(rows, batches):
+    if batches is None:
+        return rows
+    # Scope already requires each current revision to have a unique, applicable
+    # producer. This predicate binds that producer to the selected response.
+    return rows.filter(
+        Exists(
+            Receipt.objects.filter(
+                city_revision_id=OuterRef("pk"),
+                outcome__in=("first", "content_changed"),
+                batch_id__in=batches,
+                batch__collection_run__window__target_start=OuterRef("key__observed_at_utc"),
+            )
+        )
+    )
+
+
+def _hour_rows(scope, selection, batches=None):
+    return _hour_series(scope, selection.window, selection.standard, batches)
+
+
+def _hour_series(scope, window, standard, batches=None, *, quality="valid"):
+    rows = scope.revisions(quality).filter(key__report_kind="hourly", key__window_definition=window)
     if standard is not None:
         rows = rows.filter(key__standard_series=standard)
-    return rows
+    return _publication_rows(rows, batches)
 
 
 def _city_ids(rows):
@@ -259,7 +305,13 @@ def _hourly_shares(ctx, product, start, end, standard, window, *, publish):
         raise Denied()
     bounds = {"window": window, "start": start, "end": end}
     scope = ctx.scope(product, AQI, **bounds)
-    rows = _rankable(_hour_series(scope, window, standard))
+    publications = (
+        dict(_publication_batches(product, window, start=start, end=end))
+        if product.national_publication
+        else None
+    )
+    batches = None if publications is None else tuple(publications.values())
+    rows = _rankable(_hour_series(scope, window, standard, batches))
     counts = {}
     for row in _grade_counts(rows, "key__observed_at_utc"):
         good, total = counts.get(row["key__observed_at_utc"], (0, 0))
@@ -272,14 +324,8 @@ def _hourly_shares(ctx, product, start, end, standard, window, *, publish):
     # in the requested series. Only inspect the authorized observation relation.
     slot_credits = defaultdict(set)
     if publish:
-        unclassified = (
-            scope.revisions("all")
-            .filter(
-                key__report_kind="hourly",
-                key__window_definition=window,
-                key__standard_series=standard,
-            )
-            .exclude(key__observed_at_utc__in=counts)
+        unclassified = _hour_series(scope, window, standard, batches, quality="all").exclude(
+            key__observed_at_utc__in=counts
         )
         contributors = (
             rows.order_by().values_list("pk").union(unclassified.order_by().values_list("pk"))
@@ -308,7 +354,13 @@ def _hourly_shares(ctx, product, start, end, standard, window, *, publish):
         if publish:
             covered = {"covered_city_count": total, "expected": None, "completeness": "unknown"}
             _roster(
-                product, at, scope, covered, rows.filter(key__observed_at_utc=at), window=window
+                product,
+                at,
+                scope,
+                covered,
+                rows.filter(key__observed_at_utc=at),
+                window=window,
+                batch=publications.get(at) if publications is not None else None,
             )
             result[-1].update(
                 rights_attributions=sorted(slot_credits[at]),
@@ -409,7 +461,7 @@ def _page(visible, rankable, selection, after):
     return current, {rid: pos for rid, _, _, pos in ranked}, len(cities) > selection.size
 
 
-def _roster(product, anchor, catalog, summary, visible, *, window, selection=None):
+def _roster(product, anchor, catalog, summary, visible, *, window, selection=None, batch=None):
     """Use an independently recorded exact L roster only when its inputs can be disclosed."""
     if (
         anchor is None
@@ -426,7 +478,9 @@ def _roster(product, anchor, catalog, summary, visible, *, window, selection=Non
         target_end=anchor + HOUR,
         expected__isnull=False,
     ).exclude(roster_basis="")
-    if not is_authored_fixture(product):
+    if batch is not None:
+        windows = windows.filter(runs__batch_id=batch)
+    elif not is_authored_fixture(product):
         windows = windows.filter(pk__in=collection_runs(product).values("window_id"))
     windows = list(windows.values_list("expected", flat=True)[:2])
     if len(windows) != 1 or not isinstance(windows[0], dict):
@@ -473,7 +527,17 @@ def _roster(product, anchor, catalog, summary, visible, *, window, selection=Non
 
 
 def _project_page(
-    ctx, product, anchor, selection, visible, catalog_rows, cities, ranks, *, trend_links=True
+    ctx,
+    product,
+    anchor,
+    selection,
+    visible,
+    catalog_rows,
+    cities,
+    ranks,
+    *,
+    trend_links=True,
+    batches=None,
 ):
     if not cities:
         return [], None
@@ -499,7 +563,7 @@ def _project_page(
         product, LEVELS, cities, start=anchor, end=anchor + TICK, window=selection.window
     )
     grade_rows = (
-        _hour_rows(levels, selection)
+        _hour_rows(levels, selection, batches)
         .filter(unit="grade")
         .order_by("key__city_id", "key__indicator", "key__standard_series")
     )
@@ -537,11 +601,22 @@ def _city_labels(product, catalog_rows, cities):
     }
 
 
-def _home_digest(ctx, product, anchor, selection, visible, catalog_rows, rankable, summary):
+def _home_digest(
+    ctx, product, anchor, selection, visible, catalog_rows, rankable, summary, batches
+):
     projected = visible if selection.order == "city" else rankable
     ids = sorted(_city_id_set(projected))
     rows, _ = _project_page(
-        ctx, product, anchor, selection, visible, catalog_rows, ids, {}, trend_links=False
+        ctx,
+        product,
+        anchor,
+        selection,
+        visible,
+        catalog_rows,
+        ids,
+        {},
+        trend_links=False,
+        batches=batches,
     )
     # Exclude independently evaluated source status and T links; they do not
     # change the stable L relation or its page boundaries.
@@ -622,18 +697,30 @@ def _read_national(user_id, query, session_binding=None):
     base = ctx.scope(product, AQI, window=selection.window, **bounds)
     if not uses_batch_source(product):
         raise Denied()
+    batches = None
     if anchor is None:
-        anchor = _hour_rows(base, selection).aggregate(latest=Max("key__observed_at_utc"))["latest"]
+        if product.national_publication:
+            batches = _publication_batches(product, selection.window, **bounds).values("batch_id")
+        anchor = _hour_rows(base, selection, batches).aggregate(latest=Max("key__observed_at_utc"))[
+            "latest"
+        ]
         if anchor is not None:
             bounds = {"start": anchor, "end": anchor + TICK}
             base = ctx.scope(product, AQI, window=selection.window, **bounds)
+    batch = None
+    if product.national_publication and anchor is not None:
+        publication = _publication_batches(product, selection.window, **bounds).first()
+        batch = publication[1] if publication else None
+        batches = (batch,) if batch is not None else ()
+        if after and after.get("batch") != batch:
+            raise Denied("page_changed")
 
     catalog = (
         _matching_catalog(base, selection, product)
         if selection.name or selection.geography
         else base
     )
-    visible = _hour_rows(catalog, selection)
+    visible = _hour_rows(catalog, selection, batches)
     if anchor is None:
         visible = visible.none()
     catalog_rows = visible
@@ -642,12 +729,21 @@ def _read_national(user_id, query, session_binding=None):
         rankable = rankable.filter(provenance__grade=selection.grade)
         visible = rankable
     summary = _summary(visible, rankable, selection)
-    _roster(product, anchor, base, summary, visible, window=selection.window, selection=selection)
+    _roster(
+        product,
+        anchor,
+        base,
+        summary,
+        visible,
+        window=selection.window,
+        selection=selection,
+        batch=batch,
+    )
     projection_digest = None
     map_projection = None
     if selection.home:
         projection_digest = _home_digest(
-            ctx, product, anchor, selection, visible, catalog_rows, rankable, summary
+            ctx, product, anchor, selection, visible, catalog_rows, rankable, summary, batches
         )
         if selection.map_points:
             from .national_places import map_points
@@ -666,11 +762,21 @@ def _read_national(user_id, query, session_binding=None):
             raise Denied("page_changed")
     cities, ranks, more = _page(visible, rankable, selection, after)
     results, last = _project_page(
-        ctx, product, anchor, selection, visible, catalog_rows, cities, ranks
+        ctx,
+        product,
+        anchor,
+        selection,
+        visible,
+        catalog_rows,
+        cities,
+        ranks,
+        batches=batches,
     )
     next_cursor = None
     if more:
         tail = {"city": cities[-1], "snapshot_at": anchor.isoformat()}
+        if product.national_publication:
+            tail["batch"] = batch
         if selection.order in ("aqi_desc", "aqi_asc"):
             tail["rank_digest"] = _rank_digest(last)
         if selection.home:
@@ -702,6 +808,7 @@ def _read_national(user_id, query, session_binding=None):
                     catalog_rows,
                     [selection.focus_city],
                     focus_ranks,
+                    batches=batches,
                 )
                 focused = focused_rows[0] if focused_rows else None
         if selection.map_limit is not None and not selection.map_points:

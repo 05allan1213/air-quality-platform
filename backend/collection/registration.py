@@ -4,7 +4,14 @@ import re
 from datetime import datetime
 
 from django.db import transaction
-from observations.cnemc_sources import source_material
+from observations.cnemc_sources import (
+    BEIJING_CODE,
+    BEIJING_DEADLINE,
+    BEIJING_IDENTIFIED_AT,
+    BEIJING_NAME,
+    beijing_sample,
+    source_material,
+)
 from observations.dataset_reads import national_catalog
 from observations.models import (
     Batch,
@@ -73,8 +80,11 @@ def dataset_reference(product, value):
     )
     for material in materials:
         if (material["dataset"], material["version"]) == (value["dataset"], value["version"]):
-            if endpoint == "A01" and local_sample(SourceReference(**value)):
+            selected = SourceReference(**value)
+            if endpoint == "A01" and local_sample(selected):
                 check_sample_access()
+            elif beijing_sample(selected):
+                check_sample_access(BEIJING_DEADLINE)
             ref, _ = SourceReference.objects.get_or_create(
                 source=source, **value, defaults=material
             )
@@ -82,6 +92,42 @@ def dataset_reference(product, value):
                 raise Denied("source_material_mismatch")
             return ref
     raise Denied("source_scope_unverified")
+
+
+def job_city(product, code, at):
+    identities = CityIdentifier.objects.filter(source=product.source, kind="code", code=code)
+    identity = identities.filter(active_period__contains=at).first()
+    if identity is not None:
+        if beijing_sample(product.source_reference):
+            from observations.dataset_reads import directory_rows
+
+            if (
+                code != BEIJING_CODE
+                or identity.city.name != BEIJING_NAME
+                or identity.city.geography != code
+                or not directory_rows(product, identities.filter(pk=identity.pk)).exists()
+            ):
+                raise Denied("identity_unresolved")
+        return identity.city_id
+    # The official single-city endpoint needs a city before its first request. The
+    # checked A03 code/Area and independent A04 Area are recorded in the source study.
+    if (
+        not beijing_sample(product.source_reference)
+        or code != BEIJING_CODE
+        or at < BEIJING_IDENTIFIED_AT
+        or identities.exists()
+    ):
+        raise Denied("identity_unresolved")
+    city = City.objects.create(source=product.source, name=BEIJING_NAME, geography=code)
+    CityIdentifier.objects.create(
+        city=city,
+        source=product.source,
+        code=code,
+        active_period=Range(BEIJING_IDENTIFIED_AT, None, "[)"),
+        source_reference=product.source_reference,
+        evidence="A03 CityCode/Area and A04 Area, checked 2026-12-04 06:15 UTC",
+    )
+    return city.pk
 
 
 def catalog_period(row):
@@ -296,7 +342,8 @@ def install(actor_id, manifest):
             p.source_reference = ref
             p.save(update_fields=["source_reference"])
     if initialize_limits:
-        if "city-list-hour" not in products:
+        # The default L identity is also present on installations that only collect C/S.
+        if not products:
             raise Denied("registration_conflict")
         source.collection_limits = limits
         source.save(update_fields=["collection_limits"])
@@ -327,15 +374,7 @@ def install(actor_id, manifest):
         context = cnemc_jobs.due_time(spec["first_due"]) if spec.get("first_due") else clock()
         city_id = None
         if spec.get("city_code"):
-            obj = CityIdentifier.objects.filter(
-                source=source,
-                kind="code",
-                code=text(spec["city_code"]),
-                active_period__contains=context,
-            ).first()
-            if obj is None:
-                raise Denied("identity_unresolved")
-            city_id = obj.city_id
+            city_id = job_city(p, text(spec["city_code"]), context)
         if "validation_terms_version" in spec:
             raise Denied("obsolete_validation_allocation")
         # Register through the same admission service; repeated manifests reuse the disabled configuration.

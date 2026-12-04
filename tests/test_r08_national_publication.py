@@ -4,12 +4,12 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from collection.admission import cell_key
-from collection.models import WorkWindow
+from collection.models import Run, WorkWindow
 from collection.registration import catalog
 from django.db import transaction
 from legacy_receipts import grant_count
 from observations import s04_national
-from observations.models import CityIdentifier, SourceReference
+from observations.models import Batch, CityIdentifier, SourceReference
 from observations.normalization import STANDARD_2012, STANDARD_2026, UNKNOWN_STANDARD
 from observations.policy import Denied
 from s02_support import START
@@ -142,6 +142,122 @@ def test_map_matches_snapshot_not_page_and_supports_frozen_request(dataset):
         "code": "page_changed"
     }
     assert grant_count() == 0
+
+
+def test_same_hour_review_does_not_extend_a01_publication(dataset):
+    owner, client, p, _ = dataset
+    cities = dict(CityIdentifier.objects.filter(source=p.source).values_list("code", "city_id"))
+    (original,) = put(owner, p, "first publication", sample(p, BEIJING, 151))
+    (review,) = put(
+        owner,
+        p,
+        "same hour review",
+        sample(p, SHANGHAI, 16),
+        sample(p, BEIJING, 2, indicator="PM2.5Level"),
+    )
+    Run.objects.filter(pk=review.pk).update(reason="review", predecessor=original)
+    assert review.window_id == original.window_id and review.batch_id != original.batch_id
+    expected = {
+        cell_key(city, START, "AQI"): [code, START.isoformat(), "AQI"]
+        for code, city in cities.items()
+    }
+    WorkWindow.objects.filter(pk=original.window_id).update(
+        expected=expected, roster_basis="F independent roster"
+    )
+    opts = dict(at=START.isoformat(), standard_series=STANDARD_2012, page_size="1")
+    overview = data(client, URL, p, **opts)
+    assert overview["summary"]["covered_city_count"] == 1
+    [a] = overview["results"]
+    assert a["city"] == cities[BEIJING] and a["levels"] == []
+    assert (overview["summary"]["expected"], overview["summary"]["completeness"]) == (2, "partial")
+    assert overview["page"]["next_cursor"] is None
+    home = data(client, URL, p, **opts, home="1", map_version="points-v1", map_limit="2")
+    [point] = home["map"]["items"]
+    assert (
+        point["city"] == a["city"] and point["series"][0]["revision"] == a["series"][0]["revision"]
+    )
+    assert home["map"]["coverage"] == {"observed": 1, "mapped": 1, "unlocated": 0, "truncated": 0}
+    assert data(client, URL, p, **opts, q="上海")["results"] == []
+    [slot] = data(
+        client,
+        HOURLY,
+        p,
+        start=START.isoformat(),
+        end=(START + HOUR).isoformat(),
+        standard_series=STANDARD_2012,
+    )["points"]
+    assert (slot["good"], slot["comparable"], slot["ratio"]) == (0, 1, 0)
+    assert (slot["expected"], slot["coverage"]) == (2, "partial")
+    assert slot["rights_attributions"] == [p.source_reference.credit]
+
+
+def test_a01_cursor_retains_publication_and_revalidation(dataset):
+    owner, client, p, _ = dataset
+    (original,) = put(owner, p, "first", sample(p, BEIJING, 51), sample(p, SHANGHAI, 61))
+    opts = dict(standard_series=STANDARD_2012, page_size="1")
+    home_opts = opts | dict(home="1", map_version="points-v1", map_limit="2")
+    home = data(client, URL, p, **home_opts)
+    classic = data(client, URL, p, **opts)
+    (review,) = put(
+        owner,
+        p,
+        "reread",
+        sample(p, SHANGHAI, 61),
+        sample(p, SHANGHAI, 2, indicator="PM2.5Level"),
+    )
+    Run.objects.filter(pk=review.pk).update(reason="review", predecessor=original)
+    next_page = data(client, URL, p, **home_opts, cursor=home["page"]["next_cursor"])
+    assert next_page["map"] == home["map"]
+    assert next_page["results"][0]["levels"] == []
+
+    put(owner, p, "unordered conflict", sample(p, BEIJING, 151))
+    updated = data(client, URL, p, **home_opts)
+    assert updated["map"]["items"] == home["map"]["items"][1:]
+    assert data(client, URL, p, 409, **home_opts, cursor=home["page"]["next_cursor"]) == {
+        "code": "page_changed"
+    }
+    [slot] = data(
+        client,
+        HOURLY,
+        p,
+        start=START.isoformat(),
+        end=(START + HOUR).isoformat(),
+        standard_series=STANDARD_2012,
+    )["points"]
+    assert (slot["good"], slot["comparable"], slot["ratio"]) == (1, 1, 1)
+
+    Batch.objects.filter(pk=original.batch_id).update(redacted=True)
+    assert data(client, URL, p, 409, **opts, cursor=classic["page"]["next_cursor"]) == {
+        "code": "page_changed"
+    }
+    redacted = data(client, URL, p, **opts, at=START.isoformat())
+    assert redacted["results"] == []
+
+
+def test_a01_standard_filter_does_not_replace_the_publication(dataset):
+    owner, client, p, _ = dataset
+    newest = START + HOUR
+    put(
+        owner,
+        p,
+        "hourly publications",
+        sample(p, BEIJING, 51),
+        sample(p, BEIJING, 151, at=newest, standard=UNKNOWN_STANDARD),
+    )
+    put(owner, p, "another batch", sample(p, SHANGHAI, 16, at=newest))
+    fixed = data(client, URL, p, at=newest.isoformat(), standard_series=STANDARD_2012)
+    assert not fixed["results"]
+    default = data(client, URL, p, standard_series=STANDARD_2012)
+    assert default["snapshot_at"] == START.isoformat().replace("+00:00", "Z")
+    prior, latest = data(
+        client,
+        HOURLY,
+        p,
+        start=START.isoformat(),
+        end=(newest + HOUR).isoformat(),
+        standard_series=STANDARD_2012,
+    )["points"]
+    assert prior["comparable"] == 1 and latest["state"] == "no_data"
 
 
 def test_hourly_per_slot_source_roster_and_quality(dataset):

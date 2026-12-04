@@ -487,8 +487,13 @@ def changes_since(cursor, product_id, scope, actor_id):
         directory = None
         if event.kind == "catalog_changed":
             detail = getattr(event, "catalogchange", None)
-            if detail is None or scope.indicator != "*" or not is_authored_fixture(product):
+            if detail is None or scope.indicator != "*":
                 continue
+            if not is_authored_fixture(product):
+                from .catalog_governance import verified_formal_alias_change
+
+                if not verified_formal_alias_change(product, detail):
+                    continue
             try:
                 cell = catalog_change_span(product, detail)
                 if (

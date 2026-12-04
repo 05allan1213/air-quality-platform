@@ -1,7 +1,7 @@
 """Connector-owned material for city and station publications, separate from A01."""
 
 import json
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from pathlib import Path
 
@@ -16,6 +16,32 @@ PROFILES = {
     "city-trend-hour": ("A05", "T"),
     "station-national-hour": ("A07", "S"),
 }
+
+
+# One dated source-specific study. The operator cannot extend it in a manifest.
+BEIJING_VERSION = "beijing-local-20261204"
+BEIJING_DATASETS = {
+    "CNEMC Beijing city hourly observations",
+    "CNEMC Beijing station hourly observations",
+}
+BEIJING_TIMES = (datetime(2026, 12, 4, 12, tzinfo=UTC), datetime(2026, 12, 4, 13, tzinfo=UTC))
+BEIJING_DEADLINE = datetime(2026, 12, 4, 15, 30, tzinfo=UTC)
+BEIJING_IDENTIFIED_AT = datetime(2026, 12, 4, 6, 15, tzinfo=UTC)
+BEIJING_CODE = "110000"
+BEIJING_NAME = "北京市"
+
+
+def beijing_sample(ref):
+    return ref is not None and ref.version == BEIJING_VERSION and ref.dataset in BEIJING_DATASETS
+
+
+def material_rows(source_id, material):
+    rows = SourceReference.objects.filter(source_id=source_id, **material)
+    if material["version"] == BEIJING_VERSION and material["dataset"] in BEIJING_DATASETS:
+        from .national_source import supervised_sample_rows
+
+        return supervised_sample_rows(rows, BEIJING_DEADLINE)
+    return rows
 
 
 def endpoint_for(product):
@@ -54,6 +80,10 @@ def reference_matches(product, endpoint, reference):
         and reference.source_id == product.source_id
         and any(
             all(getattr(reference, k) == v for k, v in material.items())
+            and (
+                not beijing_sample(reference)
+                or material_rows(product.source_id, material).filter(pk=reference.pk).exists()
+            )
             for material in source_material(product, endpoint)
         )
     )
@@ -67,7 +97,7 @@ def directory_sources(product, *, station):
     editions = _material().get(product.source.namespace, {})
     for endpoint in ("A04", "A07") if station else ("A01", "A03", "A04", "A05", "A07"):
         for row in editions.get(endpoint, ()):
-            refs |= SourceReference.objects.filter(source_id=product.source_id, **row)
+            refs |= material_rows(product.source_id, row)
     return refs
 
 
@@ -82,8 +112,8 @@ def publication_runs(product):
     endpoint = endpoint_for(product)
     refs = SourceReference.objects.none()
     for material in source_material(product, endpoint):
-        refs |= SourceReference.objects.filter(source_id=product.source_id, **material)
-    return (
+        refs |= material_rows(product.source_id, material)
+    runs = (
         Run.objects.filter(
             endpoint=endpoint,
             validation_grant_id=None,
@@ -102,3 +132,16 @@ def publication_runs(product):
             )
         )
     )
+    if product.source.namespace == "cnemc":
+        runs = runs.filter(
+            ~Q(source_reference__version=BEIJING_VERSION)
+            | Q(
+                reason="scheduled",
+                scheduled_for__isnull=False,
+                job__city__name=BEIJING_NAME,
+                job__city__geography=BEIJING_CODE,
+                window__target_start__in=BEIJING_TIMES,
+                window__target_end=F("window__target_start") + timedelta(hours=1),
+            )
+        )
+    return runs

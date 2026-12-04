@@ -1,5 +1,30 @@
 {
-  "cnemc": {},
+  "cnemc": {
+    "A03": [
+      {
+        "dataset": "CNEMC Beijing city hourly observations",
+        "version": "beijing-local-20261204",
+        "source_url": "https://air.cnemc.cn:18007/About/Index",
+        "checked_on": "2026-12-04",
+        "credit": "中国环境监测总站 · 全国城市空气质量实时发布平台",
+        "use_basis": "总站公开发布说明、法律声明及个人学习研究条件。经官方页面正常路径少量取用已公开的监测事实。",
+        "scope": "2026-12-04 北京时间20时、21时北京市城市七项指标。每时次一次。限本人在本机认证核对规范化指标、身份、缺测和分析。",
+        "restrictions": "当日核完即回收实验库与副本，最迟北京时间23:30。原包仅在内存处理。禁止原值附件、公开发布与连续归档。"
+      }
+    ],
+    "A04": [
+      {
+        "dataset": "CNEMC Beijing station hourly observations",
+        "version": "beijing-local-20261204",
+        "source_url": "https://air.cnemc.cn:18007/About/Index",
+        "checked_on": "2026-12-04",
+        "credit": "中国环境监测总站 · 全国城市空气质量实时发布平台",
+        "use_basis": "总站公开发布说明、法律声明及个人学习研究条件。经官方页面正常路径少量取用已公开的监测事实。",
+        "scope": "2026-12-04 北京时间20时、21时北京市同城站点七项指标。每时次一次。限本人在本机认证核对规范化指标、身份、缺测和分析。",
+        "restrictions": "当日核完即回收实验库与副本，最迟北京时间23:30。原包仅在内存处理。禁止原值附件、公开发布与连续归档。"
+      }
+    ]
+  },
   "cnemc.fixture": {
     "A03": [
       {

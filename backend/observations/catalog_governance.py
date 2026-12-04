@@ -1,6 +1,7 @@
 """Controlled station directory proposals and committed changes."""
 
 from dataclasses import dataclass
+from uuid import UUID
 
 from accounts.governance import command, receipt, replay
 from accounts.models import GovernanceAction
@@ -13,12 +14,21 @@ from psycopg.types.range import Range
 
 from .authored_fixture import is_authored_fixture
 from .catalog import DIRECTORY_RULE, boundary_conflicts, covers, directory_span, relocate
+from .cnemc_sources import (
+    BEIJING_DATASETS,
+    BEIJING_VERSION,
+    beijing_sample,
+    endpoint_for,
+    reference_matches,
+)
+from .dataset_reads import directory_rows
 from .models import (
     CatalogChange,
     Change,
     City,
     CityIdentifier,
     Product,
+    Receipt,
     SiteEpoch,
     Source,
     Station,
@@ -31,6 +41,7 @@ from .queries import pk
 from .s04_http import fingerprint
 
 PROFILE = DIRECTORY_RULE
+FORMAL_ALIAS = "cnemc.directory.alias.v1"
 REASONS = {"documented_rename", "documented_relocation", "documented_code_reuse"}
 ACTIONS = {"rename", "relocate", "reuse_code"}
 FIELDS = {key: {"evidence_ref"} for key in ACTIONS}
@@ -67,6 +78,7 @@ class BoundDirectory:
     period: Range
     target: object
     edition: str
+    evidence: str = PROFILE
 
     def spans(self, product):
         geography = self.epoch.city.geography
@@ -81,36 +93,102 @@ class BoundDirectory:
         ]
 
 
-def registered(product, station, specification):
+def supports_formal_alias(product):
+    return (
+        not product.synthetic
+        and endpoint_for(product) in {"A04", "A07"}
+        and product.source_reference_id is not None
+        and not beijing_sample(product.source_reference)
+    )
+
+
+def formal_alias_evidence(product, ident, epoch, at, target):
+    """The published label may become an alias. The observation proves no move or code reuse."""
+    if (
+        not supports_formal_alias(product)
+        or ident.source_reference_id != product.source_reference_id
+        or epoch.source_reference_id != product.source_reference_id
+        or target != epoch.name
+        or not reference_matches(product, endpoint_for(product), product.source_reference)
+    ):
+        raise Denied("directory_evidence_unavailable")
+    endpoint = endpoint_for(product)
+    fields = "Area/Job.city" if endpoint == "A04" else "CityCode/Area"
+    evidence = f"{endpoint} StationCode/PositionName + {fields}, run "
+    if not ident.evidence.startswith(evidence) or ident.evidence != epoch.location_evidence:
+        raise Denied("directory_evidence_unavailable")
+    try:
+        run_id = UUID(ident.evidence.removeprefix(evidence))
+    except ValueError:
+        raise Denied("directory_evidence_unavailable") from None
+    candidates = Receipt.objects.filter(
+        batch__product=product,
+        batch__source_reference_id=product.source_reference_id,
+        batch__collection_run__id=run_id,
+        outcome__in=["first", "content_changed"],
+        station_revision__key__site_epoch=epoch,
+        station_revision__key__object_code=ident.code,
+        station_revision__key__indicator="AQI",
+    ).select_related("station_revision")
+    if at is not None:
+        candidates = candidates.filter(station_revision__key__observed_at_utc=at)
+    rows = list(candidates[:2])
+    if len(rows) != 1:
+        raise Denied("directory_evidence_unavailable")
+    original = rows[0]
+    try:
+        source_revision(product, original.station_revision)
+    except Denied:
+        raise Denied("directory_evidence_unavailable") from None
+    return f"{FORMAL_ALIAS} receipt {original.pk}"
+
+
+def independent_catalog_rows(product, queryset, *, station=False):
+    return directory_rows(product, queryset, station=station).exclude(
+        source_reference__version=BEIJING_VERSION, source_reference__dataset__in=BEIJING_DATASETS
+    )
+
+
+def registered(product, station, specification, *, material_ref=None, city_code=None):
     _, action, ident_id, stamp, target_id = specification
     at = timestamp(stamp)
-    # F proposals are project-authored. No formal-source directory evidence adapter is admitted.
-    if product.level != "station" or not is_authored_fixture(product):
+    fixture = is_authored_fixture(product)
+    if product.level != "station" or (
+        not fixture
+        and (not supports_formal_alias(product) or (action != "rename" and not material_ref))
+    ):
         raise Denied("directory_evidence_unavailable")
-    ident = StationIdentifier.objects.filter(
+    identifier_rows = StationIdentifier.objects.filter(
         pk=ident_id,
         station=station,
         source=product.source,
         kind="code",
         active_period__contains=at,
-    ).first()
-    old = (
-        SiteEpoch.objects.filter(station=station, active_period__contains=at)
-        .select_related("city")
-        .first()
     )
+    epoch_rows = SiteEpoch.objects.filter(station=station, active_period__contains=at)
+    if material_ref:
+        identifier_rows = independent_catalog_rows(product, identifier_rows, station=True)
+        epoch_rows = independent_catalog_rows(product, epoch_rows, station=True)
+    ident = identifier_rows.first()
+    old = epoch_rows.select_related("city").first()
     if (
         not ident
         or not ident.evidence
         or not old
         or not old.location_evidence
         or old.city.source_id != product.source_id
-        or ident.source_reference_id not in {None, product.source_reference_id}
-        or old.source_reference_id not in {None, product.source_reference_id}
+        or (
+            not material_ref
+            and any(
+                row.source_reference_id not in {None, product.source_reference_id}
+                for row in (ident, old)
+            )
+        )
     ):
         raise Denied("precondition_conflict")
     upper = [x for x in (old.active_period.upper, ident.active_period.upper) if x is not None]
     period = Range(at, min(upper) if upper else None, "[)")
+    evidence = material_ref or PROFILE
     if action == "rename":
         target = target_id
         if (
@@ -120,7 +198,12 @@ def registered(product, station, specification):
             or not target.strip()
         ):
             raise Denied("invalid_request")
-        aliases = StationIdentifier.objects.filter(station=station, kind="alias", evidence=PROFILE)
+        aliases = StationIdentifier.objects.filter(station=station, kind="alias")
+        if fixture:
+            aliases = aliases.filter(evidence=PROFILE)
+        else:
+            evidence = formal_alias_evidence(product, ident, old, at, target)
+            aliases = aliases.filter(evidence__startswith=FORMAL_ALIAS, source=product.source)
         if aliases.filter(active_period__startswith=at).exists():
             raise Denied("precondition_conflict")
         successor = (
@@ -136,19 +219,17 @@ def registered(product, station, specification):
         target = City.objects.filter(pk=target_id, source=product.source).first()
         if not target or at <= old.active_period.lower or period.upper != old.active_period.upper:
             raise Denied("precondition_conflict")
-        target_code = (
-            CityIdentifier.objects.filter(
+        target_codes = CityIdentifier.objects.filter(
+            city=target, source=product.source, kind="code", active_period__contains=period
+        ).exclude(evidence="")
+        if material_ref:
+            target_codes = independent_catalog_rows(product, target_codes.filter(code=city_code))
+        else:
+            target_codes = target_codes.filter(
                 Q(source_reference__isnull=True)
-                | Q(source_reference_id=product.source_reference_id),
-                city=target,
-                source=product.source,
-                kind="code",
-                active_period__contains=period,
+                | Q(source_reference_id=product.source_reference_id)
             )
-            .exclude(evidence="")
-            .order_by("pk")
-            .first()
-        )
+        target_code = target_codes.order_by("pk").first()
         if target_code is None:
             raise Denied("precondition_conflict")
         target_edition = [
@@ -161,21 +242,22 @@ def registered(product, station, specification):
             target_code.source_reference_id,
         ]
     else:
-        target = (
-            SiteEpoch.objects.filter(
-                pk=target_id,
-                station__source=product.source,
-                city__source=product.source,
-                active_period__contains=at,
-            )
-            .exclude(station=station)
-            .select_related("city")
-            .first()
-        )
+        target_rows = SiteEpoch.objects.filter(
+            pk=target_id,
+            station__source=product.source,
+            city__source=product.source,
+            active_period__contains=at,
+        ).exclude(station=station)
+        if material_ref:
+            target_rows = independent_catalog_rows(product, target_rows, station=True)
+        target = target_rows.select_related("city").first()
         if (
             not target
             or not target.location_evidence
-            or target.source_reference_id not in {None, product.source_reference_id}
+            or (
+                not material_ref
+                and target.source_reference_id not in {None, product.source_reference_id}
+            )
             or at <= ident.active_period.lower
             or (period.upper != ident.active_period.upper)
             or (
@@ -210,13 +292,16 @@ def registered(product, station, specification):
             str(old.active_period),
             old.source_reference_id,
             target_edition,
+            *([] if fixture else [evidence]),
         ]
     )
-    return BoundDirectory(product, old, ident, period, target, edition)
+    return BoundDirectory(product, old, ident, period, target, edition, evidence)
 
 
 def allowed(product, scopes, now):
-    if not is_authored_fixture(product) or product.level != "station":
+    if product.level != "station" or not (
+        is_authored_fixture(product) or supports_formal_alias(product)
+    ):
         raise Denied("directory_evidence_unavailable")
 
 
@@ -232,8 +317,25 @@ def decode(token, user_id, station_id):
     return payload
 
 
+def verified_formal_alias_change(product, detail):
+    if not supports_formal_alias(product) or not detail.label_id:
+        return False
+    label = detail.label
+    if label.source_reference_id != product.source_reference_id:
+        return False
+    try:
+        proof = formal_alias_evidence(
+            product, detail.identifier, detail.epoch, label.active_period.lower, label.code
+        )
+    except Denied:
+        return False
+    return label.kind == "alias" and label.evidence == proof
+
+
 def impact(record, siblings, bound, before_ident, new_epoch, new_ident, label, now):
     for product in siblings:
+        if bound.evidence.startswith(FORMAL_ALIAS) and product.pk != bound.product.pk:
+            continue
         try:
             allowed(product, bound.spans(product), now)
         except Denied:
@@ -253,12 +355,14 @@ def impact(record, siblings, bound, before_ident, new_epoch, new_ident, label, n
 def edit_directory(bound, action):
     old, ident, period, target = bound.epoch, bound.identifier, bound.period, bound.target
     if action == "rename":
-        previous = StationIdentifier.objects.filter(
-            station=old.station,
-            kind="alias",
-            evidence=PROFILE,
-            active_period__contains=period.lower,
-        ).first()
+        aliases = StationIdentifier.objects.filter(
+            station=old.station, kind="alias", active_period__contains=period.lower
+        )
+        if bound.evidence == PROFILE:
+            aliases = aliases.filter(evidence=PROFILE)
+        else:
+            aliases = aliases.filter(evidence__startswith=FORMAL_ALIAS, source=ident.source)
+        previous = aliases.first()
         if previous:
             previous.active_period = Range(previous.active_period.lower, period.lower, "[)")
             previous.save(update_fields=["active_period"])
@@ -267,7 +371,7 @@ def edit_directory(bound, action):
             source=ident.source,
             kind="alias",
             code=target,
-            evidence=PROFILE,
+            evidence=bound.evidence,
             active_period=period,
             source_reference=bound.product.source_reference,
         )
@@ -280,7 +384,7 @@ def edit_directory(bound, action):
                 city=target,
                 name=old.name,
                 certainty="confirmed",
-                location_evidence=PROFILE,
+                location_evidence=bound.evidence,
                 source_reference=bound.product.source_reference,
             ),
             ident,
@@ -295,7 +399,7 @@ def edit_directory(bound, action):
             source=ident.source,
             kind="code",
             code=ident.code,
-            evidence=PROFILE,
+            evidence=bound.evidence,
             active_period=period,
             source_reference=bound.product.source_reference,
         ),
@@ -361,6 +465,12 @@ def station_change(request, station_id, *, values=None, data=None):
             previous = replay(auth.user_id, data, "station", station_id, parameter=parameter)
             if previous:
                 allowed(product, [Scope.from_issue(s) for s in proof[5]], auth.finish(()))
+                if not is_authored_fixture(product):
+                    detail = CatalogChange.objects.filter(
+                        action=previous, change__product=product
+                    ).first()
+                    if not detail or not verified_formal_alias_change(product, detail):
+                        raise Denied("directory_evidence_unavailable")
                 return {
                     "action_id": str(previous.pk),
                     "status": previous.after_state,

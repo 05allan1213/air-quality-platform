@@ -152,10 +152,11 @@ def chunks(cells):
 
 
 def metadata(product, data, row):
+    from observations.cnemc_sources import beijing_sample
     from observations.national_source import local_sample
 
-    if product.national_publication and local_sample(product.source_reference):
-        return None  # The canonical timestamp and normalized AQI already identify the local sample.
+    if local_sample(product.source_reference) or beijing_sample(product.source_reference):
+        return None  # Canonical times and normalized measurements suffice for these samples.
     values = {"source_time": data.time.source_time}
     if data.indicator == "AQI":
         values.update(

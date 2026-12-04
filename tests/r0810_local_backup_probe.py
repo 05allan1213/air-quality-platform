@@ -19,6 +19,8 @@ sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "backend")]
 import psycopg  # noqa: E402
 from r0810_local_backup import (  # noqa: E402
     ARCHIVED_MODELS,
+    F_FORMAT,
+    FORMAT,
     RETIRED_BACKUP,
     BackupDenied,
     backup,
@@ -184,16 +186,206 @@ def assert_private_resources(witness):
     old = Client()
     old.cookies["sessionid"] = witness["session"]
     assert old.get("/api/v1/me/").status_code == 403
-    assert Client().get(FAVORITES, {"scope": "synthetic"}).status_code == 403
+    args = {} if "daily" in witness or witness.get("formal") else {"scope": "synthetic"}
+    assert Client().get(FAVORITES, args).status_code == 403
+    if daily := witness.get("daily"):
+        route = "/api/v1/observations/current/"
+        assert Client().get(route, daily).status_code == 403
+        for username, _ in witness["owners"]:
+            web = login(username)
+            result = web.get(route, daily)
+            assert result.status_code == 200 and result.json()["count"] == 1
+            assert web.cookies["sessionid"].value != witness["session"]
+        return
     for own, peer in (witness["owners"], witness["owners"][::-1]):
         web = login(own[0])
         assert web.cookies["sessionid"].value != witness["session"]
-        args = {"scope": "synthetic"}
         listing = web.get(FAVORITES, args)
         assert listing.status_code == 200
         assert [x["id"] for x in listing.json()["results"]] == [own[1]]
         assert web.get(f"{FAVORITES}{own[1]}/", args).status_code == 200
         assert web.get(f"{FAVORITES}{peer[1]}/", args).status_code == 404
+
+
+def historical_snapshot():
+    from django.core.serializers.json import DjangoJSONEncoder
+    from observations.models import (
+        Batch,
+        CityObservation,
+        CityRevision,
+        ImportAttempt,
+        QualityIssue,
+        Receipt,
+        SourceReference,
+        StagedInput,
+        StationObservation,
+        StationRevision,
+    )
+
+    return json.loads(
+        json.dumps(
+            {
+                "batch": list(
+                    Batch.objects.order_by("pk").values_list(
+                        "pk",
+                        "profile",
+                        "identity",
+                        "fetched_at",
+                        "source_reference_id",
+                        "product_id",
+                        "product__source_reference_id",
+                        "source_reference__credit",
+                        "source_reference__use_basis",
+                        "source_reference__version",
+                    )
+                ),
+                "receipt": list(Receipt.objects.order_by("pk").values()),
+                "reference": list(SourceReference.objects.order_by("pk").values()),
+                "city_key": list(CityObservation.objects.order_by("pk").values()),
+                "city": list(CityRevision.objects.order_by("pk").values()),
+                "station_key": list(StationObservation.objects.order_by("pk").values()),
+                "station": list(StationRevision.objects.order_by("pk").values()),
+                "quality": list(QualityIssue.objects.order_by("pk").values()),
+                "stage": list(StagedInput.objects.order_by("pk").values()),
+                "import": list(ImportAttempt.objects.order_by("pk").values()),
+            },
+            cls=DjangoJSONEncoder,
+        )
+    )
+
+
+def historical_probe(root, sample, family):
+    import django
+
+    django.setup()
+    from unittest.mock import patch
+
+    from accounts.models import Favorite
+    from django.contrib.auth.models import Permission, User
+    from django.core.management import call_command
+    from observations import history
+    from observations import import_uci as uci
+    from observations import shenzhen_daily as daily
+    from observations.models import Batch, Product, Receipt, Source, StagedInput
+    from observations.uci_catalog import register_uci
+
+    call_command("migrate", verbosity=0, interactive=False)
+    owners = [User.objects.create_user(name, password=PROBE_PASSWORD) for name in ("alice", "bob")]
+    operator = owners[0]
+    for app, permission in (("accounts", "manage_catalog"), ("observations", "import_history")):
+        operator.user_permissions.add(
+            Permission.objects.get(content_type__app_label=app, codename=permission)
+        )
+    path = root / "V01" / "historical.zip"
+
+    def blocked(reason):
+        rejected(lambda: backup(path, export=should_not_execute), BackupDenied, reason)
+        assert not path.exists()
+
+    if family == "H":
+        product = register_uci(operator.pk)
+        with sample.open("rb") as source:
+            stage = history.stage_uci(operator.pk, source)
+        blocked("unreviewed_import_stage")
+        with patch.object(history, "publish", side_effect=lambda run: (run.pk, "pending")):
+            attempt_id, _ = history.submit(
+                operator.pk,
+                {
+                    "stage_id": str(stage),
+                    "profile": uci.PROFILE,
+                    "reason": "historical_verification",
+                },
+            )
+        assert history.consume(attempt_id) == "succeeded"
+        assert StagedInput.objects.get(pk=stage).state == "cleared"
+        assert not (root / "stage" / str(stage)).exists()
+        batch = Batch.objects.get(product=product)
+        assert batch.identity == uci.SHA256
+        assert batch.receipts.count() == 1152
+        favorite_kind = {
+            "kind": "station",
+            "station_id": batch.receipts.first().station_revision.key.site_epoch.station_id,
+        }
+    else:
+        _, rows = daily.load_sample(daily.read_private_sample(sample))
+        batch, created = daily.import_file(
+            operator.pk, sample, date_from=min(rows), date_until=max(rows) + daily.DAY
+        )
+        assert created and batch.receipts.count() == len(rows)
+        product = batch.product
+    witness = {"formal": True, "owners": []}
+    if family == "D":
+        first = batch.receipts.first().city_revision.key
+        witness["daily"] = {
+            "product": product.pk,
+            "city": first.city_id,
+            "indicator": first.indicator,
+            "report_kind": first.report_kind,
+            "window_definition": first.window_definition,
+            "standard_series": first.standard_series,
+            "local_report_date": first.local_report_date.isoformat(),
+        }
+    for owner in owners:
+        favorite_id = None
+        if family == "H":
+            favorite_id = Favorite.objects.create(
+                owner=owner, preferred_product=product, synthetic_scope=False, **favorite_kind
+            ).pk
+        witness["owners"].append([owner.username, favorite_id])
+    witness["session"] = login(operator.username).cookies["sessionid"].value
+    assert_private_resources(witness | {"session": "invalid-before-restore"})
+
+    rc = batch.receipts.order_by("pk").first()
+    Receipt.objects.filter(pk=rc.pk).update(locator="unreviewed-original-locator")
+    blocked("unreviewed_receipt")
+    Receipt.objects.filter(pk=rc.pk).update(locator=None)
+    cnemc = Source.objects.create(namespace="cnemc", publisher="F restricted source witness")
+    historical = Product.objects.create(
+        source=cnemc, family="C", shape="C", level="city", code="city-live-hour"
+    )
+    Batch.objects.create(product=historical, profile="restricted-beijing-fixture")
+    blocked("uncopyable_source")
+    Batch.objects.filter(product=historical).delete()
+    historical.delete()
+    cnemc.delete()
+
+    witness["historical"] = historical_snapshot()
+    archive = backup(path)
+    with ZipFile(path) as bundle:
+        manifest = json.loads(bundle.read("manifest.json"))
+        assert manifest["format"] == FORMAT
+        assert sorted(row[2] for row in manifest["scope"]) == [family]
+        assert "django_session.copy" not in bundle.namelist()
+    target_id = "s06-" + secrets.token_hex(6)
+    target = make_root(target_id)
+    try:
+        env = environment(target_id, target, secrets.token_hex(32))
+        with cluster(env, {"rejected": []}), path.open("rb") as source:
+            counts = restore_into(env, source, archive["sha256"])
+            assert counts["auth_user"] == 2 and counts["django_session"] == 0
+            assert counts["observations_receipt"] == batch.receipts.count()
+            subprocess.run(
+                [sys.executable, __file__, "--restored-resource-probe"],
+                env=env,
+                input=json.dumps(witness),
+                text=True,
+                timeout=60,
+                check=True,
+            )
+    finally:
+        shutil.rmtree(owned_root(target_id))
+    return {
+        "family": family,
+        "counts": counts,
+        "verified": [
+            "source_batch_and_receipts",
+            "normalized_keys_revisions_and_quality",
+            "completed_uci_import_ledger" if family == "H" else "authenticated_daily_exact_read",
+            "new_login_and_ownership" if family == "H" else "new_login_and_session_exclusion",
+            "original_locator_rejected",
+            "mixed_restricted_beijing_rejected",
+        ],
+    }
 
 
 def restore_probe(path, sha256, expect, witness):
@@ -401,6 +593,7 @@ def run_probe(root):
     assert size == path.stat().st_size
     with ZipFile(path) as archive:
         manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["format"] == F_FORMAT
         assert manifest["scope"][0][3] == 1
         assert "django_session.copy" not in archive.namelist()
         assert all(not name.endswith(".sql") for name in archive.namelist())
@@ -1062,15 +1255,21 @@ def upgrade_probe(start, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--upgrade-from", choices=["original", "pre-retirement", "inventory"])
-    parser.add_argument("--restored-resource-probe", action="store_true", help=argparse.SUPPRESS)
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--upgrade-from", choices=["original", "pre-retirement", "inventory"])
+    inputs.add_argument("--restored-resource-probe", action="store_true", help=argparse.SUPPRESS)
+    inputs.add_argument("--uci-archive", type=Path)
+    inputs.add_argument("--shenzhen-sample", type=Path)
     args = parser.parse_args()
     if args.restored_resource_probe:
         import django
 
         check_database(os.environ, expected_marker=os.environ["S06_RUN"], empty=False)
         django.setup()
-        assert_private_resources(json.load(sys.stdin))
+        witness = json.load(sys.stdin)
+        assert_private_resources(witness)
+        if "historical" in witness:
+            assert historical_snapshot() == witness["historical"]
         return
     run_id = "s06-" + secrets.token_hex(6)
     root = make_root(run_id)
@@ -1079,9 +1278,14 @@ def main():
         with cluster(env, {"rejected": []}):
             check_database(env, expected_marker=run_id, empty=True)
             os.environ.update(env)
-            result = (
-                upgrade_probe(args.upgrade_from, root) if args.upgrade_from else run_probe(root)
-            )
+            if args.uci_archive:
+                result = historical_probe(root, args.uci_archive, "H")
+            elif args.shenzhen_sample:
+                result = historical_probe(root, args.shenzhen_sample, "D")
+            elif args.upgrade_from:
+                result = upgrade_probe(args.upgrade_from, root)
+            else:
+                result = run_probe(root)
             print(json.dumps(result, sort_keys=True))
     finally:
         shutil.rmtree(owned_root(run_id))

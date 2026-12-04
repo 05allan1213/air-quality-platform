@@ -147,7 +147,7 @@ python3.13 scripts/verify_s01.py
 
 ## S02 北京历史站点小样
 
-S02 提供正式观测目录、分时段站点身份、逐指标修订和受控历史导入。新库的正式用途许可和观测均为空。两个真实北京站点的数据来自 UCI 数据集 501。平台保留原始小时标签，以 `Asia/Shanghai` 解释源时区并标记假设。CO 从 µg/m³ 换算为 mg/m³。每站取 2013 年 3 月 1–2 日、2017 年 2 月 27–28 日，两段之间的小时保留为空。
+S02 提供正式观测目录、分时段站点身份、逐指标修订和受控历史导入。新库的观测数为零。导入 UCI 501 时，采集批次记录数据集版本及署名。两个真实北京站点的数据来自 UCI 数据集 501。平台保留原始小时标签，以 `Asia/Shanghai` 解释源时区并标记假设。CO 从 µg/m³ 换算为 mg/m³。每站取 2013 年 3 月 1–2 日、2017 年 2 月 27–28 日，两段之间的小时保留为空。
 
 **署名**　Chen, S. (2017). *Beijing Multi-Site Air Quality* [Dataset]. UCI Machine Learning Repository. DOI `10.24432/C5RK5G`。选站、选时、逐指标映射及 CO 换算为本项目加工。发布物及许可声明见 [UCI 数据集](https://doi.org/10.24432/C5RK5G) 和 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。
 

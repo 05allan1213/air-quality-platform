@@ -14,7 +14,6 @@ from django.db import connection
 from django.db.models import Exists, OuterRef
 from django.db.models.expressions import RawSQL
 
-from .authored_fixture import is_authored_fixture
 from .dataset_reads import collection_runs, directory_rows, uses_batch_source
 from .models import CityIdentifier, Product, SiteEpoch, StationIdentifier
 from .normalization import WINDOWS
@@ -52,14 +51,15 @@ class Visibility:
         )
         if not self.segments or not uses_batch_source(self.product):
             return query.none()
-        from .projection import authored_mapping_receipts, publication_receipts
+        from .projection import mapping_receipts, publication_receipts
+        from .quality_events import supports_mapping
 
         # Correlate each lineage check to the selected revision. A receipt-wide OR
         # over two unbounded subqueries can hash every contribution in the product.
         revision = {fk: OuterRef("pk")}
         supported = Exists(publication_receipts(self.product).filter(**revision))
-        if is_authored_fixture(self.product):
-            supported |= Exists(authored_mapping_receipts(self.product).filter(**revision))
+        if supports_mapping(self.product):
+            supported |= Exists(mapping_receipts(self.product).filter(**revision))
         query = query.filter(supported)
         # Identifiers below come only from the two model schemas.
         allowed = json.dumps(
@@ -120,17 +120,33 @@ class ReadContext:
         self.now = clock()
         self.projection_at = self.now
         self._identities = {}
-        self._used_national_sample = False
+        self._sample_deadlines = set()
 
     def finish(self):
         actor(self.user_id)
         self.recheck_sample()
 
     def recheck_sample(self):
-        if self._used_national_sample:
-            from .national_source import check_sample_access
+        from .national_source import check_sample_access
 
-            check_sample_access()
+        for deadline in self._sample_deadlines:
+            check_sample_access(deadline)
+
+    def _identity_rows(self, product, queryset, *fields):
+        if product.source.namespace != "cnemc":
+            yield from queryset.values_list(*fields)
+            return
+        from .cnemc_sources import BEIJING_DATASETS, BEIJING_DEADLINE, BEIJING_VERSION
+        from .national_source import SAMPLE_DATASET, SAMPLE_DEADLINE, SAMPLE_VERSION
+
+        for *values, dataset, version in queryset.values_list(
+            *fields, "source_reference__dataset", "source_reference__version"
+        ):
+            if (dataset, version) == (SAMPLE_DATASET, SAMPLE_VERSION):
+                self._sample_deadlines.add(SAMPLE_DEADLINE)
+            elif version == BEIJING_VERSION and dataset in BEIJING_DATASETS:
+                self._sample_deadlines.add(BEIJING_DEADLINE)
+            yield values
 
     def identities(self, product, ids):
         cache_key = (
@@ -158,23 +174,10 @@ class ReadContext:
             if ids is not None:
                 codes = codes.filter(city_id__in=ids)
             fields = ("city_id", "code", "city__geography", "active_period")
-            if product.source.namespace == "cnemc":
-                from .national_source import SAMPLE_DATASET, SAMPLE_VERSION
-
-                rows = []
-                for entity, code, geo, period, dataset, version in codes.values_list(
-                    *fields, "source_reference__dataset", "source_reference__version"
-                ):
-                    self._used_national_sample |= (dataset, version) == (
-                        SAMPLE_DATASET,
-                        SAMPLE_VERSION,
-                    )
-                    rows.append((entity, code, geo, period.lower, period.upper))
-            else:
-                rows = [
-                    (entity, code, geo, period.lower, period.upper)
-                    for entity, code, geo, period in codes.values_list(*fields)
-                ]
+            rows = [
+                (entity, code, geo, period.lower, period.upper)
+                for entity, code, geo, period in self._identity_rows(product, codes, *fields)
+            ]
         else:
             epochs = SiteEpoch.objects.filter(
                 city__source_id=product.source_id, station__source_id=product.source_id
@@ -183,8 +186,8 @@ class ReadContext:
             if ids is not None:
                 epochs = epochs.filter(pk__in=ids)
             by_station = defaultdict(list)
-            for epoch, station, geo, period in epochs.values_list(
-                "pk", "station_id", "city__geography", "active_period"
+            for epoch, station, geo, period in self._identity_rows(
+                product, epochs, "pk", "station_id", "city__geography", "active_period"
             ):
                 by_station[station].append((epoch, geo, period))
             codes = StationIdentifier.objects.filter(
@@ -192,7 +195,9 @@ class ReadContext:
             )
             codes = directory_rows(product, codes, station=True)
             rows = []
-            for station, code, period in codes.values_list("station_id", "code", "active_period"):
+            for station, code, period in self._identity_rows(
+                product, codes, "station_id", "code", "active_period"
+            ):
                 for entity, geo, epoch in by_station[station]:
                     lower = max(period.lower, epoch.lower)
                     upper = min((v for v in (period.upper, epoch.upper) if v), default=None)

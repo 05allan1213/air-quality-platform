@@ -280,7 +280,7 @@ def quality(request, target, data):
         raise Denied("not_found")
     initial = found(QualityIssue.objects.filter(pk=target).first())
     product = rules.product_lock(initial.product_id)
-    if correcting and rules.uses_source_lineage(product):
+    if correcting and not rules.supports_correction(product, verb):
         raise Denied("not_found")
     key = rules.lock_key(product, initial, proof[5][1] if mapping else None)
     event = found(
@@ -289,13 +289,13 @@ def quality(request, target, data):
     session = control.lock_principals(request)
     parameter = rules.proof_parameter(args["evidence_ref"], proof, original)
     record = found(replay(session.user_id, args, "quality", target, parameter=parameter))
-    after = None
+    before = after = None
     if correcting:
         if key is None:
             raise Denied("not_found")
         relation = "city" if event.city_key_id else "station"
         decision = found(
-            QualityDecision.objects.select_related(f"{relation}_after__key")
+            QualityDecision.objects.select_related(f"{relation}_before", f"{relation}_after__key")
             .filter(
                 action=record,
                 **{
@@ -305,11 +305,12 @@ def quality(request, target, data):
             )
             .first()
         )
+        before = getattr(decision, f"{relation}_before")
         after = getattr(decision, f"{relation}_after")
     session.finish(())
     rules.user_permission(session.user_id, "accounts.adjudicate_quality")
     scope = rules.checks(event, product, key)
-    impact = rules.receipt_impact(record, product, event, key, scope, after, proof)
+    impact = rules.receipt_impact(record, product, event, key, scope, before, after, proof)
     return governance_result(record) | {"impact": impact}
 
 

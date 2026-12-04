@@ -2,16 +2,19 @@
 
 import re
 from urllib.parse import urlencode
+from uuid import uuid4
 
 from accounts.governance import command, receipt, replay
 from accounts.models import GovernanceAction
 from accounts.research_session import SessionCheck, request_transaction
 from django.contrib.auth.models import Group
 from django.core import signing
-from django.db.models import Q
+from django.db.models import Max, Q
 from samples.normalization import Rejected
 
+from .cnemc_sources import beijing_sample
 from .models import (
+    Batch,
     CandidateClearance,
     CityObservation,
     QualityDecision,
@@ -20,18 +23,28 @@ from .models import (
     Source,
     Station,
 )
-from .normalization import BatchContext, ProductProfile, normalize
+from .normalization import (
+    COLORS,
+    STANDARD_2012,
+    STANDARD_2026,
+    BatchContext,
+    ProductProfile,
+    normalize,
+)
 from .policy import Denied, Scope, actor, locked_product
 from .quality_events import (
+    FORMAL_MAPPING,
     MAPPING_CONFLICTS,
     SOURCE_CONFLICTS,
     active_candidates,
     advance_key_events,
+    formal_mapping,
     issue_linkage,
     keyed_issues,
     source_issue,
     source_receipts,
     source_revision,
+    supports_mapping,
     uses_source_lineage,
 )
 from .revisions import (
@@ -267,6 +280,127 @@ def mapping_candidate(product, key, current, now, *, code=None):
     return Candidate(data, key.watermark, key.trusted_scheme, 2)
 
 
+def verified_formal_grade(product, key, current, code):
+    if (
+        not formal_mapping(product)
+        or current is None
+        or current.kind not in {"initial", "source_revision"}
+        or key.retired
+        or key.disputed
+        or active_candidates(key).exists()
+        or code not in {None, key.object_code}
+        or key.indicator != "AQI"
+        or key.standard_series not in {STANDARD_2012, STANDARD_2026}
+        or current.quality != "valid"
+        or current.value is None
+        or not 0 <= current.value <= 500
+        or current.unit != "1"
+        or current.raw_value is not None
+        or current.raw_unit is not None
+    ):
+        raise Denied("mapping_evidence_mismatch")
+    try:
+        original = source_revision(product, current)
+    except Denied:
+        raise Denied("mapping_evidence_mismatch") from None
+    if not original.batch.source_reference_id or beijing_sample(original.batch.source_reference):
+        raise Denied("mapping_evidence_mismatch")
+    grade = next(
+        (i for i, end in enumerate((50, 100, 150, 200, 300), 1) if current.value <= end), 6
+    )
+    metadata = original.collection_metadata
+    if (
+        not isinstance(metadata, dict)
+        or type(metadata.get("source_grade")) is not int
+        or metadata["source_grade"] != grade
+        or (current.provenance.get("grade"), current.provenance.get("color"))
+        == (grade, COLORS[grade - 1])
+    ):
+        raise Denied("mapping_evidence_mismatch")
+    return original, grade
+
+
+def formal_grade_selection(product, key, current, code):
+    original, grade = verified_formal_grade(product, key, current, code)
+    return [
+        current.pk,
+        key.object_code,
+        FORMAL_MAPPING,
+        original.pk,
+        grade,
+        key_scope(key).serialize(),
+    ]
+
+
+def correct_formal_grade(product, key, current, user, now):
+    original, grade = verified_formal_grade(product, key, current, key.object_code)
+    fk = tables(product.level)[4]
+    number = key.revisions.aggregate(n=Max("revision_no"))["n"] + 1
+    key.revisions.filter(pk=current.pk).update(is_current=False)
+    revision = key.revisions.create(
+        actor=user,
+        revision_no=number,
+        kind="local_mapping_fix",
+        is_current=True,
+        reason="registered_mapping",
+        rule_version=2,
+        source_token=current.source_token,
+        value=current.value,
+        unit=current.unit,
+        quality=current.quality,
+        limit_value=current.limit_value,
+        limit_operator=current.limit_operator,
+        source_description=current.source_description,
+        provenance=dict(
+            current.provenance, grade=grade, color=COLORS[grade - 1], mapping=FORMAL_MAPPING
+        ),
+    )
+    batch = Batch.objects.create(
+        product=product,
+        profile=product.contract_version,
+        identity=str(uuid4()),
+        fetched_at=now,
+        source_reference_id=original.batch.source_reference_id,
+    )
+    Receipt.objects.create(
+        batch=batch,
+        ordinal=1,
+        outcome=revision.kind,
+        source_token=original.source_token,
+        rule_version=revision.rule_version,
+        collection_metadata={
+            field: original.collection_metadata[field]
+            for field in ("source_time", "source_grade", "source_description", "primary_pollutant")
+            if field in original.collection_metadata
+        }
+        | {"derived_from_receipt": original.pk},
+        **{fk: revision},
+    )
+    advance_key_events(key)
+    emit(product, key, "local_mapping_fix")
+    return revision
+
+
+def supports_correction(product, action):
+    return (
+        supports_mapping(product)
+        if action == "correct_mapping"
+        else not uses_source_lineage(product)
+    )
+
+
+def formal_grade_record(product, before, after):
+    if (
+        not formal_mapping(product)
+        or before.pk == after.pk
+        or before.key_id != after.key_id
+        or after.provenance.get("mapping") != FORMAL_MAPPING
+        or after.kind != "local_mapping_fix"
+    ):
+        raise Denied("not_found")
+    return source_revision(product, after).collection_metadata["derived_from_receipt"]
+
+
 def sign_ref(event, user, kind, edition, selector):
     return signing.dumps(
         [event.pk, user.pk, event.event_version, kind, edition, selector],
@@ -341,14 +475,17 @@ def project_refs(event, product, key, user, now, target_code):
     refs = {}
     if (
         event.status != "resolved"
-        and not uses_source_lineage(product)
+        and supports_mapping(product)
         and user.has_perm("accounts.adjudicate_quality")
     ):
         correction = correction_evidence(product, key, current, candidates)
         if correction and event.code in SOURCE_CONFLICTS:
             refs["correct_source"] = sign_ref(event, user, "correct_source", edition, correction.pk)
         try:
-            _, selector, _, _, _ = mapping_selection(product, key, current, now, target_code)
+            if formal_mapping(product):
+                selector = formal_grade_selection(product, key, current, target_code)
+            else:
+                _, selector, _, _, _ = mapping_selection(product, key, current, now, target_code)
         except Denied as exc:
             if exc.code == "database_unavailable":
                 raise
@@ -462,7 +599,7 @@ def close_source(product, key, candidates, correction, record):
     )
 
 
-def receipt_impact(record, product, event, key, scope, after, proof):
+def receipt_impact(record, product, event, key, scope, before, after, proof):
     """Project only retained action-linked evidence; current candidates prove no past outcome."""
     if after is None:
         if event.last_action_id != record.pk or (not key and not event.scope):
@@ -476,6 +613,18 @@ def receipt_impact(record, product, event, key, scope, after, proof):
     impact = {"state": "available", "affected": affected}
     if record.action == "correct_source":
         return impact | {"outcome": "correct_source"}
+    if formal_mapping(product):
+        origin = formal_grade_record(product, before, after)
+        if proof[5] != [
+            before.pk,
+            key.object_code,
+            FORMAL_MAPPING,
+            origin,
+            after.provenance.get("grade"),
+            scope.serialize(),
+        ]:
+            raise Denied("not_found")
+        return impact | {"outcome": "local_mapping_fix"}
     # Only the recorded resulting revision links a correction to another key. A
     # signed candidate alone is intent and does not establish an affected target.
     selector = proof[5]
@@ -577,7 +726,7 @@ def act(request, event_id, *, write):
             if evidence_error:
                 raise evidence_error
             cert = decode_ref(data["evidence_ref"], event, user, action)
-            if key is None or uses_source_lineage(product):
+            if key is None or not supports_correction(product, action):
                 raise Denied("mapping_evidence_mismatch")
         elif data["evidence_ref"] is not None:
             raise Denied("invalid_request")
@@ -626,6 +775,23 @@ def act(request, event_id, *, write):
                 )
                 close_source(product, key, candidates, correction, record)
                 status = "resolved"
+            elif formal_mapping(product):
+                selector = formal_grade_selection(product, key, current, cert[5][1])
+                if selector != cert[5]:
+                    raise Denied("precondition_conflict")
+                resulting_revision = correct_formal_grade(product, key, current, user, auth.now)
+                status, outcome = "resolved", "local_mapping_fix"
+                record = receipt(
+                    user.pk,
+                    data,
+                    "quality",
+                    event.pk,
+                    before,
+                    status,
+                    version,
+                    version + 1,
+                    parameter=parameter,
+                )
             else:
                 try:
                     candidate, selector, target_scope, rows, identity = mapping_selection(

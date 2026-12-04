@@ -7,7 +7,13 @@ from . import authored_fixture
 from .dataset_reads import collection_runs, receipt_credit
 from .models import Receipt
 from .policy import Denied
-from .quality_events import SOURCE_CONFLICTS, source_receipts
+from .quality_events import (
+    FORMAL_MAPPING,
+    SOURCE_CONFLICTS,
+    formal_mapping,
+    source_receipts,
+    supports_mapping,
+)
 from .revisions import tables
 from .shenzhen_daily import is_shenzhen_daily, shenzhen_receipt_lineage
 from .source_status import collection_status
@@ -69,9 +75,10 @@ def unique_contributions(product, lineage):
     return originals.filter(lineage, ~Exists(others), batch__product=product)
 
 
-def authored_mapping_receipts(product, *, conflict=False, proof_time=False):
-    """Resolve an F mapping from its unique archived contribution."""
-    if not authored_fixture.is_authored_fixture(product):
+def mapping_receipts(product, *, conflict=False, proof_time=False):
+    """Resolve a local mapping from its unique archived contribution."""
+    fixture = authored_fixture.is_authored_fixture(product)
+    if not fixture and (conflict or not formal_mapping(product)):
         return Receipt.objects.none()
     fk = tables(product.level)[4]
     key = f"{fk}__key__"
@@ -92,7 +99,6 @@ def authored_mapping_receipts(product, *, conflict=False, proof_time=False):
             receipt_pointer=OuterRef("parent_pointer"),
             batch__source_reference_id=OuterRef("batch__source_reference_id"),
             **{
-                fk + "__raw_value": OuterRef(fk + "__raw_value"),
                 fk + "__provenance__source_time": OuterRef(fk + "__provenance__source_time"),
                 fk + "__rule_version__lt": OuterRef(fk + "__rule_version"),
                 **{key + field: OuterRef(key + field) for field in fixed_dimensions},
@@ -100,19 +106,61 @@ def authored_mapping_receipts(product, *, conflict=False, proof_time=False):
         )
         .order_by()
     )
+    if fixture:
+        parent = parent.filter(**{fk + "__raw_value": OuterRef(fk + "__raw_value")})
+        lineage = authored_fixture.receipt_lineage(product)
+        mapping_checks = {fk + "__raw_value__isnull": False}
+    else:
+        from .cnemc_sources import BEIJING_VERSION
+
+        parent = (
+            source_receipts(product, parent)
+            .exclude(
+                batch__source_reference__version=BEIJING_VERSION,
+            )
+            .filter(
+                **{
+                    fk + "__key_id": OuterRef(fk + "__key_id"),
+                    fk + "_id": OuterRef(fk + "__decisions_after__" + product.level + "_before_id"),
+                    "collection_metadata__source_grade": OuterRef(fk + "__provenance__grade"),
+                    fk + "__value": OuterRef(fk + "__value"),
+                    fk + "__unit": OuterRef(fk + "__unit"),
+                    fk + "__quality": OuterRef(fk + "__quality"),
+                },
+            )
+        )
+        lineage = Q(
+            batch__product_id=product.pk,
+            batch__source_reference__isnull=False,
+            batch__profile=product.contract_version,
+            batch__redacted=False,
+            batch__collection_run__isnull=True,
+            collection_item__isnull=True,
+            rule_version=2,
+            **{
+                key + "indicator": "AQI",
+                fk + "__provenance__mapping": FORMAL_MAPPING,
+                fk + "__raw_value__isnull": True,
+                fk + "__raw_unit__isnull": True,
+                fk + "__decisions_after__action__target_kind": "quality",
+                fk + "__decisions_after__action__action": "correct_mapping",
+                fk + "__decisions_after__action__actor_id": F(fk + "__actor_id"),
+            },
+        )
+        mapping_checks = {}
     others = Receipt.objects.filter(
         outcome__in=(kind, "first", "content_changed"), **{fk: OuterRef(fk)}
     ).exclude(pk=OuterRef("pk"))
     rows = (
         Receipt.objects.filter(
-            authored_fixture.receipt_lineage(product),
+            lineage,
             outcome=kind,
             rule_version=F(fk + "__rule_version"),
             **{
                 fk + "__kind": kind,
                 fk + "__candidate": conflict,
-                fk + "__raw_value__isnull": False,
             },
+            **mapping_checks,
         )
         .annotate(parent_pointer=Cast("collection_metadata__derived_from_receipt", TextField()))
         .filter(Exists(parent), ~Exists(others))
@@ -125,9 +173,9 @@ def authored_mapping_receipts(product, *, conflict=False, proof_time=False):
 def observation_receipts(product):
     """Contributions that can supply an observation, including verified local mappings."""
     origins = publication_receipts(product)
-    if not authored_fixture.is_authored_fixture(product):
+    if not supports_mapping(product):
         return origins
-    mappings = authored_mapping_receipts(product)
+    mappings = mapping_receipts(product)
     return Receipt.objects.filter(Q(pk__in=origins.values("pk")) | Q(pk__in=mappings.values("pk")))
 
 
@@ -149,7 +197,7 @@ def evidence_receipts(product):
     )
     states = Q(pk__in=observations.values("pk")) | Q(pk__in=candidates.values("pk"))
     if authored_fixture.is_authored_fixture(product):
-        mapping_conflicts = authored_mapping_receipts(product, conflict=True)
+        mapping_conflicts = mapping_receipts(product, conflict=True)
         states |= Q(pk__in=mapping_conflicts.values("pk"))
     return Receipt.objects.filter(states)
 
@@ -188,9 +236,9 @@ def originals(product, revisions):
         # Ambiguous attribution is unknown, even if the two receipt texts happen to match.
         result[rid] = None if rid in result else receipt
     mappings = [r.pk for r in revisions if r.kind == "local_mapping_fix"]
-    if mappings and authored_fixture.is_authored_fixture(product):
+    if mappings and supports_mapping(product):
         for receipt in (
-            authored_mapping_receipts(product, proof_time=True)
+            mapping_receipts(product, proof_time=True)
             .filter(**{fk + "_id__in": mappings})
             .select_related("batch__source_reference")
         ):

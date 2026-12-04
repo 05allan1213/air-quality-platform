@@ -226,6 +226,19 @@ def test_known_standard_only_applies_within_source_local_date_period():
     assert confirmed == ["unknown", "HJ633-2026", "unknown"]
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "packet"),
+    [
+        ("A03", {**ROW, "TimePoint": "2026-04-01T23:00:00"}),
+        ("A04", [STATION, {**STATION, "TimePoint": "2026-04-01T23:00:00"}]),
+        ("A04", []),
+    ],
+)
+def test_single_release_study_checks_entire_publication_before_normalizing(endpoint, packet):
+    with pytest.raises(WireError, match="exact_target_mismatch"):
+        parse(endpoint, packet, city_code=CODE, city_name=AREA, single_release=True)
+
+
 def test_exact_snapshot_checks_all_labels_before_normalizing(monkeypatch):
     selection = {"mode": "include", "objects": {"0201F": ["AQI"]}}
     packet = [STATION, STATION | {"StationCode": "other", "TimePoint": dotnet(STOP)}]

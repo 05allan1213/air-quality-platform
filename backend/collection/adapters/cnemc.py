@@ -222,6 +222,7 @@ def parse(
     source_timezone=TIMEZONE,
     selection=None,
     standard=None,
+    single_release=False,
 ):
     """Decode a bounded packet, then normalize only the admitted field projection."""
     contract = ENDPOINTS.get(endpoint)
@@ -240,7 +241,10 @@ def parse(
         raise WireError("invalid_shape", responded=True)
     if len(payload) > contract.max_rows:
         raise WireError("response_too_many_rows", responded=True)
-    if contract.exact and end != start + timedelta(hours=1):
+    check_all_times = contract.exact or single_release
+    if single_release and not payload:
+        raise WireError("exact_target_mismatch", responded=True)
+    if check_all_times and end != start + timedelta(hours=1):
         raise WireError("invalid_target", responded=True)
 
     selected = []
@@ -249,14 +253,14 @@ def parse(
     rejected = []
     for ordinal, raw in enumerate(payload, 1):
         if not isinstance(raw, dict):
-            if contract.exact or contract.shape == "C":
+            if check_all_times or contract.shape == "C":
                 raise WireError("invalid_row", responded=True)
             issues.add("invalid_row")
             rejected.append((ordinal, "invalid_row"))
             continue
         # Check every exact-response timestamp, including rows outside our local process right.
         # Finish validation before handing any observation to the writer.
-        if contract.exact:
+        if check_all_times:
             try:
                 stamp, observed = _time(profile, raw)
             except Rejected as exc:
@@ -285,7 +289,7 @@ def parse(
                 require_station_city=endpoint == "A07",
                 nationwide=contract.nationwide,
             )
-            if not contract.exact:
+            if not check_all_times:
                 stamp, observed = _time(profile, raw)
         except Rejected as exc:
             if contract.shape == "C" or contract.exact:

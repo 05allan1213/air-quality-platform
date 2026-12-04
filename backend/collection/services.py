@@ -10,6 +10,7 @@ from django.db.models import BooleanField
 from django.db.models.expressions import RawSQL
 from django_celery_beat.models import IntervalSchedule, PeriodicTask
 from kombu.exceptions import OperationalError
+from observations.cnemc_sources import beijing_sample
 from observations.policy import Denied, actor, clock
 from observations.quality_events import record_run_issue
 
@@ -393,7 +394,7 @@ def reserve(run_id, owner):
     now = clock()
     w = run.window
     job = run.job
-    if run.endpoint == "A01" and not job.product.synthetic:
+    if run.endpoint in {"A01", "A03", "A04"} and not job.product.synthetic:
         from observations.national_source import check_sample_attempt
 
         check_sample_attempt(run)
@@ -519,6 +520,10 @@ def record_failure(run_id, owner, code, *, action="fail", responded=False, retry
         release_slot(run, now)
         run.save(update_fields=["request_state", "occupied_until"])
     if action != "deny" and responded and code in WIRE_QUALITY_CODES:
+        if beijing_sample(run.source_reference):
+            # Both endpoints belong to this isolated study. A wrong or unverifiable
+            # publication ends sampling before a sibling job can reserve another call.
+            action = "source"
         scope = data_scope(run.job, w.target_start, w.target_end)
         record_run_issue(run, code, scope, rule=1)
     if action in {"source", "product"}:
@@ -755,7 +760,9 @@ def reconcile_due():
 
 def authorize_resume(job):
     now = clock()
-    target = now.replace(minute=0, second=0, microsecond=0)
+    # A scheduled latest-only job is enabled for its next actual release.
+    upcoming = max(now, job.next_due_at) if cnemc_jobs.managed(job) and job.next_due_at else now
+    target = upcoming.replace(minute=0, second=0, microsecond=0)
     return admission(job, job.executor_id, *bounds(job, target), allow_paused=True)
 
 
@@ -887,6 +894,7 @@ def execute(run_id):
                 source_timezone=run.job.product.source_timezone,
                 selection=run.window.selection,
                 standard=run.window.standard,
+                single_release=beijing_sample(run.source_reference),
             )
         else:
             body, fetched = adapters.fetch(*args)

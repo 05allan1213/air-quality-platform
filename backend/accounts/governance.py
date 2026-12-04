@@ -95,8 +95,10 @@ def receipt(
     *,
     parameter="",
     origin="",
+    action_id=None,
 ):
     return GovernanceAction.objects.create(
+        **({"id": action_id} if action_id is not None else {}),
         actor_id=actor_id,
         request_id=data["request_id"],
         action=data["action"],

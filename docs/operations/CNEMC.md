@@ -1,6 +1,6 @@
 # CNEMC 小时采集与 S04 交接
 
-**08.10 当前运行说明**　A01、A03、A04、A05、A07 登记均使用 `products[].source_reference: {dataset, version}`。程序按产品及端点匹配[全国来源资料](../../backend/observations/data/cnemc_a01_sources.json)或[城站来源资料](../../backend/observations/data/cnemc_sources.json)，不接受清单自行填写适用范围。迁移旧清单时移除 `grants`、`validation_allocation` 和 `validation_terms_version`，操作者需 `manage_collection`，执行者需 `run_collection`。登记固定 Run 和 Batch 的来源版本，新资料不追溯到历史批。当前正式 A03/A04/A05/A07 未发现覆盖其持续采集、留存和展示的适用资料，实源不能登记；A10 的 `backfill_policy` 也不可登记。A01 有自己的范围限制，见 [08.10 验证](../backend-remediation/08.10/VERIFICATION.md)。
+**08.10 当前运行说明**　A01、A03、A04、A05、A07 登记均使用 `products[].source_reference: {dataset, version}`。程序按产品及端点匹配[全国来源资料](../../backend/observations/data/cnemc_a01_sources.json)或[城站来源资料](../../backend/observations/data/cnemc_sources.json)，不接受清单自行填写适用范围。迁移旧清单时移除 `grants`、`validation_allocation` 和 `validation_terms_version`，操作者需 `manage_collection`，执行者需 `run_collection`。登记固定 Run 和 Batch 的来源版本，新资料不追溯到历史批。A03/A04 的北京资料适用于下述两个时次的本人取样。A03/A04/A05/A07 的长期留存及连续调度仍缺对应材料；A10 的 `backfill_policy` 也不可登记。A01 有自己的范围限制，见 [08.10 验证](../backend-remediation/08.10/VERIFICATION.md)。
 
 真实采集使用固定 HTTPS、全源滚动预算、并发上限、暂停及退避。[采集方案](../backend-remediation/08.10/03_CNEMC_COLLECTION_PLAN.md)
 
@@ -30,6 +30,17 @@
 
 人工提交带 Session、CSRF、Job、整点 `target`、`reason`、`request_id`。遇超时先查原命令回执。周期计划走模板预览和启用，保持单个 Beat。Job、Product、Source 的暂停和恢复按实际目标提交 `expected_version`，不改旧窗口或批次边界。原 UUID 只重投未预留的 Run，不重新请求来源。详见 [API 契约](../api/v1.md)。
 
+## 目录变更登记
+
+运维人员核对独立目录材料的发布者、文件条款、官方代码、具体变化和生效时间后，可由具备 `accounts.manage_catalog` 与 `observations.review_observation` 的具名管理员登记。正式 CNEMC 城市代码用六位数字字符串。CLI 使用本机管理环境，M09 现有 HTTP 动作继续提供质量治理和站点别名登记。
+
+```sh
+python backend/manage.py catalog_evidence --actor USER --record /private/directory-change.json
+python backend/manage.py catalog_evidence --actor USER --show ACTION_ID
+```
+
+登记字段见双仓接口基线第 6.6 节。`city_code_change` 切分同一城市的代码期。`relocate` 用现有站址和目标城市开启新站址期，`reuse_code` 用独立建档的目标站址切分站码期。请保留返回的 `action_id` 和原 `request_id`。若执行结果未收到，用原文件重试会读回原回执。实物材料存放位置遵循其适用范围。目录更正若与观测归属冲突，回执返回 `mapping_review_required`，原观测保留。缺材料时以 `evidence: null` 记录待核。现阶段的验收材料为 F 和注入目录事实。[双仓接口基线](../frontend/CONTRACT_BASELINE.md)
+
 ## 离线验收
 
 ```sh
@@ -44,6 +55,8 @@
 ## 真实数据边界
 
 原北京 A03 单次批准仅适用于[既有批次](../verification/CNEMC_FIRST_REAL_COLLECTION_ACCEPTANCE.md)，不用于现行授权或无法查证的新批次。`cnemc_verify_once`、一次性额度运行器和旧清单已退役。2026 年 12 月 4 日的 A01 两个自然时次由 [08.10 隔离入口](../../scripts/r0810_live_national.py) 完成，并按本次资料边界回收；其固定时间窗已结束，不重跑或移时。后续真实采集须先核验可用材料与实际条件，不能复用本次临时取样范围。[验证与限制](../backend-remediation/08.10/VERIFICATION.md)
+
+北京 A03/A04 的 12 月 4 日个人研究资料覆盖北京时间 20:00、21:00。临时实例按登记时点请求北京城市与同城站点，在本人认证会话中核对。遇错误发布时次立即暂停。接续运行及数据回收见[进度](../backend-remediation/08.10/progress.md)，持续积累与答辩的适用依据见[来源核对](../backend-remediation/08.10/evidence/cnemc-source-scope.md)。
 
 ## S04 已有读接口
 

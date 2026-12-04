@@ -13,6 +13,17 @@ from .policy import Denied
 SOURCE_CONFLICTS = frozenset({"same_version_conflict", "unordered_conflict"})
 MAPPING_CONFLICTS = frozenset({"mapping_conflict", "mapping_review_required"})
 QUALITY_DETAIL = frozenset({"quality_detail"})
+FORMAL_MAPPING = "cnemc.aqi.grade.v2"
+
+
+def formal_mapping(product):
+    from .cnemc_sources import endpoint_for
+
+    return not product.synthetic and endpoint_for(product) in {"A03", "A04", "A07"}
+
+
+def supports_mapping(product):
+    return authored_fixture.is_authored_fixture(product) or formal_mapping(product)
 
 
 def uses_source_lineage(product):
@@ -94,7 +105,7 @@ def source_revision(product, revision):
     elif revision.candidate and revision.kind in SOURCE_CONFLICTS:
         expected = revision.kind
         outcomes = (expected,)
-    elif derived and authored_fixture.is_authored_fixture(product):
+    elif derived and supports_mapping(product):
         expected = revision.kind
         outcomes = (expected, "first", "content_changed")
     else:
@@ -107,11 +118,11 @@ def source_revision(product, revision):
     if (
         len(originals) != 1
         or originals[0].outcome != expected
-        or not source_receipts(product, rows).filter(pk=originals[0].pk).exists()
+        or not _revision_receipts(product, revision, rows).filter(pk=originals[0].pk).exists()
     ):
         raise Denied()
     original = originals[0]
-    if derived:
+    if derived and authored_fixture.is_authored_fixture(product):
         metadata = original.collection_metadata
         parent = metadata.get("derived_from_receipt") if isinstance(metadata, dict) else None
         fk = f"{product.level}_revision"
@@ -149,6 +160,14 @@ def source_revision(product, revision):
         if any(getattr(base.key, field) != getattr(revision.key, field) for field in fields):
             raise Denied()
     return original
+
+
+def _revision_receipts(product, revision, rows):
+    if revision.kind == "local_mapping_fix" and formal_mapping(product):
+        from .projection import mapping_receipts
+
+        return mapping_receipts(product).filter(pk__in=rows.values("pk"))
+    return source_receipts(product, rows)
 
 
 def source_issue(product, event, key, scope):

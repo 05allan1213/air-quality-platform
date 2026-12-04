@@ -2,7 +2,7 @@
 
 证据基线为后端 `6b76c80fd70df82f509450ef4e660d7e204eca3f`，封版前端为 `93b41162858c09fa73ffa1c31a4b0747ca416d6b`。本文依据仓库源码与截至 **2026 年 12 月 4 日** 的既有回执编写。下列历史结果保留原日期。当前实测请见 [08.10 进度](progress.md)。[系统设计与验收口径](02_SYSTEM_DESIGN_V4.md)
 
-## 1. 已知可用能力与证据边界
+## 1. 整改前的可用能力与证据边界
 
 | 证据与时间 | 核实结果 | 可用于什么 |
 |---|---|---|
@@ -15,9 +15,9 @@
 
 ## 2. 采集端点、适配器与页面映射
 
-业务端点在 `https://air.cnemc.cn:18007`。历史响应中 A03 返回单对象，其余业务端点返回数组。A03/A05/A06/A08/A09 的参数在 Query，POST 正文为空。A07 为空 POST。A10 用表单字段 `date`，按北京时间 `YYYY-MM-DD HH:00:00`。现有 `cnemc.ENDPOINTS` 只登记 A01/A03/A04/A05/A07/A10，`PRODUCTS` 映射五个主产品，`cnemc_jobs.endpoint_for` 在 A07 的 `backfill` 且有恢复策略时返回 A10，其余六个接口只见历史研究或候选说明。项目现有 D/H 文件导入走独立服务。 [历史端点矩阵](../../design/CNEMC_ENDPOINT_MAPPING.md) · [适配器](../../../backend/collection/adapters/cnemc.py) · [端点路由](../../../backend/collection/cnemc_jobs.py)
+业务端点在 `https://air.cnemc.cn:18007`。历史响应中 A03 返回单对象，其余业务端点返回数组。A03/A05/A06/A08/A09 的参数在 Query，POST 正文为空。A07 为空 POST。A10 用表单字段 `date`，按北京时间 `YYYY-MM-DD HH:00:00`。现有 `cnemc.ENDPOINTS` 只登记 A01/A03/A04/A05/A07/A10，`PRODUCTS` 映射五个主产品，`cnemc_jobs.endpoint_for` 在整改前曾将带恢复策略的 A07 补采转到 A10。08.10 运行路径返回 `backfill_unavailable`。其余六个接口见历史研究资料。项目现有 D/H 文件导入走独立服务。 [历史端点矩阵](../../design/CNEMC_ENDPOINT_MAPPING.md) · [适配器](../../../backend/collection/adapters/cnemc.py) · [端点路由](../../../backend/collection/cnemc_jobs.py)
 
-| ID 与请求 | 2026 年 11 月 22 日所见及当前状态 | 对应产品、页面及使用顺序 |
+| ID 与请求 | 2026 年 11 月 22 日所见及整改起点 | 对应产品、页面及使用顺序 |
 |---|---|---|
 | A01 `GET /CityData/GetAllCityRealTimeAQIModels` | 338 城市记录、共同观测时次。已适配 `city-list-hour`（L），上限 512 行 / 1 MiB。正式库无 L，F 已验多时次 | 优先。一包服务 M01 全国同刻列表、榜单、地图、优良占比趋势，兼作城市下钻入口。AQI、源等级/描述、首要污染物与六项 `*Level` 依实际有效字段投影 |
 | A02 `GET /CityData/GetAllCityDayAQIModels` | 最新一个自然日、338 条。未见指定日期、日浓度或官方排名参数。无适配器 | 独立 D（全国日报摘要）候选。先核日报字段/日期后，将已有日值接入 M02 日报和 M06 精确读。全国行政城市日报比较只用选定的兼容产品 |

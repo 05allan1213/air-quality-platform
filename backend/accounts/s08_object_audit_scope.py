@@ -12,9 +12,11 @@ from collection.s08_schedule import review as review_schedule
 from collection.s08_schedule import review_takeover
 from collection.schedule_segments import hour
 from collection.services import locked
+from observations.authored_fixture import is_authored_fixture
 from observations.catalog import DIRECTORY_RULE, directory_span
 from observations.catalog_governance import ACTIONS as STATION_ACTIONS
 from observations.catalog_governance import allowed as review_catalog
+from observations.catalog_governance import formal_alias_evidence, verified_formal_alias_change
 from observations.models import (
     CatalogChange,
     Product,
@@ -25,9 +27,14 @@ from observations.models import (
     StationIdentifier,
 )
 from observations.policy import Denied, actor
-from observations.quality_events import source_revision, uses_source_lineage
+from observations.quality_events import formal_mapping, source_revision
 from observations.quality_governance import ACTIONS as QUALITY_ACTIONS
-from observations.quality_governance import checks, product_lock
+from observations.quality_governance import (
+    checks,
+    formal_grade_record,
+    product_lock,
+    supports_correction,
+)
 from psycopg.types.range import Range
 
 from .assigned_permissions import CONFIGURE_SCHEDULE, assigned_permissions
@@ -243,8 +250,7 @@ class QualityTarget(Target):
             return None
         if record.action not in {"correct_source", "correct_mapping"}:
             return record
-        if uses_source_lineage(self.product):
-            # The current connectors have no registered correction protocol.
+        if not supports_correction(self.product, record.action):
             return None
         decision = (
             QualityDecision.objects.filter(action=record)
@@ -268,6 +274,9 @@ class QualityTarget(Target):
         ):
             return None
         if record.action == "correct_mapping":
+            if formal_mapping(self.product):
+                formal_grade_record(self.product, before, after)
+                return record
             if after.key_id == before.key_id:
                 return None  # A no-op doesn't prove the mapping target scope.
             source_revision(self.product, after)
@@ -315,6 +324,8 @@ class StationTarget(Target):
                     scope = directory_span(product, code.code, epoch.city.geography, period)
                     try:
                         review_catalog(product, [scope], now)
+                        if not is_authored_fixture(product):
+                            formal_alias_evidence(product, code, epoch, None, epoch.name)
                     except Denied:
                         continue
                     return
@@ -355,10 +366,16 @@ class StationTarget(Target):
                         detail.label.station_id != self.station.pk
                         or detail.label.source_id != self.station.source_id
                         or detail.label.kind != "alias"
-                        or detail.label.evidence != DIRECTORY_RULE
+                        or (
+                            detail.label.evidence != DIRECTORY_RULE
+                            if is_authored_fixture(product)
+                            else not verified_formal_alias_change(product, detail)
+                        )
                     )
                 )
             ):
+                return None
+            if not is_authored_fixture(product) and record.action != "rename":
                 return None
             groups[detail.change.product_id].append(detail)
         if not groups or any(len(group) != expected for group in groups.values()):

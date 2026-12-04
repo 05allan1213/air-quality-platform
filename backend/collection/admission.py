@@ -171,11 +171,11 @@ def admission(job, actor_id, start, end, *, allow_paused=False, endpoint="", reg
 
 
 def check_sample_trigger(endpoint, reference, reason, scheduled_for=None):
-    if endpoint != "A01":
-        return
+    from observations.cnemc_sources import beijing_sample
     from observations.national_source import local_sample
 
-    if local_sample(reference) and (reason != "scheduled" or scheduled_for is None):
+    sample = (endpoint == "A01" and local_sample(reference)) or beijing_sample(reference)
+    if sample and (reason != "scheduled" or scheduled_for is None):
         raise Denied("outside_source_sample")
 
 
@@ -217,12 +217,28 @@ def _authorized_caps(job, actor_id, start, end, allow_paused, endpoint):
         boundary = SAMPLE_DEADLINE if local_sample(p.source_reference) else None
         return validate_limits(p.source.collection_limits), boundary
     if endpoint:
-        from observations.cnemc_sources import reference_matches
+        from observations.cnemc_sources import (
+            BEIJING_CODE,
+            BEIJING_DEADLINE,
+            BEIJING_NAME,
+            BEIJING_TIMES,
+            beijing_sample,
+            reference_matches,
+        )
 
         if not reference_matches(p, endpoint, p.source_reference):
             raise Denied("source_scope_unverified")
-    if job.city_id:
-        target_code(job, end - HOUR)
+    code = target_code(job, end - HOUR) if job.city_id else None
+    if endpoint and beijing_sample(p.source_reference):
+        if (
+            start not in BEIJING_TIMES
+            or end != start + HOUR
+            or code != BEIJING_CODE
+            or job.city.name != BEIJING_NAME
+            or job.city.geography != BEIJING_CODE
+        ):
+            raise Denied("outside_source_sample")
+        return validate_limits(p.source.collection_limits), BEIJING_DEADLINE
     return validate_limits(p.source.collection_limits), None
 
 

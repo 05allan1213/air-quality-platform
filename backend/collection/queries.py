@@ -125,12 +125,17 @@ def tally(
         product_id=window.product_id, pk__in=set(links.values()), revisions__is_current=True
     )
     if publication:
-        from observations.projection import publication_receipts
+        from observations.projection import mapping_receipts, publication_receipts
+        from observations.quality_events import formal_mapping
 
+        origins = publication_receipts(window.product)
+        if (
+            formal_mapping(window.product)
+            and keys.filter(revisions__kind="local_mapping_fix").exists()
+        ):
+            origins |= mapping_receipts(window.product)
         keys = keys.filter(
-            revisions__pk__in=publication_receipts(window.product)
-            .filter(**{rf + "__is_current": True})
-            .values(rf)
+            revisions__pk__in=origins.filter(**{rf + "__is_current": True}).values(rf)
         )
     current = {
         pk: (disputed, retired, quality)

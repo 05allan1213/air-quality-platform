@@ -3,7 +3,8 @@
 from collections import defaultdict
 
 from django.db.models import Q
-from observations.catalog import covers, identity_instant
+from observations.catalog import boundary_conflicts, covers, identity_instant
+from observations.cnemc_sources import directory_sources
 from observations.models import CityIdentifier, SiteEpoch, Station, StationIdentifier
 from psycopg.types.range import Range
 
@@ -34,14 +35,61 @@ def _city_at(run, row, by_code, selected, city_conflicts):
     return identity.city, None
 
 
-def _matches_station(row, identifiers, epochs, city_id, name):
+def _matches_station(row, identifiers, epochs, city_id, name, editions):
     for ident in identifiers:
-        if _at_row(ident, row) and any(
-            epoch.city_id == city_id and epoch.name == name and _at_row(epoch, row)
-            for epoch in epochs[ident.station_id]
+        if (
+            ident.source_reference_id in editions
+            and _at_row(ident, row)
+            and any(
+                epoch.source_reference_id in editions
+                and epoch.city_id == city_id
+                and epoch.name == name
+                and _at_row(epoch, row)
+                for epoch in epochs[ident.station_id]
+            )
         ):
             return True
     return False
+
+
+def close_unsupported_identity(identifiers, epochs, city_id, name, since):
+    # Separate an unproven open legacy identity from the first observed current one.
+    # A name match does not establish historical continuity or physical co-location.
+    if any(ident.active_period.lower >= since for ident in identifiers):
+        return False
+    overlapping = [
+        ident
+        for ident in identifiers
+        if ident.active_period.upper is None or ident.active_period.upper > since
+    ]
+    if len(overlapping) != 1:
+        return False
+    ident = overlapping[0]
+    if ident.source_reference_id is not None or ident.active_period.upper is not None:
+        return False
+    active_epochs = [epoch for epoch in epochs[ident.station_id] if since in epoch.active_period]
+    if len(active_epochs) != 1:
+        return False
+    epoch = active_epochs[0]
+    if (
+        epoch.source_reference_id is not None
+        or epoch.active_period.lower >= since
+        or epoch.active_period.upper is not None
+        or epoch.city_id != city_id
+        or epoch.name != name
+        or StationIdentifier.objects.filter(
+            station=ident.station, kind="code", active_period__overlap=Range(since, None, "[)")
+        )
+        .exclude(pk=ident.pk)
+        .exists()
+        or next(boundary_conflicts(epoch, since), None) is not None
+    ):
+        return False
+    ident.active_period = Range(ident.active_period.lower, since, "[)")
+    epoch.active_period = Range(epoch.active_period.lower, since, "[)")
+    ident.save(update_fields=["active_period"])
+    epoch.save(update_fields=["active_period"])
+    return True
 
 
 def uses_current_station_catalog(run):
@@ -92,6 +140,7 @@ def register_current_stations(run, rows, city_conflicts):
     for epoch in SiteEpoch.objects.filter(station_id__in=station_ids, city__source_id=source_id):
         epochs[epoch.station_id].append(epoch)
 
+    editions = set(directory_sources(run.job.product, station=True).values_list("pk", flat=True))
     issues = {}
     new = []
     for station_code, station_rows in grouped.items():
@@ -114,14 +163,14 @@ def register_current_stations(run, rows, city_conflicts):
         city = next(iter(cities.values()))
         name = next(iter(names))
         existing = identifiers.get(station_code, ())
-        if existing:
-            # Known codes may have independently documented epochs. Preserve their boundaries.
-            if any(
-                not _matches_station(row, existing, epochs, city.pk, name) for row in station_rows
-            ):
-                issues[station_code] = "station_identity_conflict"
+        if existing and all(
+            _matches_station(row, existing, epochs, city.pk, name, editions) for row in station_rows
+        ):
             continue
         since = min(row.time.window_start or row.time.observed_at_utc for row in station_rows)
+        if existing and not close_unsupported_identity(existing, epochs, city.pk, name, since):
+            issues[station_code] = "station_identity_conflict"
+            continue
         new.append((station_code, Station(source_id=source_id, name=name), city, since))
 
     fields = "Area/Job.city" if run.endpoint == "A04" else "CityCode/Area"

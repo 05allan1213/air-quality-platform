@@ -120,7 +120,7 @@ def build_frontend(root, env):
     return output
 
 
-def serve(frontend):
+def serve(frontend, *, local_observer=False):
     from django.core.wsgi import get_wsgi_application
     from django.http import FileResponse
 
@@ -128,6 +128,9 @@ def serve(frontend):
 
     def app(env, start_response):
         path = env["PATH_INFO"]
+        if local_observer and path.rstrip("/") == "/api/v1/auth/register":
+            start_response("403 Forbidden", [("Cache-Control", "no-store")])
+            return [b""]
         if env["REQUEST_METHOD"] in {"GET", "HEAD"} and (
             path == "/app" or path.startswith(("/app/", "/assets/"))
         ):
@@ -795,8 +798,11 @@ def service_identity(root):
     return private, Path("/sys/fs/cgroup") / group.lstrip("/")
 
 
-def supervised(action, seconds):
-    require(seconds > 0 and action in {"_run", "_cleanup_probe"}, "invalid_service_duration")
+def supervised(action, seconds, *, program=__file__):
+    require(
+        seconds > 0 and action in {"_run", "_preflight", "_cleanup_probe"},
+        "invalid_service_duration",
+    )
     root = make_root("s07-b-" + secrets.token_hex(6))
     python, script = sys.executable, str(Path(__file__).resolve())
     post = shlex.join([python, script, "_cleanup", str(root)])
@@ -818,7 +824,7 @@ def supervised(action, seconds):
             "--property=RuntimeDirectoryMode=0700",
             f"--property=ExecStopPost={post}",
             python,
-            script,
+            str(Path(program).resolve()),
             action,
             str(root),
         ],
@@ -933,19 +939,20 @@ def cleanup_probe(root):
                 time.sleep(1)
 
 
-def run(root):
+def run(root, *, first_due=FIRST_DUE, until=VERIFY_UNTIL, phase=runtime_phase, description=None):
     service_identity(root)
-    require(now() < FIRST_DUE - timedelta(minutes=1), "first_slot_elapsed")
+    require(now() < first_due - timedelta(minutes=1), "first_slot_elapsed")
     instance = root.name
     env = environment(instance, root)
-    evidence = {"domain": "real_L", "reference": REFERENCE, "status": "FAIL", "rejections": []}
+    scope = description or {"domain": "real_L", "reference": REFERENCE}
+    evidence = dict(scope, status="FAIL", rejections=[])
 
     def stop(_sig, _frame):
         raise IsolationError("hard_stop")
 
     for signum in (signal.SIGTERM, signal.SIGALRM, signal.SIGINT):
         signal.signal(signum, stop)
-    signal.alarm(int((VERIFY_UNTIL - now()).total_seconds()))
+    signal.alarm(int((until - now()).total_seconds()))
     try:
         setup_lock(root)
         with cluster(env, evidence):
@@ -954,7 +961,7 @@ def run(root):
             runtime = Runtime(root)
             with runtime.managed():
                 start_broker(runtime, env)
-                runtime_phase(root, runtime, env, evidence)
+                phase(root, runtime, env, evidence)
         evidence["status"] = "PASS"
     except Exception as error:
         detail = str(error)

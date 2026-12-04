@@ -91,7 +91,7 @@ def _sample_runtime():
         return None
 
 
-def _sample_database(runtime):
+def _sample_database(runtime, deadline=None):
     return RawSQL(
         """clock_timestamp() < %s AND current_database() = %s AND current_user = %s
         AND inet_server_addr() IS NULL AND inet_client_addr() IS NULL
@@ -105,20 +105,25 @@ def _sample_database(runtime):
                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
                     AND classid = %s::oid AND objid = %s::oid AND objsubid = 2
                     AND mode = 'ExclusiveLock' AND granted AND pid <> pg_backend_pid())""",
-        (SAMPLE_DEADLINE, *runtime, *SAMPLE_LOCK),
+        (deadline or SAMPLE_DEADLINE, *runtime, *SAMPLE_LOCK),
         output_field=BooleanField(),
     )
 
 
-def check_sample_access():
+def check_sample_access(deadline=None):
     runtime = _sample_runtime()
     if runtime:
-        condition = _sample_database(runtime)
+        condition = _sample_database(runtime, deadline)
         with connection.cursor() as cursor:
             cursor.execute("SELECT " + condition.sql, condition.params)
             if cursor.fetchone() == (True,):
                 return
     raise Denied("outside_source_sample")
+
+
+def supervised_sample_rows(rows, deadline):
+    runtime = _sample_runtime()
+    return rows.filter(_sample_database(runtime, deadline)) if runtime else rows.none()
 
 
 def check_sample_window(reference, start, end):
@@ -127,7 +132,9 @@ def check_sample_window(reference, start, end):
 
 
 def check_sample_attempt(run):
-    if local_sample(run.source_reference) and (
+    from .cnemc_sources import beijing_sample
+
+    if (local_sample(run.source_reference) or beijing_sample(run.source_reference)) and (
         run.reason != "scheduled"
         or run.scheduled_for is None
         or run.window.runs.filter(reserved_at__isnull=False).exists()
@@ -161,10 +168,7 @@ def publication_sources(source):
     for material in publication_material().get(source.namespace, ()):
         candidate = SourceReference.objects.filter(source=source, **material)
         if (material["dataset"], material["version"]) == (SAMPLE_DATASET, SAMPLE_VERSION):
-            runtime = _sample_runtime()
-            if runtime is None:
-                continue
-            candidate = candidate.filter(_sample_database(runtime))
+            candidate = supervised_sample_rows(candidate, SAMPLE_DEADLINE)
         refs |= candidate
     return refs
 

@@ -37,7 +37,7 @@ class ResearchContext(ReadContext):
         self.products = {product.pk: product}
         self.user_id = user_id
         self._identities = {}
-        self._used_national_sample = False
+        self._sample_deadlines = set()
         self.epochs = {}
         if product.level == "station":
             epochs = SiteEpoch.objects.filter(

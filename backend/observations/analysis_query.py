@@ -14,11 +14,11 @@ from django.db.models import DateTimeField, Value
 from django.db.models.expressions import RawSQL
 from django.db.models.functions import Cast
 
-from . import authored_fixture
 from .detail import unit_for
 from .normalization import INDICATORS, LEVELS, REPORT_KIND, STANDARD_2012, STANDARD_2026, WINDOWS
 from .policy import Denied
-from .projection import authored_mapping_receipts, publication_receipts
+from .projection import mapping_receipts, publication_receipts
+from .quality_events import supports_mapping
 from .research_access import Access, ResearchContext
 from .research_coverage import coverage
 from .research_spec import METHOD_VERSION, QuerySpec, parse_spec  # noqa: F401 -- public service interface
@@ -111,7 +111,7 @@ def research_receipts(product, bounds, *, metadata=False, revision=None):
     receipt_bounds = bounds if revision is None else {fk: revision}
     direct = original.filter(**receipt_bounds).annotate(proof_at=Cast(Value(None), DateTimeField()))
     direct = direct.values_list(*columns)
-    if not authored_fixture.is_authored_fixture(product):
+    if not supports_mapping(product):
         return direct
 
     # Do not plan the correlated proof search for ordinary selections. The source and
@@ -122,9 +122,7 @@ def research_receipts(product, bounds, *, metadata=False, revision=None):
     ).exists():
         return direct
 
-    derived = (
-        authored_mapping_receipts(product, proof_time=metadata).filter(**receipt_bounds).order_by()
-    )
+    derived = mapping_receipts(product, proof_time=metadata).filter(**receipt_bounds).order_by()
     return direct.union(derived.values_list(*columns), all=True)
 
 

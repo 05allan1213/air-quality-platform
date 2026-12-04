@@ -1,5 +1,10 @@
 # 08.10 验证
 
+**候选前端浏览器复验（12 月 4 日）**。四套 15 个用例包括全国、城市 C/T 与 D 入口、来源说明和站点页。首次 9 PASS / 6 FAIL。六个 F 站点用例均停在会话检查，Playwright 的预览指向工作区旧 `dist`，本轮 F 和 real 构建分别写在独立目录。指定 `PLAYWRIGHT_F_DEV=1` 后同组 15/15 通过。正式静态包随前端提交复验。[首次运行](../../../tmp/r0810-release-5QUsXZSg/ui-final/browser.log) · [F dev 复验](../../../tmp/r0810-release-5QUsXZSg/ui-final/browser-f-dev.log)
+
+
+第 09 阶段可直接查阅随仓保存的[业务收据、范围及原始指纹](evidence/business-receipts.md)。[深圳日报城市入口](evidence/shenzhen-d-city-entry.md)记录同名异源城市及四日报告的正式页面复验。下列较早检查的结论保留其当时的代码状态。
+
 ## 业务提交 `04cd4d42` / 前端 `52a294ca`
 
 - **PASS，版本与静态检查**：后端 `04cd4d426b41f3a4b26ff3e0cb70f675aa69fb65`、前端 `52a294ca5b2c153b182abca18ea99d5ca4244c16`，均为本地提交。后端 [Ruff、格式、mypy、离线锁和 Git 检查](../../../tmp/s07-evidence/s07-static-5c14a6a9b266/regression.json)通过。前端在该 HEAD 重跑 [96/96 单测](../../../tmp/r0810-release-5QUsXZSg/frontend-unit.log)、[类型检查](../../../tmp/r0810-release-5QUsXZSg/frontend-type.log)、[lint](../../../tmp/r0810-release-5QUsXZSg/frontend-lint.log)、[real 构建](../../../tmp/r0810-release-5QUsXZSg/frontend-build.log)。图表包 505.01 kB 的构建提示仍在。OpenAPI、共享契约和产品决策书逐字节相同。
@@ -33,6 +38,8 @@
 | 正式原卷升级 | NOT RUN | 标准卷离线保全；真实 L 的自然调度与回收另见下方双窗收据。 |
 
 ## 原测试变更
+
+对照 `6b76c80f` 与现行 `tests/`，从 Python AST 核对 141 个移除或更名的测试函数。各旧函数名均可在本目录定位。制度断言和对应保护见[逐项处置](evidence/legacy-control-tests.md)、[研究](evidence/research-test-changes.md)、[目录](evidence/catalog-tests.md)及[入库](evidence/fixture-write-test-changes.md)。
 
 | 既有断言 | 处理与依据 |
 |---|---|

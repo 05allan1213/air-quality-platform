@@ -526,6 +526,20 @@ class CatalogChange(Period):
     )
 
 
+class DirectoryEvidence(models.Model):
+    """Local catalogue material and its disposition, separate from an observation edition."""
+
+    action = models.OneToOneField(
+        "accounts.GovernanceAction", primary_key=True, on_delete=models.PROTECT
+    )
+    product = models.ForeignKey(Product, on_delete=models.PROTECT)
+    specification = models.JSONField()
+    result = models.JSONField()
+
+    class Meta:
+        default_permissions = ()
+
+
 class QualityDecision(models.Model):
     action = models.OneToOneField("accounts.GovernanceAction", on_delete=models.CASCADE)
     city_before = models.ForeignKey(

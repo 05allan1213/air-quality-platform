@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Private logical backup of a reviewed project F database; offline restore rehearsal only.
+"""Private logical backup and offline restore rehearsal for reviewed project data.
 
 Backup uses POSTGRES_HOST (absolute Unix socket directory), POSTGRES_DB,
 POSTGRES_USER and POSTGRES_PASSWORD. Use an existing mode-0700 directory and
-retain the reported SHA-256 separately for rehearsal. The bundle contains F
-application rows, including users and password hashes, but no sessions or SQL.
-Only rehearse with trusted local backups made from disposable project F data.
+retain the reported SHA-256 separately for rehearsal. The bundle contains
+reviewed F, UCI 501 H and Shenzhen city D projections and application rows,
+including users and password hashes. Sessions, raw archives and SQL are excluded.
+Use only a trusted local backup and honor the data source's retention terms.
 """
 
 import argparse
@@ -31,10 +32,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SESSION = "django_session"
 RETIRED_BACKUP = ("BackupSegment", "BackupAuthorityEvent", "BackupSubject", "RestoreIntent")
 ARCHIVED_MODELS = (*RETIRED_BACKUP, "UseGrant", "DispositionJob")
-FORMAT = "project-f-pg-copy-v1"
+F_FORMAT = "project-f-pg-copy-v1"
+FORMAT = "project-pg-copy-v2"
+IMPORT_LEDGER = {"observations_stagedinput", "observations_importattempt"}
 EXCLUDED = {
-    "observations_stagedinput",
-    "observations_importattempt",
     "samples_fixtureobservation",
     "observations_usegrant",
     "observations_dispositionjob",
@@ -231,12 +232,81 @@ def migration_digest(migration):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def historical_receipts(product):
+    from collection.models import Job
+    from observations import import_uci as uci
+    from observations import shenzhen_daily as daily
+    from observations.models import Batch, Receipt
+    from observations.uci_source import is_uci_product, uci_receipt_lineage, uci_references
+
+    batches = Batch.objects.filter(product=product)
+    require(not Job.objects.filter(product=product).exists(), "unreviewed_run")
+    if is_uci_product(product):
+        references = uci_references(product.source)
+        receipt_scope = uci_receipt_lineage(product)
+        require(
+            not batches.exclude(profile=uci.PROFILE, identity=uci.SHA256).exists(),
+            "unreviewed_batch",
+        )
+    else:
+        require(daily.is_shenzhen_daily(product), "uncopyable_product")
+        references = daily.shenzhen_references(product.source)
+        receipt_scope = daily.shenzhen_receipt_lineage(product)
+        require(
+            all(
+                profile == daily.PROFILE and identity == f"capture:{fetched_at.isoformat()}"
+                for profile, identity, fetched_at in batches.values_list(
+                    "profile", "identity", "fetched_at"
+                ).iterator()
+            ),
+            "unreviewed_batch",
+        )
+    approved = set(references.values_list("pk", flat=True))
+    require(product.source_reference_id in approved, "unreviewed_product_reference")
+    require(
+        not batches.exclude(
+            source_reference_id__in=approved, collection_run__isnull=True, redacted=False
+        ).exists(),
+        "unreviewed_batch",
+    )
+    valid = Receipt.objects.filter(
+        receipt_scope,
+        batch__product=product,
+        collection_metadata__isnull=True,
+        source_token__isnull=True,
+    )
+    require(not batches.exclude(pk__in=valid.values("batch_id")).exists(), "unreviewed_batch")
+    return approved, valid
+
+
+def check_completed_imports():
+    from observations import import_uci as uci
+    from observations.models import StagedInput
+
+    # Keep the terminal UCI import ledger and its ownership. An unresolved stage
+    # cannot be replayed on the target because the source file is outside PostgreSQL.
+    completed = StagedInput.objects.filter(
+        state="cleared",
+        product__source__namespace=uci.SOURCE,
+        product__family="H",
+        source_reference_id=F("product__source_reference_id"),
+        importattempt__product_id=F("product_id"),
+        importattempt__actor_id=F("owner_id"),
+        importattempt__state__in=("succeeded", "duplicate"),
+        importattempt__batch__product_id=F("product_id"),
+        importattempt__batch__source_reference_id=F("source_reference_id"),
+        importattempt__finished_at__isnull=False,
+    )
+    require(
+        not StagedInput.objects.exclude(pk__in=completed.values("pk")).exists(),
+        "unreviewed_import_stage",
+    )
+
+
 def check_sources(cur, tables, retired):
-    from collection.cnemc_jobs import PROFILE
-    from collection.models import Run
-    from observations.cnemc_sources import endpoint_for, publication_runs, source_material
+    from observations import import_uci as uci
+    from observations import shenzhen_daily as daily
     from observations.models import (
-        Batch,
         CityObservation,
         Product,
         Receipt,
@@ -244,7 +314,6 @@ def check_sources(cur, tables, retired):
         SourceReference,
         StationObservation,
     )
-    from observations.national_source import publication_material
     from observations.revisions import tables as observation_tables
 
     # Reject retired content before inspecting individual products in a mixed database.
@@ -255,7 +324,12 @@ def check_sources(cur, tables, retired):
             )
         )
         require(not cur.fetchone()[0], "unreviewed_archive_or_original")
-    require(not Source.objects.exclude(namespace="cnemc.fixture").exists(), "uncopyable_source")
+    require(
+        not Source.objects.exclude(
+            namespace__in=("cnemc.fixture", uci.SOURCE, daily.SOURCE)
+        ).exists(),
+        "uncopyable_source",
+    )
     require(
         not CityObservation.objects.exclude(product__level="city").exists()
         and not StationObservation.objects.exclude(product__level="station").exists(),
@@ -263,42 +337,11 @@ def check_sources(cur, tables, retired):
     )
     reviewed = set()
     for product in Product.objects.select_related("source", "source_reference"):
-        endpoint = endpoint_for(product)
-        national = (
-            product.national_publication
-            and product.level == "city"
-            and product.contract_version == "cnemc.hour.v1"
-        )
-        evidence = (
-            publication_material().get("cnemc.fixture", ())
-            if national
-            else source_material(product, endpoint)
-        )
-        require(product.synthetic and product.family == "F" and evidence, "uncopyable_product")
-        acceptable = Q(pk__in=[])
-        for material in evidence:
-            acceptable |= Q(**material)
-        references = SourceReference.objects.filter(acceptable, source=product.source)
-        approved = set(references.values_list("pk", flat=True))
-        require(product.source_reference_id in approved, "unreviewed_product_reference")
+        if product.family in {"H", "D"}:
+            approved, valid = historical_receipts(product)
+        else:
+            approved, valid = fixture_receipts(product)
         reviewed.update(approved)
-        runs = publication_runs(product)
-        require(
-            not Run.objects.filter(job__product=product).exclude(pk__in=runs).exists(),
-            "unreviewed_run",
-        )
-        require(
-            not Batch.objects.filter(product=product)
-            .exclude(
-                source_reference_id__in=approved,
-                collection_run__in=runs,
-                profile=PROFILE,
-                identity=None,
-                redacted=False,
-            )
-            .exists(),
-            "unreviewed_batch",
-        )
         obs, rev, _, _, fk = observation_tables(product.level)
         require(
             not rev.objects.filter(key__product=product)
@@ -307,15 +350,6 @@ def check_sources(cur, tables, retired):
             "unreviewed_original",
         )
         receipts = Receipt.objects.filter(**{fk + "__key__product": product})
-        valid = receipts.filter(
-            batch__product=product,
-            collection_item__run_id=F("batch__collection_run__id"),
-            collection_item__window_id=F("batch__collection_run__window_id"),
-            collection_item__object_code=F(fk + "__key__object_code"),
-            collection_item__observed_at=F(fk + "__key__observed_at_utc"),
-            collection_item__indicator=F(fk + "__key__indicator"),
-            locator__isnull=True,
-        )
         require(not receipts.exclude(pk__in=valid).exists(), "unreviewed_receipt")
         require(
             not rev.objects.filter(key__product=product).exclude(pk__in=valid.values(fk)).exists(),
@@ -328,6 +362,57 @@ def check_sources(cur, tables, retired):
             "unreviewed_key",
         )
     require(not SourceReference.objects.exclude(pk__in=reviewed).exists(), "unreviewed_reference")
+    check_completed_imports()
+
+
+def fixture_receipts(product):
+    from collection.cnemc_jobs import PROFILE
+    from collection.models import Run
+    from observations.cnemc_sources import endpoint_for, publication_runs, source_material
+    from observations.models import Batch, Receipt, SourceReference
+    from observations.national_source import publication_material
+
+    fk = f"{product.level}_revision"
+    endpoint = endpoint_for(product)
+    evidence = (
+        publication_material().get("cnemc.fixture", ())
+        if product.national_publication
+        else source_material(product, endpoint)
+    )
+    require(product.synthetic and product.family == "F" and evidence, "uncopyable_product")
+    acceptable = Q(pk__in=[])
+    for material in evidence:
+        acceptable |= Q(**material)
+    references = SourceReference.objects.filter(acceptable, source=product.source)
+    approved = set(references.values_list("pk", flat=True))
+    require(product.source_reference_id in approved, "unreviewed_product_reference")
+    runs = publication_runs(product)
+    require(
+        not Run.objects.filter(job__product=product).exclude(pk__in=runs).exists(),
+        "unreviewed_run",
+    )
+    require(
+        not Batch.objects.filter(product=product)
+        .exclude(
+            source_reference_id__in=approved,
+            collection_run__in=runs,
+            profile=PROFILE,
+            identity=None,
+            redacted=False,
+        )
+        .exists(),
+        "unreviewed_batch",
+    )
+    valid = Receipt.objects.filter(
+        batch__product=product,
+        collection_item__run_id=F("batch__collection_run__id"),
+        collection_item__window_id=F("batch__collection_run__window_id"),
+        collection_item__object_code=F(fk + "__key__object_code"),
+        collection_item__observed_at=F(fk + "__key__observed_at_utc"),
+        collection_item__indicator=F(fk + "__key__indicator"),
+        locator__isnull=True,
+    )
+    return approved, valid
 
 
 def relation(table):
@@ -389,8 +474,10 @@ def copy_settings(cur):
     cur.execute("SET LOCAL extra_float_digits = 3")
 
 
-def data_schema(schema, retired):
+def data_schema(schema, retired, *, legacy=False):
     excluded = EXCLUDED | retired | {SESSION, "django_migrations"}
+    if legacy:
+        excluded |= IMPORT_LEDGER
     return {table: columns for table, columns in schema.items() if table not in excluded}
 
 
@@ -403,17 +490,20 @@ def copy_out(cur, table, columns, output):
     return {"sha256": digest.hexdigest(), "rows": count(cur, table)}
 
 
-def publish(fd, filename, cur, schema, tables, version, *, export):
+def publish(fd, filename, cur, schema, retired, version, *, export):
+    scope = batch_scope(cur)
+    legacy = all(row[2] == "F" for row in scope)
+    tables = data_schema(schema, retired, legacy=legacy)
     temporary = ".partial-" + secrets.token_hex(16)
     with os.fdopen(
         os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=fd), "w+b"
     ) as output:
         try:
             manifest = {
-                "format": FORMAT,
+                "format": F_FORMAT if legacy else FORMAT,
                 "version": version,
                 "schema": schema,
-                "scope": batch_scope(cur),
+                "scope": scope,
                 "sequences": sequences_manifest(cur, tables),
                 "tables": {},
             }
@@ -458,9 +548,7 @@ def backup(path, *, export=copy_out):
         )
         schema, retired, version = current_schema(cur)
         check_sources(cur, schema, retired)
-        return publish(
-            fd, filename, cur, schema, data_schema(schema, retired), version, export=export
-        )
+        return publish(fd, filename, cur, schema, retired, version, export=export)
 
 
 def verify_digest(archive, expected):
@@ -513,7 +601,8 @@ def restore_bundle(archive, expected):
     with ZipFile(archive) as bundle:
         with bundle.open("manifest.json") as entry:
             manifest = json.load(entry)
-        require(manifest.get("format") == FORMAT, "unsupported_backup_bundle")
+        require(manifest.get("format") in (FORMAT, F_FORMAT), "unsupported_backup_bundle")
+        legacy = manifest["format"] == F_FORMAT
         django.setup()
         params = connection.get_connection_params()
         require(
@@ -535,7 +624,7 @@ def restore_bundle(archive, expected):
             schema, retired, version = current_schema(cur)
             require(manifest["version"] == version, "archive_migration_version_mismatch")
             require(manifest["schema"] == schema, "archive_schema_mismatch")
-            tables = data_schema(schema, retired)
+            tables = data_schema(schema, retired, legacy=legacy)
             names = ["manifest.json", *(table + ".copy" for table in tables)]
             require(
                 sorted(bundle.namelist()) == sorted(names)
@@ -568,7 +657,11 @@ def restore_bundle(archive, expected):
                     "archive_data_mismatch",
                 )
             cur.execute("SET CONSTRAINTS ALL IMMEDIATE")
-            require(manifest["scope"] == batch_scope(cur), "archive_batch_scope_mismatch")
+            scope = batch_scope(cur)
+            require(
+                manifest["scope"] == scope and (not legacy or all(row[2] == "F" for row in scope)),
+                "archive_batch_scope_mismatch",
+            )
             check_sources(cur, schema, retired)
             restore_sequences(cur, tables, manifest["sequences"])
             counts = {table: count(cur, table) for table in COUNTS}
