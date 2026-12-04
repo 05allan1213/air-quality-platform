@@ -4,6 +4,7 @@ from accounts.profile import capabilities, profile
 from accounts.restricted_admin import site
 from collection import s08_management_catalog, s08_schedule
 from collection import views as collection_views
+from django.conf import settings
 from django.db import DatabaseError, connection
 from django.http import JsonResponse
 from django.urls import include, path
@@ -62,3 +63,8 @@ urlpatterns = [
     path("api/v1/admin/fixture-runs/", sample_views.fixture_runs),
     path("api/v1/fixtures/observations/", sample_views.observations),
 ]
+
+if settings.SPA_DIST:
+    from .spa import spa_patterns
+
+    urlpatterns += spa_patterns(settings.SPA_DIST)

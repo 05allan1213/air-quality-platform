@@ -1,0 +1,11 @@
+# Use with compose.yaml in the independent local business project.
+services:
+  web:
+    environment:
+      AQ_SPA_DIST: /srv/air-quality-ui
+    volumes:
+      - type: bind
+        source: ${AQ_SPA_BUILD:?set the directory of the real frontend build}
+        target: /srv/air-quality-ui
+        read_only: true
+        bind: {create_host_path: false}

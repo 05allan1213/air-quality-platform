@@ -54,6 +54,7 @@ TEMPLATES = [
     }
 ]
 STATIC_URL = "/static/"
+SPA_DIST = os.environ.get("AQ_SPA_DIST", "")
 STATIC_ROOT = Path(os.environ.get("AQ_STATIC_ROOT", "/app/staticfiles"))
 WHITENOISE_AUTOREFRESH = False
 WHITENOISE_USE_FINDERS = False
