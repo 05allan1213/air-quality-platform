@@ -3,7 +3,6 @@ from django.utils import timezone
 
 from .models import FixtureObservation
 from .normalization import ENTITY, KEY, SOURCE, Rejected, parse_time
-from .policy import require_uses
 from .serializers import ObservationSerializer
 
 
@@ -14,7 +13,8 @@ def query_observation(params):
     ):
         raise Rejected("invalid_request")
     product = params["product"]
-    require_uses(product, "display")
+    if product != "F":
+        raise Rejected("use_denied")
     at = parse_time(params["observed_at"])
     rows = FixtureObservation.objects.filter(
         product=product,

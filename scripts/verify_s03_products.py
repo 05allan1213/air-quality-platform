@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Verify S03 product and disposition contracts with owned Compose resources (F+I)."""
+"""Verify S03 product and collection ledger contracts with owned Compose resources (F+I)."""
 
 import argparse
-import json
 import sys
-import uuid
 from datetime import UTC, datetime, timedelta
 
-from s01_runtime import source_hash, wait_for
+from s01_runtime import source_hash
 from s03_checks import identification
 from s03_runtime import (
     WINDOW_URL,
@@ -24,7 +22,6 @@ from verify_s01 import http_case
 
 LIST_MARKER = "F-S03-LIST-9376"
 REJECTED_MARKER = "F-S03-REJECTED-1582"
-DISPOSITION_MARKER = "F-S03-RETAIN-2849"
 
 
 def collect(p, tag, account, shape, job, target, script, expected_status="finished"):
@@ -435,210 +432,48 @@ def two_station_coverage(p, account, _reader, _archivist):
     )
 
 
-def grant(p, shape, operation, fields, geography="*"):
-    return int(
-        p.shell(f"""
-from datetime import date
-from django.contrib.auth.models import User
-from observations.models import Product
-from observations.policy import OPERATIONS, register_grant
-u = User.objects.get(username='collector')
-product=Product.objects.get(source__namespace='s03.fixture', code={shape!r})
-g = register_grant(u.pk,product.pk,operation={operation!r},audience=OPERATIONS[{operation!r}],
-    geography={geography!r},object_code='*',indicator='*',fields={fields!r},data_from=date.min,
-    data_until=date.max,terms='Synthetic verifier scope',terms_version='1')
-print(g.pk)
-""")
-    )
-
-
-def withdraw(p, grant_id):
-    task_id = str(uuid.uuid4())
-    p.shell(f"""
-from django.contrib.auth.models import User
-from observations.policy import revoke_grant
-from config.celery import app
-product = revoke_grant(User.objects.get(username='collector').pk,{int(grant_id)},'Synthetic verifier withdrawal')
-app.send_task('observations.dispose', args=[product], task_id={task_id!r}, queue='s02.history', retry=False)
-""")
-    return wait_for(
-        "S02 disposition completion in owning Worker",
-        lambda: next(
-            (
-                line
-                for line in p.compose("logs", "--no-color", "worker").splitlines()
-                if f"observations.dispose[{task_id}] succeeded" in line
-            ),
-            None,
-        ),
-        seconds=75,
-    )
-
-
-def assert_disposed_coverage(p, tag, window):
-    counts = window["coverage"]
-    p.equal(
-        tag,
-        "authoritative survivor evidence under unknown disposed-window denominator",
-        [window["state"], *(counts[key] for key in ("E", "O", "V", "accepted"))],
-        ["disposed", None, 7, 7, 7],
-    )
-    p.equal(
-        tag,
-        "only the seven authorized cell keys retain recognition and present qualification",
-        [[cell["object_code"], cell["accepted"], cell["valid"]] for cell in window["cells"]],
-        [["002", True, True]] * 7,
-    )
-    p.equal(
-        tag,
-        "disposed projection has no Batch or manifest aggregates",
-        any(
-            row.get(field) is not None
-            for row in window.get("runs", [])
-            for field in ("batch_id", "manifest_count", "fetched_at")
-        ),
-        False,
-    )
-
-
-def disposition(p, account, reader, _archivist):
+def review_preserves_ledger(p, account, reader, _archivist):
     tag = "V17"
     target = hour(-135)
     job = register_job(p, "L", expected=["001", "002"])
-    packet = list_packet(target, 2)
-    packet[0]["Quality"] = DISPOSITION_MARKER
-    packet[0]["COLevel"] = 2
-    run, window, row, _ = collect(p, tag, account, "L", job, target, {"body": packet})
-    batch_id = int(row["batch_id"])
-    coverage(p, tag, account, window, (14, 14, 14))
-    p.equal(
-        tag,
-        "raw marker exists only in typed receipt metadata",
-        p.sql(f"""
-        SELECT count(*) FROM observations_receipt WHERE batch_id={batch_id}
-          AND collection_metadata->>'source_description'='{DISPOSITION_MARKER}'
-    """),
-        "1",
+    run, window, row, _ = collect(
+        p, tag, account, "L", job, target, {"body": list_packet(target, 2)}
     )
-    grants = json.loads(
-        p.sql("""SELECT json_object_agg(operation,id) FROM observations_usegrant
-        WHERE operation IN ('display','retain_normalized') AND fields='["*"]'
-            AND product_id=(SELECT id FROM observations_product WHERE code='L') AND revoked_at IS NULL""")
-    )
-    city = p.sql("SELECT id FROM observations_city WHERE geography='f-001'")
-    url = urllib_query(p, "L", target.isoformat(), city=city)
-    http_case(p, tag, "read authorization prior to withdrawal", reader.call(url), 200)
-    p.record(tag, "display withdrawal completion", withdraw(p, grants["display"]))
-    http_case(p, tag, "ordinary read hides withdrawn display", reader.call(url), 403, "use_denied")
-    p.equal(tag, "display withdrawal preserves all retained receipts", p.receipt_count(run), 14)
-    coverage(p, tag, account, window, (14, 14, 14))
-    required = ["normalized", "provenance", "collection_ledger"]
-    both = grant(p, "L", "retain_normalized", required)
-    p.record(tag, "metadata withdrawal completion", withdraw(p, grants["retain_normalized"]))
-    p.equal(
-        tag,
-        "metadata stripped physically and authorized keys retained",
-        p.sql(f"""
-        SELECT count(*),count(*) FILTER (WHERE collection_metadata IS NOT NULL)
-        FROM observations_receipt WHERE batch_id={batch_id}
-    """),
-        "14|0",
-    )
-    coverage(p, tag, account, window, (14, 14, 14))
-    narrow = grant(p, "L", "retain_normalized", required, geography="f-002")
-    p.record(tag, "partial normalized withdrawal completion", withdraw(p, both))
-    p.equal(
-        tag,
-        "PG keeps the authorized city's seven keys and removes lost items",
-        p.sql(f"""
-        SELECT count(*) FILTER (WHERE object_code='002'),count(*) FILTER (WHERE object_code='001')
-        FROM collection_runitem WHERE window_id={window}
-    """),
-        "7|0",
-    )
-    p.equal(
-        tag,
-        "window aggregate and manifest scrubbed",
-        p.sql(f"""
-        SELECT w.disposed,w.expected IS NULL,r.manifest_count IS NULL,r.fetched_at IS NULL
-        FROM collection_workwindow w JOIN collection_run r ON r.window_id=w.id WHERE r.id='{run}'
-    """),
-        "t|t|t|t",
-    )
+    first = coverage(p, tag, account, window, (14, 14, 14))
     http_case(
         p,
         tag,
-        "current review scope blocks aggregate details",
+        "reader cannot see collection ledger",
+        reader.call(f"{WINDOW_URL}{window}/"),
+        403,
+        "permission_denied",
+    )
+    p.shell("""
+from django.contrib.auth.models import Permission, User
+review = Permission.objects.get(content_type__app_label="observations", codename="review_observation")
+User.objects.get(username="collector").user_permissions.remove(review)
+""")
+    http_case(
+        p,
+        tag,
+        "review assignment revoked",
         account.call(f"{WINDOW_URL}{window}/"),
         403,
-        "use_denied",
-    )
-    survivor = http_case(
-        p,
-        tag,
-        "limited reviewer reads the authorized city's evidence",
-        account.call(f"{WINDOW_URL}{window}/?object_code=002"),
-        200,
-    )
-    assert_disposed_coverage(p, tag, survivor)
-    http_case(
-        p,
-        tag,
-        "withdrawn city cannot be read directly",
-        account.call(f"{WINDOW_URL}{window}/?object_code=001"),
-        403,
-        "use_denied",
-    )
-    renewed = grant(p, "L", "retain_normalized", required)
-    assert_disposed_coverage(p, tag, p.window(tag, account, window))
-    p.record(tag, "renewed full scope withdrawn", withdraw(p, renewed))
-    p.record(tag, "final normalized withdrawal completion", withdraw(p, narrow))
-    p.equal(
-        tag,
-        "empty Batch removed, SET_NULL linkage and no stale run items",
-        p.sql(f"""
-        SELECT r.batch_id IS NULL,NOT EXISTS(SELECT 1 FROM observations_batch WHERE id={batch_id}),
-            NOT EXISTS(SELECT 1 FROM collection_runitem i WHERE i.window_id={window})
-        FROM collection_run r WHERE r.id='{run}'
-    """),
-        "t|t|t",
-    )
-    grant(p, "L", "retain_normalized", required)
-    p.equal(
-        tag,
-        "re-authorized window remains explicitly disposed",
-        p.window(tag, account, window)["state"],
-        "disposed",
-    )
-    count = p.count("L")
-    # Verify actual redelivery using a fresh delivery envelope with the same Run UUID.
-    task_id = str(uuid.uuid4())
-    p.shell(f"""
-from config.celery import app
-app.send_task('collection.execute_run', args=[{run!r}], task_id={task_id!r}, queue='s03.collection', retry=False)
-""")
-    p.record(
-        tag,
-        "Worker completed disposed Run redelivery",
-        wait_for(
-            "disposed Run consumed",
-            lambda: next(
-                (
-                    line
-                    for line in p.compose("logs", "--no-color", "worker", "worker-b").splitlines()
-                    if f"collection.execute_run[{task_id}] succeeded" in line
-                ),
-                None,
-            ),
-        ),
+        "permission_denied",
     )
     p.equal(
         tag,
-        "replay after disposition did not reacquire or write",
-        [p.count("L") - count, p.accepted_count(window)],
-        [0, 0],
+        "role revocation preserves Batch and receipts",
+        [p.row(run)["batch_id"], p.receipt_count(run), p.accepted_count(window)],
+        [row["batch_id"], len(first["receipts"]), 14],
     )
-    marker_absent(p, tag, DISPOSITION_MARKER)
+    p.equal(
+        tag,
+        "no per-purpose authorization writes",
+        p.sql("SELECT count(*) FROM observations_usegrant"),
+        "0",
+    )
+    p.assert_unique(tag)
 
 
 PRODUCT_CASES = {
@@ -647,7 +482,7 @@ PRODUCT_CASES = {
     "V05": trend,
     "V06": transport_limits,
     "V13": two_station_coverage,
-    "V17": disposition,
+    "V17": review_preserves_ledger,
 }
 
 

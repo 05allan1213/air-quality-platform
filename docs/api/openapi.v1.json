@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "城市空气质量监测数据分析平台 API",
-    "version": "v1-phase07-contract",
-    "description": "阶段 07 前端封版前置专项的同源接口契约。S07 标签和历史 V12 收据保持不变。GET 的正式域通常省略 scope，部分管理端显式接收 formal。F 用 synthetic。受保护操作使用 Django Session，变更操作还需当前 CSRF Cookie 与 X-CSRFToken。两类 Cookie 的 Secure 取 COOKIE_SECURE。sessionid 为 HttpOnly、SameSite=Lax，Session 有效期 8 小时。登录后重新获取 token。请求 JSON 上限 16 KiB。URL 保留末尾斜杠。"
+    "version": "v1-08.10",
+    "description": "V4.0 本地研究应用的同源接口契约。S07 标签和历史 V12 收据保持不变。GET 的正式域通常省略 scope，部分管理端显式接收 formal。F 用 synthetic。受保护操作使用 Django Session，变更操作还需当前 CSRF Cookie 与 X-CSRFToken。两类 Cookie 的 Secure 取 COOKIE_SECURE。sessionid 为 HttpOnly、SameSite=Lax，Session 有效期 8 小时。登录后重新获取 token。请求 JSON 上限 16 KiB。URL 保留末尾斜杠。"
   },
   "paths": {
     "/api/v1/auth/csrf/": {
@@ -346,7 +346,7 @@
       "get": {
         "operationId": "readCapabilities",
         "summary": "读取本人工作区能力",
-        "description": "按当前有效 Session、具名权限和 staff 状态投影可进入的工作区及动作；不替代目标、对象或来源用途授权。无查询参数。响应私有且不得缓存。",
+        "description": "按当前有效 Session、具名权限和 staff 状态投影可进入的工作区及动作；不替代目标操作的身份、所有权和来源范围检查。无查询参数。响应私有且不得缓存。",
         "security": [
           {
             "Session": []
@@ -387,7 +387,6 @@
                           "manage_catalog",
                           "import_history",
                           "diagnose_operations",
-                          "manage_grants",
                           "manage_accounts",
                           "maintain_city_search_alias"
                         ]
@@ -627,7 +626,7 @@
       "get": {
         "operationId": "discoverResearchSeries",
         "summary": "发现当前用途可选的研究数据系列",
-        "description": "按一个研究方法、产品、对象和最长 30 天半开窗口列出获准的本地日期片段。需要 retained normalized data 与 analysis 权；目录名称和原始读权限不由此授予。正式域默认；F 显式使用 scope=synthetic。结果按稳定的产品、对象、指标、窗口、标准和许可片段起点分页，游标最多有效一小时。读取结束复核 Session 与授权。",
+        "description": "按一个研究方法、产品、对象和最长 30 天半开窗口列出可分析的时间片段。使用来源批次读取的产品仅列出至少有一条可追溯至唯一合格原始贡献的当前观测的系列；UCI 501 H 的片段还限定在两个已导入的 48 小时窗口内。可披露目录的 S/H 站址期给出同源所属城市，不由此授予原始读权限。正式域默认；F 显式使用 scope=synthetic。结果按稳定的产品、对象、指标、窗口、标准和片段起点分页，游标最多有效一小时。读取结束复核 Session 和当前目录投影。发现候选不等于允许访问原始材料或导出。",
         "security": [
           {
             "Session": []
@@ -783,6 +782,16 @@
                             "format": "int64",
                             "minimum": 1
                           },
+                          "station_city": {
+                            "type": "integer",
+                            "format": "int64",
+                            "minimum": 1,
+                            "description": "可发现的 S/H 站址期所属同源城市 ID，不是城市系列对象。"
+                          },
+                          "station_city_name": {
+                            "type": "string",
+                            "description": "与 station_city 同时返回的目录名称。"
+                          },
                           "indicator": {
                             "type": "string",
                             "enum": [
@@ -833,7 +842,7 @@
                           "permitted_until"
                         ],
                         "additionalProperties": false,
-                        "description": "city 或 site_epoch 恰有一个，按 shape 对应。"
+                        "description": "city 或 site_epoch 恰有一个，按 shape 对应。station_city 和 station_city_name 只随可披露的 S/H 站址期一起返回。"
                       }
                     },
                     "page": {
@@ -901,7 +910,7 @@
       "get": {
         "operationId": "readNational",
         "summary": "同一来源观测时刻的 L 城市列表",
-        "description": "需要有效 Session。先确定同一获权 L 快照，再筛选、排序和分页。at 与 as_of 互斥；at 必须是源地方整点。正式域省略 product 时查询 cnemc/city-list-hour；scope=synthetic 时 product 必填。AQI 排序、grade 和显式 rank_preview 要求已知 standard_series；AQI 排序或 grade 缺汇总许可时返回 403，而普通城市序可返回列表及不可用的汇总或榜。rank_preview、focus_city、map_limit 仅用于 home=1。首页游标另绑定 Session，不可与旧请求互换。污染物 *Level 为等级，不是浓度。 map_version=points-v1 要求 home=1 和 map_limit，返回同快照的授权城市点和单独的地理版本。省略 map_version 沿用原空地图。",
+        "description": "需要有效 Session。先确定已确认来源的同一 L 快照，再筛选、排序和分页。at 与 as_of 互斥；at 必须是源地方整点。正式域省略 product 时查询 cnemc/city-list-hour；scope=synthetic 时 product 必填。AQI 排序、grade 和显式 rank_preview 要求已知 standard_series。rank_preview、focus_city、map_limit 仅用于 home=1。首页游标另绑定 Session，不可与旧请求互换。污染物 *Level 为等级，不是浓度。map_version=points-v1 要求 home=1 和 map_limit，返回同快照的可定位城市点和单独的地理版本。省略 map_version 沿用原空地图。",
         "security": [
           {
             "Session": []
@@ -1094,7 +1103,7 @@
       "get": {
         "operationId": "readCity",
         "summary": "C 产品七指标槽",
-        "description": "需要本人有效 Session，按产品、对象、期间及字段核对数据使用权。 at 与 as_of 互斥。显式空窗保持空值。未授权指标只返回 unavailable 槽。T 独立请求。",
+        "description": "需要有效 Session。按已确认来源、批次、产品、城市身份和时段读取。at 与 as_of 互斥。显式空窗保持空值，不可用指标返回 unavailable 槽。T 独立请求。",
         "security": [
           {
             "Session": []
@@ -1710,7 +1719,7 @@
       "post": {
         "operationId": "readStatistics",
         "summary": "单指标统计或双指标 Pearson",
-        "description": "需要本人有效 Session、CSRF 和研究所需的 retain_normalized、analyze、display 权利。按相同产品、方法和窗口计算，E/O/V/E-common/P 按后端分母，未知值保留 null。 普通选择至多 5 对象、7 指标、30 天和 3,600 候选格。单列月/季 366 天和 8,784 格。详情 CSV 可用 12,000 候选格，下载仍受行数与字节限制。 返回的 input_version 用于后续下钻。 明细支撑对象仅在获对应证据读取权时返回。缺少支撑描述仍可获得获权汇总、统计桶、月段和热图。取证端点独立复核现权。 异常采用服务端 IQR 候选投影，候选不改变样本资格。月段按来源时区给出完整及缺报、缺有效标记。站址期和标准系列按父选择隔离，跨期/跨系列查询按独立获权窗口提交；不兼容选择返回 422/incompatible_series。",
+        "description": "需要有效 Session 和 CSRF；按已确认的来源、批次、产品、对象及时间范围计算。按相同产品、方法和窗口计算，E/O/V/E-common/P 按后端分母，未知值保留 null。 普通选择至多 5 对象、7 指标、30 天和 3,600 候选格。单列月/季 366 天和 8,784 格。详情 CSV 可用 12,000 候选格，下载仍受行数与字节限制。 返回的 input_version 用于后续下钻。 明细下钻描述只对应实际可读取的支撑；没有支撑描述时仍可返回汇总、统计桶、月段和热图。下钻时独立复核数据范围及父版本。 异常采用服务端 IQR 候选投影，候选不改变样本资格。月段按来源时区给出完整及缺报、缺有效标记。站址期和标准系列按父选择隔离，跨期/跨系列查询按独立兼容窗口提交；不兼容选择返回 422/incompatible_series。",
         "security": [
           {
             "Session": [],
@@ -1792,7 +1801,7 @@
       "post": {
         "operationId": "compareObservations",
         "summary": "兼容对象的同窗比较",
-        "description": "需要本人有效 Session、CSRF 和研究所需的 retain_normalized、analyze、display 权利。按相同产品、方法和窗口计算，E/O/V/E-common/P 按后端分母，未知值保留 null。 普通选择至多 5 对象、7 指标、30 天和 3,600 候选格。单列月/季 366 天和 8,784 格。详情 CSV 可用 12,000 候选格，下载仍受行数与字节限制。 返回的 input_version 用于后续下钻。 明细支撑对象仅在获对应证据读取权时返回。缺少支撑描述仍可获得获权汇总、统计桶、月段和热图。取证端点独立复核现权。",
+        "description": "需要有效 Session 和 CSRF；按已确认的来源、批次、产品、对象及时间范围计算。按相同产品、方法和窗口计算，E/O/V/E-common/P 按后端分母，未知值保留 null。 普通选择至多 5 对象、7 指标、30 天和 3,600 候选格。单列月/季 366 天和 8,784 格。详情 CSV 可用 12,000 候选格，下载仍受行数与字节限制。 返回的 input_version 用于后续下钻。 明细下钻描述只对应实际可读取的支撑；没有支撑描述时仍可返回汇总、统计桶、月段和热图。下钻时独立复核数据范围及父版本。",
         "security": [
           {
             "Session": [],
@@ -1867,7 +1876,7 @@
       "post": {
         "operationId": "readResearchDetails",
         "summary": "按研究关系下钻明细",
-        "description": "需要本人有效 Session、CSRF 和研究所需的 retain_normalized、analyze、display 权利。按相同产品、方法和窗口计算，E/O/V/E-common/P 按后端分母，未知值保留 null。 普通选择至多 5 对象、7 指标、30 天和 3,600 候选格。单列月/季 366 天和 8,784 格。详情 CSV 可用 12,000 候选格，下载仍受行数与字节限制。 支持 observed/effective/paired。以分析的 input_version 下钻，detail 方法首页可签发其自身版本。 分页及顺序。默认 50，最多 100，筛选并鉴权后按稳定顺序分页。 按时刻、列位置、键顺序。",
+        "description": "需要有效 Session 和 CSRF；按已确认的来源、批次、产品、对象及时间范围计算。按相同产品、方法和窗口计算，E/O/V/E-common/P 按后端分母，未知值保留 null。 普通选择至多 5 对象、7 指标、30 天和 3,600 候选格。单列月/季 366 天和 8,784 格。详情 CSV 可用 12,000 候选格，下载仍受行数与字节限制。 支持 observed/effective/paired。以分析的 input_version 下钻，detail 方法首页可签发其自身版本。 分页及顺序。默认 50，最多 100，筛选并鉴权后按稳定顺序分页。 按时刻、列位置、键顺序。",
         "security": [
           {
             "Session": [],
@@ -2353,8 +2362,8 @@
       },
       "post": {
         "operationId": "createSavedQuery",
-        "summary": "保存研究意图，源许可允许时保存比较基线。",
-        "description": "限定本人及同一正式或 F 域。其他主体的标识按当前路径的私有资源拒绝语义处理。 根据当前来源权及 Session 校验。",
+        "summary": "保存本人研究意图及可用的比较基线。",
+        "description": "需有效 Session 和 CSRF；按当前来源、批次、兼容选择及版本建立本人同域方案。",
         "security": [
           {
             "Session": [],
@@ -2702,7 +2711,7 @@
       "post": {
         "operationId": "createExportTicket",
         "summary": "按获准字段准备票据，不在此响应中返回文件。各选择使用对应研究版本。CSV 最多 10,000 行和 4 MiB。",
-        "description": "限定本人及同一正式或 F 域。其他主体的标识按当前路径的私有资源拒绝语义处理。 根据当前来源权及 Session 校验。 同域 1–2 个不同的规范父组。fields 省略或空数组保留全部必备列。s05.csv.v2 按行记录生成方确定的 data_scope=formal|synthetic。",
+        "description": "需有效 Session 和 CSRF；现行签发支持已登记 UCI H 与固定自编 F，不能以本地可读推断可导出。核对来源、批次和父输入版本。同域 1–2 个不同的规范父组。fields 省略或空数组保留全部必备列，可选列按导出类型白名单。s05.csv.v2 按行记录生成方确定的 data_scope=formal|synthetic。",
         "security": [
           {
             "Session": [],
@@ -3043,8 +3052,8 @@
     "/api/v1/me/exports/{item_id}/download/": {
       "get": {
         "operationId": "downloadExport",
-        "summary": "按现权下载 CSV",
-        "description": "限定本人及同一正式或 F 域。其他主体的标识按当前路径的私有资源拒绝语义处理。 额外核验当前保留、分析、展示及导出许可。票据会在源输入改变后拒绝。接收 application/json 或 */* 后，成功实际返回 text/csv; charset=utf-8。 s05.csv.v2 在 group 后写入必备 data_scope。默认明细 24 列、汇总 25 列，至多 10,000 行、4 MiB。当前仍获权的旧 s05.csv.v1 票返回 409/method_changed。新票父输入改变返回 409/input_changed。受拒响应无附件。",
+        "summary": "用本人同域票据下载 CSV",
+        "description": "需要有效 Session。已登录的异账户、异域或已清理票返回 404/not_found；会话无效返回 403/not_authenticated。锁定本人同域票并重验 Session 后，旧 s05.csv.v1 和按旧许可依据签发的 s05.csv.v2 仅按原期限拒绝：到期为 410/expired，未到期为 409/method_changed，不解析或重算旧数据。现行票仍检查来源、批次及实际导出范围；资料不可用或票被作废返回 403/use_denied，不能以过期或票的格式绕过。格式、父输入版本和再生附件校验仍适用，输入变化返回 409/input_changed。通过资料与再生输入检查后按数据库时钟检查期限。接收 application/json 或 */*，成功返回 text/csv; charset=utf-8。s05.csv.v2 在 group 后写入必备 data_scope。默认明细 24 列、汇总 25 列，至多 10,000 行、4 MiB。拒绝无附件。",
         "security": [
           {
             "Session": []
@@ -3118,7 +3127,7 @@
       "post": {
         "operationId": "submitFixtureRun",
         "summary": "提交 S01 合成样本运行",
-        "description": "需要样本操作权限及 F 本地处理与保留授权。合成数据仅用于软件验证。",
+        "description": "需要活动 Session、CSRF 及 samples.run_fixture。仅可提交固定的本地合成样本，不接收正式产品。",
         "security": [
           {
             "Session": [],
@@ -3322,7 +3331,7 @@
       "get": {
         "operationId": "readLegacyFixture",
         "summary": "读取 S01 合成样本",
-        "description": "需要本人有效 Session，按产品、对象、期间及字段核对数据使用权。 固定 F 样本兼容入口，只读 CO 同一时刻。",
+        "description": "需要本人有效 Session；仅在合成数据域按精确时刻读取固定 CO 样本，未命中不以其他时次填充。",
         "security": [
           {
             "Session": []
@@ -3441,7 +3450,7 @@
       "get": {
         "operationId": "listHistoryImports",
         "summary": "列出可见的历史导入尝试",
-        "description": "需要本人 import_history 或具名 review_observation，并核对历史包在对应范围的保留、审阅许可。 分页及顺序。默认 50，最多 100，筛选并鉴权后按稳定顺序分页。 按创建时刻、UUID 倒序。",
+        "description": "需有效 Session。本人有 observations.import_history 可查自己提交的尝试，具名 observations.review_observation 可查已确认 UCI H 产品的尝试。只返回状态账本。默认 50、最多 100，按创建时刻、UUID 倒序。",
         "security": [
           {
             "Session": []
@@ -3497,7 +3506,7 @@
       "post": {
         "operationId": "submitHistoryImport",
         "summary": "提交已按权预置的历史包",
-        "description": "需要 observations.import_history。stage_id 来自受控主机暂存流程。动作提交时再次确认 Session 与许可。",
+        "description": "需有效 Session、CSRF 和 observations.import_history。stage_id 来自受控主机暂存流程；确认暂存属于操作者、未到期且未认领，并匹配固定 UCI H 产品和来源版本。",
         "security": [
           {
             "Session": [],
@@ -3651,7 +3660,7 @@
       "get": {
         "operationId": "readHistoryImport",
         "summary": "查看历史导入状态",
-        "description": "限定原导入人或有审阅权的主体。正式 H 需要当前可用许可。",
+        "description": "需有效 Session。限定原导入人（具名 observations.import_history）或具名 observations.review_observation 的主体；仅返回已确认 UCI H 产品的尝试状态。",
         "security": [
           {
             "Session": []
@@ -3714,7 +3723,7 @@
       "get": {
         "operationId": "readObservationEvidence",
         "summary": "审阅观察修订证据",
-        "description": "需要 observations.review_observation，另按当前保留、审阅权和目标范围投影。 当前查询选择单一键、批次或问题。原始字段需要另行许可。 分页及顺序。授权后按对应证据键 ID 升序，每页最多 100 条。",
+        "description": "需要 observations.review_observation。指定单一观测键或批次；来源产品只返回有唯一可追溯贡献的规范化证据，不返回原始附件。受限历史北京批次不开放此入口。按修订或回执 ID 升序分页，每页最多 100 条。",
         "security": [
           {
             "Session": []
@@ -4183,8 +4192,7 @@
                 "job",
                 "run",
                 "quality_issue",
-                "station",
-                "grant"
+                "station"
               ]
             }
           },
@@ -4494,7 +4502,7 @@
       "post": {
         "operationId": "submitCollectionRun",
         "summary": "触发一个任务窗口",
-        "description": "需要 observations.run_collection。以 job、request_id、目标整点与理由提交。配额及产品许可在服务端验证。",
+        "description": "需要 observations.run_collection。以 job、request_id、目标整点与理由提交。服务端检查适用来源版本、窗口、请求预算及执行条件。",
         "security": [
           {
             "Session": [],
@@ -4982,7 +4990,7 @@
       "get": {
         "operationId": "readCollectionWindow",
         "summary": "核对单个窗口的任务及覆盖",
-        "description": "需要 observations.review_observation，另按当前保留、审阅权和目标范围投影。 细胞、运行、回执均按字段许可过滤。 分页及顺序。next_after 与 next_run_after 给下一页偏移。每页最多 50 行。",
+        "description": "需要 observations.review_observation。窗口、状态、规范化单元、Run 与回执按已确认的来源、实际贡献及对象范围投影；部分可见时不泄露其余范围和整窗结果。next_after 与 next_run_after 给下一页偏移，每页最多 50 行。",
         "security": [
           {
             "Session": []
@@ -5402,14 +5410,11 @@
                           "accounts.manage_catalog",
                           "accounts.maintain_city_search_alias",
                           "accounts.diagnose_operations",
-                          "accounts.manage_backups",
-                          "accounts.restore_backup",
                           "observations.manage_collection",
                           "observations.configure_collection_schedule",
                           "observations.run_collection",
                           "observations.import_history",
-                          "observations.review_observation",
-                          "observations.manage_grants"
+                          "observations.review_observation"
                         ]
                       }
                     },
@@ -6044,1110 +6049,11 @@
         }
       }
     },
-    "/api/v1/admin/disposition-products/{product_id}/": {
-      "get": {
-        "operationId": "previewProductDisposition",
-        "summary": "读取应执行的处置及其依据",
-        "description": "需要 observations.manage_grants 和目标产品的有效 Session。 最多 256 个已到期任务。",
-        "security": [
-          {
-            "Session": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/PathProductId"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "当前授权下的结果或回执。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "product": {
-                      "type": "integer",
-                      "minimum": 1,
-                      "maximum": 9223372036854775807
-                    },
-                    "version": {
-                      "type": "integer",
-                      "minimum": 0
-                    },
-                    "jobs": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 9223372036854775807
-                          },
-                          "reason": {
-                            "type": "string"
-                          },
-                          "error_code": {
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "id",
-                          "reason",
-                          "error_code"
-                        ],
-                        "additionalProperties": false
-                      },
-                      "maxItems": 256
-                    },
-                    "basis": {
-                      "type": "string",
-                      "maxLength": 64,
-                      "pattern": "^[0-9a-f]{64}$"
-                    }
-                  },
-                  "required": [
-                    "product",
-                    "version",
-                    "jobs",
-                    "basis"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidRequest2"
-          },
-          "403": {
-            "$ref": "#/components/responses/AccessDenied2"
-          },
-          "404": {
-            "$ref": "#/components/responses/PrivateNotFound"
-          },
-          "405": {
-            "$ref": "#/components/responses/WrongMethod2"
-          },
-          "406": {
-            "$ref": "#/components/responses/UnacceptableMedia"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          },
-          "503": {
-            "$ref": "#/components/responses/DatabaseUnavailable"
-          },
-          "500": {
-            "$ref": "#/components/responses/UnexpectedHtml"
-          }
-        }
-      },
-      "post": {
-        "operationId": "prepareProductDisposition",
-        "summary": "准备受控处置意图",
-        "description": "需要 observations.manage_grants 和目标产品的有效 Session。 basis 及版本来自预览。意图 3 分钟内由受控主机命令核销。",
-        "security": [
-          {
-            "Session": [],
-            "CsrfCookie": [],
-            "CsrfHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/PathProductId"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "当前授权下的结果或回执。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "operation_id": {
-                      "type": "string",
-                      "maxLength": 36,
-                      "format": "uuid",
-                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-                    },
-                    "expires_at": {
-                      "type": "string",
-                      "format": "date-time"
-                    }
-                  },
-                  "required": [
-                    "operation_id",
-                    "expires_at"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidRequest2"
-          },
-          "403": {
-            "$ref": "#/components/responses/AccessDenied2"
-          },
-          "404": {
-            "$ref": "#/components/responses/PrivateNotFound"
-          },
-          "405": {
-            "$ref": "#/components/responses/WrongMethod2"
-          },
-          "406": {
-            "$ref": "#/components/responses/UnacceptableMedia"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          },
-          "415": {
-            "$ref": "#/components/responses/UnsupportedMedia"
-          },
-          "503": {
-            "$ref": "#/components/responses/DatabaseUnavailable"
-          },
-          "500": {
-            "$ref": "#/components/responses/UnexpectedHtml"
-          }
-        },
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "action": {
-                    "type": "string",
-                    "enum": [
-                      "prepare_disposal"
-                    ]
-                  },
-                  "reason_code": {
-                    "type": "string",
-                    "enum": [
-                      "due_reconciliation"
-                    ]
-                  },
-                  "request_id": {
-                    "type": "string",
-                    "maxLength": 36,
-                    "format": "uuid",
-                    "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-                  },
-                  "expected_version": {
-                    "type": "integer",
-                    "minimum": 0
-                  },
-                  "basis": {
-                    "type": "string",
-                    "maxLength": 64,
-                    "pattern": "^[0-9a-f]{64}$"
-                  }
-                },
-                "required": [
-                  "action",
-                  "reason_code",
-                  "request_id",
-                  "expected_version",
-                  "basis"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/admin/grants/{grant_id}/actions/": {
-      "get": {
-        "operationId": "readGrantControl",
-        "summary": "读取授权依据控制状态",
-        "description": "需要 observations.manage_grants 和目标产品的有效 Session。",
-        "security": [
-          {
-            "Session": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/PathGrantId"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "当前授权下的结果或回执。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "grant": {
-                      "type": "integer",
-                      "minimum": 1,
-                      "maximum": 9223372036854775807
-                    },
-                    "product": {
-                      "type": "integer",
-                      "minimum": 1,
-                      "maximum": 9223372036854775807
-                    },
-                    "version": {
-                      "type": "integer",
-                      "minimum": 0
-                    },
-                    "state": {
-                      "type": "string",
-                      "enum": [
-                        "registered",
-                        "withdrawn"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "grant",
-                    "product",
-                    "version",
-                    "state"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidRequest2"
-          },
-          "403": {
-            "$ref": "#/components/responses/AccessDenied2"
-          },
-          "404": {
-            "$ref": "#/components/responses/PrivateNotFound"
-          },
-          "405": {
-            "$ref": "#/components/responses/WrongMethod2"
-          },
-          "406": {
-            "$ref": "#/components/responses/UnacceptableMedia"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          },
-          "503": {
-            "$ref": "#/components/responses/DatabaseUnavailable"
-          },
-          "500": {
-            "$ref": "#/components/responses/UnexpectedHtml"
-          }
-        }
-      },
-      "post": {
-        "operationId": "withdrawGrant",
-        "summary": "撤回数据使用权",
-        "description": "需要 observations.manage_grants 和目标产品的有效 Session。 受控动作记录版本，并触发应有失效与处置。",
-        "security": [
-          {
-            "Session": [],
-            "CsrfCookie": [],
-            "CsrfHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/PathGrantId"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "当前授权下的结果或回执。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "action_id": {
-                      "type": "string",
-                      "maxLength": 36,
-                      "format": "uuid",
-                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-                    },
-                    "version": {
-                      "type": "integer",
-                      "minimum": 0
-                    },
-                    "state": {
-                      "type": "string",
-                      "enum": [
-                        "withdrawn"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "action_id",
-                    "version",
-                    "state"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidRequest2"
-          },
-          "403": {
-            "$ref": "#/components/responses/AccessDenied2"
-          },
-          "404": {
-            "$ref": "#/components/responses/PrivateNotFound"
-          },
-          "405": {
-            "$ref": "#/components/responses/WrongMethod2"
-          },
-          "406": {
-            "$ref": "#/components/responses/UnacceptableMedia"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          },
-          "415": {
-            "$ref": "#/components/responses/UnsupportedMedia"
-          },
-          "503": {
-            "$ref": "#/components/responses/DatabaseUnavailable"
-          },
-          "500": {
-            "$ref": "#/components/responses/UnexpectedHtml"
-          }
-        },
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SubmittedWithdrawalCommand"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/admin/backup-products/{product_id}/segments/": {
-      "post": {
-        "operationId": "prepareBackupSegment",
-        "summary": "准备合法备份段",
-        "description": "需要 accounts.manage_backups 和目标产品相应操作、期间及字段级来源授权。 日期是源地方日，最长 366 日。段最多 10,000 键和 32 MiB。raw 默认 false。",
-        "security": [
-          {
-            "Session": [],
-            "CsrfCookie": [],
-            "CsrfHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/PathProductId"
-          }
-        ],
-        "responses": {
-          "201": {
-            "description": "创建成功。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "operation_id": {
-                      "type": "string",
-                      "maxLength": 36,
-                      "format": "uuid",
-                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-                    },
-                    "state": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "operation_id",
-                    "state"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidRequest2"
-          },
-          "403": {
-            "description": "核对登录状态、CSRF、具名权限及对象、来源的当前使用权。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "code": {
-                      "type": "string",
-                      "enum": [
-                        "backup_dependency_unresolved",
-                        "backup_empty_or_expired",
-                        "backup_projection_limit",
-                        "backup_storage_unavailable",
-                        "csrf_failed",
-                        "not_authenticated",
-                        "permission_denied",
-                        "use_denied"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "code"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "404": {
-            "$ref": "#/components/responses/PrivateNotFound"
-          },
-          "405": {
-            "$ref": "#/components/responses/WrongMethod2"
-          },
-          "406": {
-            "$ref": "#/components/responses/UnacceptableMedia"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          },
-          "415": {
-            "$ref": "#/components/responses/UnsupportedMedia"
-          },
-          "503": {
-            "description": "数据库暂时不可用。先按已知回执查账，再决定是否重试写入。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "code": {
-                      "type": "string",
-                      "enum": [
-                        "backup_unavailable",
-                        "database_unavailable"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "code"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "500": {
-            "$ref": "#/components/responses/UnexpectedHtml"
-          }
-        },
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "scope": {
-                    "type": "object",
-                    "properties": {
-                      "geography": {
-                        "type": "string",
-                        "maxLength": 100
-                      },
-                      "object_code": {
-                        "type": "string",
-                        "maxLength": 100
-                      },
-                      "indicator": {
-                        "type": "string",
-                        "maxLength": 100
-                      },
-                      "start": {
-                        "type": "string",
-                        "format": "date"
-                      },
-                      "end": {
-                        "type": "string",
-                        "format": "date"
-                      }
-                    },
-                    "required": [
-                      "geography",
-                      "object_code",
-                      "indicator",
-                      "start",
-                      "end"
-                    ],
-                    "additionalProperties": false
-                  },
-                  "raw": {
-                    "type": "boolean",
-                    "default": false
-                  }
-                },
-                "required": [
-                  "scope"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/admin/backup-segments/{segment_id}/publish/": {
-      "post": {
-        "operationId": "publishBackupSegment",
-        "summary": "凭保管人预先签认发布备份段",
-        "description": "需要 accounts.manage_backups 和目标产品相应操作、期间及字段级来源授权。 需要独立保管人签认。响应是受控操作回执。",
-        "security": [
-          {
-            "Session": [],
-            "CsrfCookie": [],
-            "CsrfHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/PathSegmentId"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "当前授权下的结果或回执。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "operation_id": {
-                      "type": "string",
-                      "maxLength": 36,
-                      "format": "uuid",
-                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-                    },
-                    "state": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "operation_id",
-                    "state"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidRequest2"
-          },
-          "403": {
-            "description": "核对登录状态、CSRF、具名权限及对象、来源的当前使用权。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "code": {
-                      "type": "string",
-                      "enum": [
-                        "authority_invalid",
-                        "backup_dependency_unresolved",
-                        "backup_expired",
-                        "backup_integrity_failed",
-                        "backup_projection_changed",
-                        "backup_storage_unavailable",
-                        "csrf_failed",
-                        "not_authenticated",
-                        "permission_denied",
-                        "use_denied"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "code"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "404": {
-            "$ref": "#/components/responses/PrivateNotFound"
-          },
-          "405": {
-            "$ref": "#/components/responses/WrongMethod2"
-          },
-          "406": {
-            "$ref": "#/components/responses/UnacceptableMedia"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          },
-          "415": {
-            "$ref": "#/components/responses/UnsupportedMedia"
-          },
-          "503": {
-            "description": "数据库暂时不可用。先按已知回执查账，再决定是否重试写入。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "code": {
-                      "type": "string",
-                      "enum": [
-                        "backup_unavailable",
-                        "database_unavailable"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "code"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "500": {
-            "$ref": "#/components/responses/UnexpectedHtml"
-          }
-        },
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {},
-                "required": [],
-                "additionalProperties": false
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/admin/backup-segments/{segment_id}/restore-intents/": {
-      "post": {
-        "operationId": "createRestoreIntent",
-        "summary": "为获准目标创建恢复意图",
-        "description": "需要 accounts.restore_backup 和当前来源许可。目标为任务所有的恢复实例 UUID。意图单次使用，期限最多 5 分钟。",
-        "security": [
-          {
-            "Session": [],
-            "CsrfCookie": [],
-            "CsrfHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/PathSegmentId"
-          }
-        ],
-        "responses": {
-          "201": {
-            "description": "创建成功。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "operation_id": {
-                      "type": "string",
-                      "maxLength": 36,
-                      "format": "uuid",
-                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-                    },
-                    "expires_at": {
-                      "type": "string",
-                      "format": "date-time"
-                    }
-                  },
-                  "required": [
-                    "operation_id",
-                    "expires_at"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidRequest2"
-          },
-          "403": {
-            "description": "核对登录状态、CSRF、具名权限及对象、来源的当前使用权。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "code": {
-                      "type": "string",
-                      "enum": [
-                        "authority_invalid",
-                        "backup_expired",
-                        "backup_history_subject_unmapped",
-                        "backup_integrity_failed",
-                        "backup_storage_unavailable",
-                        "csrf_failed",
-                        "not_authenticated",
-                        "permission_denied",
-                        "restore_target_invalid",
-                        "use_denied"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "code"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "404": {
-            "$ref": "#/components/responses/PrivateNotFound"
-          },
-          "405": {
-            "$ref": "#/components/responses/WrongMethod2"
-          },
-          "406": {
-            "$ref": "#/components/responses/UnacceptableMedia"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          },
-          "415": {
-            "$ref": "#/components/responses/UnsupportedMedia"
-          },
-          "503": {
-            "description": "数据库暂时不可用。先按已知回执查账，再决定是否重试写入。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "code": {
-                      "type": "string",
-                      "enum": [
-                        "database_unavailable",
-                        "restore_unavailable"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "code"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "500": {
-            "$ref": "#/components/responses/UnexpectedHtml"
-          }
-        },
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "target": {
-                    "type": "string",
-                    "maxLength": 36,
-                    "format": "uuid",
-                    "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-                  }
-                },
-                "required": [
-                  "target"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/admin/backup-authority/{action}/{operation_id}/": {
-      "get": {
-        "operationId": "readAuthorityMaterial",
-        "summary": "读取备份保管人签认材料",
-        "description": "仅配置的独立保管人可访问相应操作。签认与恢复均由受控主机入口完成。",
-        "security": [
-          {
-            "Session": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "action",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "enum": [
-                "publish",
-                "restore"
-              ]
-            }
-          },
-          {
-            "name": "operation_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "maxLength": 36,
-              "format": "uuid",
-              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "当前授权下的结果或回执。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "action": {
-                      "type": "string",
-                      "enum": [
-                        "publish",
-                        "restore"
-                      ]
-                    },
-                    "operation": {
-                      "type": "string",
-                      "maxLength": 36,
-                      "format": "uuid",
-                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-                    },
-                    "current": {
-                      "type": "object"
-                    },
-                    "manifest": {
-                      "type": "object"
-                    },
-                    "target": {
-                      "anyOf": [
-                        {
-                          "type": "string",
-                          "maxLength": 36,
-                          "format": "uuid",
-                          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "expiry": {
-                      "type": "string",
-                      "format": "date-time"
-                    },
-                    "observed_at": {
-                      "type": "string",
-                      "format": "date-time"
-                    }
-                  },
-                  "required": [
-                    "action",
-                    "operation",
-                    "current",
-                    "manifest",
-                    "target",
-                    "expiry",
-                    "observed_at"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidRequest2"
-          },
-          "403": {
-            "description": "核对登录状态、CSRF、具名权限及对象、来源的当前使用权。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "code": {
-                      "type": "string",
-                      "enum": [
-                        "authority_invalid",
-                        "backup_expired",
-                        "backup_storage_unavailable",
-                        "csrf_failed",
-                        "not_authenticated",
-                        "permission_denied",
-                        "restore_target_invalid",
-                        "use_denied"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "code"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "404": {
-            "$ref": "#/components/responses/PrivateNotFound"
-          },
-          "405": {
-            "$ref": "#/components/responses/WrongMethod2"
-          },
-          "406": {
-            "$ref": "#/components/responses/UnacceptableMedia"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          },
-          "503": {
-            "description": "数据库暂时不可用。先按已知回执查账，再决定是否重试写入。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "code": {
-                      "type": "string",
-                      "enum": [
-                        "authority_unavailable",
-                        "database_unavailable"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "code"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              }
-            }
-          },
-          "500": {
-            "$ref": "#/components/responses/UnexpectedHtml"
-          }
-        }
-      }
-    },
     "/api/v1/overview/national/hourly/": {
       "get": {
         "operationId": "readNationalHourlyShares",
-        "summary": "获权同刻 L 快照的逐小时优良占比",
-        "description": "有效 Session 内查询 1 至 24 个源地方整小时 [start,end)。全国应报集合独立核验。仅披露所选系列的获权实际分母，单时刻汇总权不足以发布跨时结果。",
+        "summary": "同一 L 系列的逐小时优良占比",
+        "description": "有效 Session 内查询已确认来源的 L 产品，1 至 24 个源地方整小时 [start,end)。只按同一时次、同一系列的可见实际记录计算分子和分母。全国应报集合独立核验，未知分母不补造。",
         "security": [
           {
             "Session": []
@@ -11691,10 +10597,6 @@
               "runs": {
                 "type": "string",
                 "pattern": "^/api/v1/"
-              },
-              "disposition": {
-                "type": "string",
-                "pattern": "^/api/v1/"
               }
             },
             "required": [
@@ -11761,10 +10663,6 @@
                 "pattern": "^/api/v1/"
               },
               "quality_issues": {
-                "type": "string",
-                "pattern": "^/api/v1/"
-              },
-              "disposition": {
                 "type": "string",
                 "pattern": "^/api/v1/"
               }
@@ -12001,42 +10899,6 @@
         ],
         "additionalProperties": false
       },
-      "SubmittedWithdrawalCommand": {
-        "type": "object",
-        "properties": {
-          "action": {
-            "type": "string",
-            "enum": [
-              "withdraw"
-            ]
-          },
-          "reason_code": {
-            "type": "string",
-            "enum": [
-              "terms_ended",
-              "retention_withdrawn",
-              "rights_review"
-            ]
-          },
-          "request_id": {
-            "type": "string",
-            "maxLength": 36,
-            "format": "uuid",
-            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "expected_version": {
-            "type": "integer",
-            "minimum": 0
-          }
-        },
-        "required": [
-          "action",
-          "reason_code",
-          "request_id",
-          "expected_version"
-        ],
-        "additionalProperties": false
-      },
       "SelfReceiptRequest": {
         "oneOf": [
           {
@@ -12139,28 +11001,6 @@
               },
               "command": {
                 "$ref": "#/components/schemas/SubmittedStationCommand"
-              }
-            },
-            "required": [
-              "family",
-              "target",
-              "command"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "family": {
-                "const": "grant_withdraw"
-              },
-              "target": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 9223372036854775807
-              },
-              "command": {
-                "$ref": "#/components/schemas/SubmittedWithdrawalCommand"
               }
             },
             "required": [
@@ -13606,11 +12446,11 @@
           },
           "drilldown": {
             "$ref": "#/components/schemas/ResearchSupport",
-            "description": "仅获相应明细取证权时返回。保留该对象原样传入取证请求，服务端复核现权。"
+            "description": "仅有可读明细支撑时返回。原样传入下钻请求，服务端复核来源、选择和父版本。"
           },
           "observed_drilldown": {
             "$ref": "#/components/schemas/ResearchSupport",
-            "description": "仅获相应明细取证权时返回。保留该对象原样传入取证请求，服务端复核现权。"
+            "description": "仅有可读明细支撑时返回。原样传入下钻请求，服务端复核来源、选择和父版本。"
           },
           "mean": {
             "anyOf": [
@@ -14185,7 +13025,7 @@
           },
           "paired_drilldown": {
             "$ref": "#/components/schemas/ResearchSupport",
-            "description": "仅获相应明细取证权时返回。保留该对象原样传入取证请求，服务端复核现权。"
+            "description": "仅有可读明细支撑时返回。原样传入下钻请求，服务端复核来源、选择和父版本。"
           }
         },
         "required": [
@@ -14474,11 +13314,11 @@
                     },
                     "drilldown": {
                       "$ref": "#/components/schemas/ResearchSupport",
-                      "description": "仅获相应明细取证权时返回。保留该对象原样传入取证请求，服务端复核现权。"
+                      "description": "仅有可读明细支撑时返回。原样传入下钻请求，服务端复核来源、选择和父版本。"
                     },
                     "observed_drilldown": {
                       "$ref": "#/components/schemas/ResearchSupport",
-                      "description": "仅获相应明细取证权时返回。保留该对象原样传入取证请求，服务端复核现权。"
+                      "description": "仅有可读明细支撑时返回。原样传入下钻请求，服务端复核来源、选择和父版本。"
                     }
                   },
                   "required": [
@@ -16463,7 +15303,7 @@
                 },
                 "place_id": {
                   "type": "string",
-                  "pattern": "^[0-9]+$"
+                  "pattern": "^(?:gn:)?[0-9]+$"
                 },
                 "longitude": {
                   "type": "number",
@@ -16608,6 +15448,35 @@
               "width",
               "url"
             ]
+          },
+          "coverage": {
+            "type": "object",
+            "description": "同一筛选快照中可见城市数、可靠点位数、未定位数、因 map_limit 省略的点位数。",
+            "properties": {
+              "observed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "mapped": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "unlocated": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "truncated": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "observed",
+              "mapped",
+              "unlocated",
+              "truncated"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
@@ -16618,7 +15487,8 @@
           "geometry_version",
           "attribution",
           "snapshot_version",
-          "basemap"
+          "basemap",
+          "coverage"
         ],
         "additionalProperties": false,
         "allOf": [

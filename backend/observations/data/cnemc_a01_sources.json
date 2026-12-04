@@ -1,0 +1,26 @@
+{
+  "cnemc": [
+    {
+      "dataset": "CNEMC national hourly AQI",
+      "version": "local-sample-20261204",
+      "source_url": "https://air.cnemc.cn:18007/About/Index",
+      "checked_on": "2026-12-04",
+      "credit": "中国环境监测总站 · 全国城市空气质量实时发布平台；本地研究计算，非官方评价",
+      "use_basis": "公开发布说明、官方地图对 A01 的正常 GET、总站法律声明及著作权法第3、15、24条。有限事实取样判断，非总站签发的许可。",
+      "scope": "2026-12-04 15:00、16:00 北京时间的城市身份、发布时刻与 AQI。每个时次一次正常读取；隔离本机的规范化取样、计算、认证核对及封闭展示。",
+      "restrictions": "不用作常态归档、镜像、公开服务或原值附件；不留原始响应、图表与页面。复核即回收本次实验数据库，最迟 2026-12-04 12:00 UTC。"
+    }
+  ],
+  "cnemc.fixture": [
+    {
+      "dataset": "Loopback A01 fixture",
+      "version": "r0810-l-f-v1",
+      "source_url": "https://example.invalid/r0810-a01-fixture",
+      "checked_on": "2026-12-04",
+      "credit": "08.10 authored F",
+      "use_basis": "Project-authored isolated fixture",
+      "scope": "Task-owned local test data",
+      "restrictions": ""
+    }
+  ]
+}

@@ -218,7 +218,7 @@ def test_product_shapes_preserve_separate_values_and_standard_series(django_user
     from observations.models import CityIdentifier, CityObservation, StationObservation
     from observations.normalization import CONCENTRATIONS
     from observations.queries import read_current
-    from s02_support import allow, candidate, create_site, selector
+    from s02_support import candidate, create_site, selector
     from s02_support import ingest_fixture as ingest_batch
 
     actor = django_user_model.objects.create_user("s02-shape", is_superuser=True)
@@ -236,10 +236,6 @@ def test_product_shapes_preserve_separate_values_and_standard_series(django_user
     daily = create_product("daily", "D", source=listed.source)
     stations = create_product("stations", "S", source=listed.source)
     site = create_site(stations)
-    for product in (listed, direct, trend, daily, stations):
-        for operation in ("process_local", "retain_normalized", "display"):
-            allow(actor, product, operation)
-
     for product, aqi in [(listed, "11"), (direct, "22"), (trend, "33"), (daily, "44")]:
         is_daily = product == daily
         window = "local_daily" if is_daily else "hourly_label_unspecified"

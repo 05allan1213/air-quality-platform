@@ -15,7 +15,6 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 
-import verify_s06
 from s01_runtime import ROOT, wait_for
 from s06_guard import IsolationError, require
 from s06_runtime import Runtime
@@ -543,23 +542,18 @@ def main():
     parser.add_argument("options", nargs="*")
     args = parser.parse_args()
     if args.action in {"r", "restore"}:
-        # These runners already create and verify a new per-invocation R environment.
-        # Keep their settings and restore custodian compatible with existing tests.
-        name = "verify_s06.py" if args.action == "r" else "s06_restore_verify.py"
-        argv = args.options or (["guard"] if args.action == "r" else [])
-        if args.action == "r" and argv[0] not in {
-            "guard",
-            "pytest",
-            "services",
-            "collection",
-            "upgrade",
-        }:
-            parser.error("invalid R action")
-        if args.action == "restore" and not all(verify_s06.SELECTOR.fullmatch(arg) for arg in argv):
-            parser.error("invalid restore test selector")
+        # Both entry points own and guard their PostgreSQL environments.
+        if args.action == "restore":
+            if args.options:
+                parser.error("restore does not accept additional arguments")
+            runner, argv = "tests/r0810_local_backup_probe.py", []
+        else:
+            runner, argv = "scripts/verify_s06.py", args.options or ["guard"]
+            if argv[0] not in {"guard", "pytest", "services", "collection", "upgrade"}:
+                parser.error("invalid R action")
         clean_env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
         return subprocess.run(
-            [sys.executable, "-B", str(ROOT / "scripts" / name), *argv],
+            [sys.executable, "-B", str(ROOT / runner), *argv],
             cwd=ROOT,
             env=clean_env,
             check=False,

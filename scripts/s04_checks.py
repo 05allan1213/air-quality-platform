@@ -12,7 +12,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request
@@ -138,44 +137,40 @@ def django_check(*args, **options):
     call_command(*args, stdout=io.StringIO(), stderr=io.StringIO(), **options)
 
 
-def old_leaf():
-    from django.db import connection
-    from django.db.migrations.loader import MigrationLoader
-
-    # Install standard Django permissions via post_migrate and then remove only
-    # the empty task-owned Favorite table before constructing the upgrade facts.
-    loader = MigrationLoader(connection)
-    if loader.graph.leaf_nodes("accounts"):
-        django_check("migrate", "accounts", "zero", interactive=False)
-    check(sql("SELECT to_regclass('accounts_favorite')")[0][0] is None, "old accounts schema")
-    django_check("migrate", "observations", "0010", check_unapplied=True)
-    django_check("migrate", "collection", "0008", check_unapplied=True)
+def before_archive():
+    # Keep the source-version schema available to the current code. The original
+    # pre-Favorite rehearsal belongs to the frozen S04 source and its receipt.
+    django_check("migrate", "observations", "0025", interactive=False)
+    check(
+        sql("SELECT to_regprocedure('v4_closed_archive()')")[0][0] is None,
+        "pre-archive schema",
+    )
 
 
 def seed(password):
     from collection.models import Job, Run, WorkWindow
     from django.contrib.auth.models import Permission, User
     from django.utils import timezone
-    from observations.models import City, CityIdentifier, Source, StationIdentifier
+    from observations.models import City, CityIdentifier, Product, Source, StationIdentifier
     from observations.normalization import CONCENTRATIONS, STANDARD_2012
     from psycopg.types.range import TimestamptzRange
-    from s02_support import allow, candidate, create_product, create_site, ingest_fixture
-    from samples.models import FixtureGrant
-    from samples.normalization import SOURCE, load_fixture, normalize
+    from s02_support import candidate, create_product, create_site, ingest_fixture
+    from samples.normalization import load_fixture, normalize
     from samples.services import store_observation
 
     operator = User.objects.create_user("s04-operator", password=password, is_staff=True)
     operator.user_permissions.add(
         *Permission.objects.filter(
             content_type__app_label="observations",
-            codename__in=("import_history", "manage_grants", "review_observation"),
+            codename__in=("import_history", "review_observation"),
         )
     )
     reader = User.objects.create_user("s04-old-reader", password=password)
     admin = User.objects.create_superuser("s04-admin", password=password)
-    source = Source.objects.create(namespace="test.s04.integration", publisher="S04 integration")
+    source = Source.objects.create(
+        namespace="test.s02.s04-integration", publisher="S04 integration"
+    )
     products = {shape: create_product(shape, shape=shape, source=source) for shape in "LCST"}
-    attrs = "S04 synthetic fixture"
     period = TimestamptzRange(T0, T0 + 48 * HOUR)
     epoch = create_site(products["S"], code="S4-001", geography="north")
     epoch.active_period = TimestamptzRange(T0, PLAN_END)
@@ -188,32 +183,6 @@ def seed(password):
     for city, code in ((main, "C4-001"), (other, "C4-002")):
         CityIdentifier.objects.create(
             source=source, city=city, code=code, active_period=period, evidence="F"
-        )
-    fields = [
-        "normalized",
-        "provenance",
-        "catalog",
-        "raw_field",
-        "collection_ledger",
-        "source_time",
-    ]
-    display_grants = {}
-    for shape, product in products.items():
-        product.attribution = attrs
-        product.save(update_fields=["attribution"])
-        rights = {"data_until": PLAN_END.date()} if shape == "S" else {}
-        for operation in ("retain_normalized", "process_local", "review", "display"):
-            grant = allow(operator, product, operation, fields=fields, attribution=attrs, **rights)
-            if operation == "display":
-                display_grants[shape] = grant.pk
-    for op in ("process_local", "display"):
-        allow(
-            operator,
-            products["L"],
-            op,
-            fields=["normalized", "provenance", "overview_summary"],
-            geography="north",
-            attribution=attrs,
         )
 
     def aqi(product, value, code="C4-001", at=T0):
@@ -277,28 +246,31 @@ def seed(password):
             pollution(products["S"], "CO", "2", T0 + 2 * HOUR, "S4-001"),
         ],
     )
-    FixtureGrant.objects.get_or_create(
-        source=SOURCE,
-        product="F",
-        geography="synthetic",
-        audience="local_authenticated",
-        operation="display",
-        defaults={"valid_from": T0, "basis": "S04 migration test"},
-    )
     store_observation(normalize(load_fixture()), timezone.now())
+    fixture_source = Source.objects.create(namespace="s03.fixture", publisher="S03 fixture")
+    fixture_product = Product.objects.create(
+        source=fixture_source,
+        code="C",
+        family="F",
+        shape="C",
+        level="city",
+        synthetic=True,
+        contract_version="s03.f.v1",
+    )
+    fixture_city = City.objects.create(source=fixture_source, name="Test City", geography="F")
     job = Job.objects.create(
-        product=products["C"],
-        city=main,
+        product=fixture_product,
+        city=fixture_city,
         executor=operator,
         enabled=False,
         profile="f-exact-v1",
         expected_codes=["C4-001"],
     )
     window = WorkWindow.objects.create(
-        product=products["C"],
+        product=fixture_product,
         target_start=T0,
         target_end=T0 + HOUR,
-        scope_key="s04-F",
+        scope_key=f"city:{fixture_city.pk}",
         profile=job.profile,
         result="responded",
     )
@@ -317,7 +289,6 @@ def seed(password):
         "reader": reader.pk,
         "admin": admin.pk,
         "products": {k: p.pk for k, p in products.items()},
-        "display_grants": display_grants,
         "city": main.pk,
         "other_city": other.pk,
         "epoch": epoch.pk,
@@ -442,8 +413,8 @@ def migration(base, ids, password, phase):
         return reader, operator
     django_check("migrate", interactive=False)
     check(
-        sql("SELECT to_regclass('accounts_favorite')")[0][0] is not None,
-        "Favorite migration applied",
+        sql("SELECT to_regprocedure('v4_closed_archive()')")[0][0] is not None,
+        "archive migration applied",
     )
     check(snapshot() == saved, "existing users, sessions, grants and observations unchanged")
     post_s01 = call(reader, OBS)
@@ -657,7 +628,7 @@ def h_import(stream):
     from observations.history import check_import, consume, stage_uci
     from observations.import_uci import ARCHIVE_BYTES, SHA256, member_name, validate_archive
     from observations.models import ImportAttempt, SiteEpoch, StagedInput
-    from observations.policy import REQUIRED, Scope, applicable, clock
+    from observations.stage_storage import private_dir
     from observations.uci_catalog import register_uci
 
     django_check("migrate", interactive=False)
@@ -673,13 +644,6 @@ def h_import(stream):
     archive = {"product": product.pk, "sha256": SHA256, "sites": []}
     zone = ZoneInfo("Asia/Shanghai")
     days = (datetime(2013, 3, 1, tzinfo=zone), datetime(2017, 2, 27, tzinfo=zone))
-    now = clock()
-    for station in epochs:
-        for day in days:
-            end = day + 48 * HOUR
-            basis = Scope("beijing", station, "CO", day.date(), end.date())
-            applicable(product, "retain_normalized", basis, REQUIRED, now)
-            applicable(product, "display", basis, REQUIRED, now)
     raw = stream.read(ARCHIVE_BYTES + 1)
     check(
         len(raw) == ARCHIVE_BYTES and hashlib.sha256(raw).hexdigest() == SHA256,
@@ -715,7 +679,7 @@ def h_import(stream):
         product=product, stage_id=stage, actor=operator, reason="historical_verification"
     )
     check(consume(attempt.pk) == "succeeded", "S02 staged importer completed")
-    check(not list(Path("/run/s02-history").iterdir()), "private staged ZIP removed")
+    check(not list(private_dir().iterdir()), "private staged ZIP removed")
     return archive
 
 
@@ -772,29 +736,24 @@ def h_http(reader, archive):
             )
             check(recent["attribution"] == ATTRIBUTION, "H latest attribution and terms")
             identity = latest["identity"]
-            for field in (
-                "station_name",
-                "site_name",
-                "city_name",
-                "period_start",
-                "period_end",
-                "codes",
-            ):
-                check(not identity[field], "known H epoch does not grant directory disclosure")
+            check(
+                bool(identity["station_name"] and identity["codes"]),
+                "verified H reporting identity",
+            )
+            check(identity["coordinates"] is None, "no independently verified H coordinates")
             checked += len(stored)
-        call(
+        gap = call(
             reader,
             detail(product, site["epoch"], start=no_data, end=no_data + 24 * HOUR, scope=None),
-            status=403,
-            code="use_denied",
             uncached=True,
         )
+        check(gap["state"] == "no_data" and not gap["results"], "unpublished H gap stays empty")
     return {
         "archive_sha256": archive["sha256"],
         "verified_sites": len(archive["sites"]),
         "windows_per_site": 2,
         "verified_co_rows": checked,
-        "negative_display_gap_status": 403,
+        "unpublished_gap_status": 200,
         "worker_dispatch": "NOT RUN (actual S02 consume service ran in isolated importer)",
     }
 
@@ -817,22 +776,18 @@ def mixed_domain(reader, ids, archive):
     default = call(reader, FAVORITES)
     check([item["id"] for item in default["results"]] == [formal["id"]], "default domain only H")
     call(reader, url(FAVORITES + f"{formal['id']}/", scope=SYNTHETIC), status=404, code="not_found")
-    from observations.models import UseGrant
-    from observations.policy import revoke_grant
+    from observations.models import Batch
 
-    # Withdraw the platform-local display grants while leaving source retention intact.
-    for grant in UseGrant.objects.filter(product=product, operation="display").values_list(
-        "pk", flat=True
-    ):
-        revoke_grant(ids["operator"], grant, "isolated display withdrawal verification")
-    placeholder = {"id": formal["id"], "kind": "station", "state": "unavailable"}
+    Batch.objects.filter(product_id=product).update(redacted=True)
+    reopened = call(reader, FAVORITES + f"{formal['id']}/")
     check(
-        call(reader, FAVORITES + f"{formal['id']}/") == placeholder,
-        "H holder sees sparse placeholder",
+        reopened["id"] == formal["id"] and not reopened["results"],
+        "H intent survives batch redaction",
     )
-    check(call(reader, FAVORITES)["results"] == [placeholder], "formal domain still owns H intent")
+    listed = call(reader, FAVORITES)["results"]
+    check([item["id"] for item in listed] == [formal["id"]], "formal domain still owns H intent")
     call(reader, FAVORITES + f"{formal['id']}/", method="DELETE", status=204)
-    return {"both_domains": True, "display_revocation_keeps_intent": True}
+    return {"both_domains": True, "redacted_batch_keeps_intent": True}
 
 
 def linked(value, route):
@@ -881,8 +836,8 @@ def journey(reader, base, ids, password, peer_password):
     check(len(snapshot["results"]) == 2, "both display-allowed cities listed")
     summary = snapshot["summary"]
     check(
-        summary["covered_city_count"] is None and summary["summary_eligible_city_count"] == 1,
-        "partial summary discloses only eligible input",
+        summary["covered_city_count"] == summary["summary_eligible_city_count"] == 2,
+        "summary and visible rows cover the same verified snapshot",
     )
     city_route = linked(snapshot, BASE + f"cities/{ids['city']}/")
     check(city_route, "national response advertises authorized C navigation")
@@ -1195,7 +1150,7 @@ def verify(phase, archive, receipt):
         "postgresql": sql("SHOW server_version")[0][0],
     }
     django_check("migrate", interactive=False)
-    old_leaf()
+    before_archive()
     ids = seed(password)
     with web() as (base, queries):
 
@@ -1209,12 +1164,12 @@ def verify(phase, archive, receipt):
         reader, operator = migration(base, ids, password, phase)
         receipt["cases"].append(
             {
-                "check": "V15" if phase == "s04" else "baseline",
-                "input_expected": "real old Cookie and seeded S01–S03 facts survive forward migration",
+                "check": "V15/current archive" if phase != "baseline" else "baseline",
+                "input_expected": "Session, sourced F revisions and fixture ledger survive the archive migration",
                 "result": "PASS",
                 "observed": "comparison of old Cookie and independent SQL/API snapshots succeeded"
-                if phase == "s04"
-                else "pre-S04 HTTP and SQL fixture verified",
+                if phase != "baseline"
+                else "pre-archive S01–S03 fixtures verified over HTTP and SQL",
             }
         )
         if phase == "baseline":
@@ -1286,7 +1241,7 @@ def verify(phase, archive, receipt):
             record(
                 receipt,
                 "V14/H and F",
-                "H and F private intents coexist in isolated domains; display withdrawal hides H summary",
+                "H and F private intents coexist in isolated domains; batch redaction hides H values",
                 lambda: mixed_domain(reader, ids, archive),
             )
         record(

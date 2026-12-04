@@ -13,21 +13,25 @@ from collection.s08_schedule import register_template
 from django.core import signing
 from django.test import Client
 from observations.models import (
+    CatalogChange,
     CityIdentifier,
     CityObservation,
+    Product,
     QualityIssue,
+    Receipt,
+    SiteEpoch,
     Source,
     StationIdentifier,
 )
-from observations.policy import RAW, REQUIRED, clock, revoke_grant
+from observations.policy import clock
 from psycopg.types.range import TimestamptzRange
 from s05_support import HOUR, candidate, city, ingest, product, site
-from s05_support import grant as data_grant
 from s07_contract import dereference, operation, validate_schema
 from test_s06_accounts import permission
 
-from tests.collection.test_collection_postgres import BOUNDARY, LIMITS, START, grant, make_job
+from tests.collection.test_collection_postgres import BOUNDARY, LIMITS, START, make_job
 from tests.collection.test_collection_postgres import request as run_command
+from tests.legacy_receipts import grant_count
 
 pytestmark = pytest.mark.django_db(transaction=True)
 RECEIPTS = "/api/v1/admin/command-receipts/lookup/"
@@ -116,16 +120,11 @@ def registered(django_user_model, settings):
         "receipt-manager",
         RUN_PERMISSION,
         "observations.manage_collection",
-        "observations.manage_grants",
     )
     source = Source.objects.create(namespace="s03.fixture", publisher="F", collection_limits=LIMITS)
     job = make_job(manager, source)
     CityIdentifier.objects.filter(city=job.city).update(active_period=TimestamptzRange(START, None))
-    grants = {
-        operation: grant(manager, job.product, operation)
-        for operation in ("acquire_online", "process_local", "retain_normalized", "review")
-    }
-    return manager, job, grants, principal
+    return manager, job, None, principal
 
 
 @pytest.mark.parametrize(("dispatch", "status"), [("sent", 202), ("unconfirmed", 503)])
@@ -185,6 +184,7 @@ def test_execute_only_discovers_own_committed_submission_without_replaying(
     lookup(first, "manual_run", job.pk, original, 404)
     assert before == (Run.objects.count(), WorkWindow.objects.count(), ControlEvent.objects.count())
     assert deliveries == [accepted["run_id"], peer_accepted["run_id"]]
+    assert grant_count(job.product) == 0
 
 
 def test_control_and_redelivery_receipts_keep_the_committed_identity(registered, monkeypatch):
@@ -274,11 +274,8 @@ def test_schedule_lookup_uses_template_and_original_version_not_new_job_id(regis
     assert not Run.objects.exists()
 
 
-@pytest.mark.parametrize("operation", ["acquire_online", "process_local"])
-def test_schedule_lookup_mirrors_command_replay_after_execution_use_withdrawn(
-    registered, operation
-):
-    manager, basis, grants, principal = registered
+def test_schedule_lookup_mirrors_command_replay_after_executor_permission_withdrawn(registered):
+    manager, basis, _, principal = registered
     web = sign_in(principal("receipt-schedule-editor", CONFIGURE))
     template = register_template(manager.pk, basis.pk, [3600], 0)
     due = clock().replace(minute=0, second=0, microsecond=0) + timedelta(hours=2)
@@ -305,9 +302,9 @@ def test_schedule_lookup_mirrors_command_replay_after_execution_use_withdrawn(
     discard_receipt = lookup(web, "schedule", job, discard)
     assert discard_receipt["action_id"] == discarded["action_id"]
 
-    revoke_grant(manager.pk, grants[operation].pk, "fixture execution use withdrawn")
+    manager.user_permissions.remove(permission(RUN_PERMISSION))
     before = (Job.objects.count(), GovernanceAction.objects.count(), ControlEvent.objects.count())
-    assert check(post(web[0], JOBS, create, web[1]), 403) == {"code": "use_denied"}
+    assert check(post(web[0], JOBS, create, web[1]), 403) == {"code": "permission_denied"}
     lookup(web, "schedule", template.pk, create, 404)
     assert check(post(web[0], path, discard, web[1]), 200) == discarded
     assert lookup(web, "schedule", job, discard) == discard_receipt
@@ -319,30 +316,32 @@ def test_schedule_lookup_mirrors_command_replay_after_execution_use_withdrawn(
     assert not Run.objects.exists()
 
 
-def test_grant_withdrawal_checks_recorded_grant_and_current_manager(registered):
-    manager, job, grants, principal = registered
+def test_retired_control_paths_cannot_mutate_or_disclose_old_records(registered):
+    manager, job, _, _ = registered
     web = sign_in(manager)
-    peer = sign_in(principal("receipt-peer-grant-manager", "observations.manage_grants"))
-    subject = grants["review"]
-    job.product.refresh_from_db()
-    withdraw = action("withdraw", "terms_ended", job.product.rights_version)
-    original = check(
-        post(web[0], f"/api/v1/admin/grants/{subject.pk}/actions/", withdraw, web[1]), 200
-    )
-    grant(manager, job.product, "display")
-    receipt = lookup(web, "grant_withdraw", subject.pk, withdraw)
-    assert {k: receipt[k] for k in ("action_id", "state", "version")} == original
-    lookup(peer, "grant_withdraw", subject.pk, withdraw, 404)
-    lookup(web, "grant_withdraw", grants["process_local"].pk, withdraw, 404)
-    manager.user_permissions.remove(permission("observations.manage_grants"))
-    lookup(web, "grant_withdraw", subject.pk, withdraw, 404)
+    retired_id = job.product_id
+    withdraw = action("withdraw", "terms_ended", 0)
+    uid = uuid4()
+    before = GovernanceAction.objects.count()
+    for path in (
+        f"grants/{retired_id}/actions/",
+        f"disposition-products/{job.product_id}/",
+        f"backup-products/{job.product_id}/segments/",
+        f"backup-segments/{uid}/publish/",
+        f"backup-segments/{uid}/restore-intents/",
+        f"backup-authority/publish/{uid}/",
+    ):
+        endpoint = f"/api/v1/admin/{path}"
+        assert web[0].get(endpoint).status_code == 404
+        assert post(web[0], endpoint, withdraw, web[1]).status_code == 404
+    assert lookup(web, "grant_withdraw", retired_id, withdraw, 400) == {"code": "invalid_request"}
+    assert GovernanceAction.objects.count() == before
 
 
 def test_quality_correction_rechecks_both_scopes_of_signed_original(registered, monkeypatch):
     _, _, _, principal = registered
     reviewer = principal(
         "receipt-quality-reviewer",
-        "observations.manage_grants",
         "observations.review_observation",
         "observations.import_history",
         "accounts.adjudicate_quality",
@@ -351,14 +350,14 @@ def test_quality_correction_rechecks_both_scopes_of_signed_original(registered, 
     subject = product("s08-receipt-quality", "C")
     old = city(subject, "101", geography="F-old-city")
     new = city(subject, "102", geography="F-new-city")
-    data_grant(reviewer, subject, "process_local")
-    data_grant(reviewer, subject, "retain_normalized", fields=RAW)
-    data_grant(reviewer, subject, "review", fields=RAW, geography=old.geography)
-    target_review = data_grant(reviewer, subject, "review", fields=RAW, geography=new.geography)
     ingest(reviewer, subject, [candidate(subject, "101", value="100", token=7)])
+    key = CityObservation.objects.get(product=subject, city=old)
+    original_receipt = Receipt.objects.get(city_revision__key=key)
     issue = QualityIssue.objects.create(
         product=subject,
-        city_key=CityObservation.objects.get(product=subject, city=old),
+        city_key=key,
+        batch=original_receipt.batch,
+        receipt=original_receipt,
         code="mapping_review_required",
     )
     path = f"/api/v1/admin/quality-issues/{issue.pk}/"
@@ -399,35 +398,41 @@ def test_quality_correction_rechecks_both_scopes_of_signed_original(registered, 
         assert check(post(web[0], f"{path}actions/", correct, web[1]), 403) == {
             "code": "mapping_evidence_mismatch"
         }
-    # The original signed scope remains readable. The target revision now joins a
-    # geography outside the current review grant and cannot be safely projected.
+    # The target no longer matches the original signed scope.
     new.geography = "F-restricted-geography"
     new.save(update_fields=["geography"])
     partial = lookup(web, "quality", issue.pk, correct)["impact"]
     assert partial == {"state": "available", "affected": [original["affected"][0]]}
     lookup(web, "quality", issue.pk, correct | {"evidence_ref": "different-ref"}, 404)
-    revoke_grant(reviewer.pk, target_review.pk, "fixture destination review withdrawn")
+    reviewer.user_permissions.remove(permission("accounts.adjudicate_quality"))
     lookup(web, "quality", issue.pk, correct, 404)
 
 
-def test_station_change_requires_both_directory_scopes(registered):
+@pytest.mark.parametrize("blocked", [False, True], ids=["applied", "boundary-conflict"])
+def test_station_change_requires_both_directory_scopes(registered, blocked):
     _, _, _, principal = registered
     manager = principal(
         "receipt-station-manager",
-        "observations.manage_grants",
+        "observations.import_history",
         "observations.review_observation",
         "accounts.manage_catalog",
     )
     web = sign_in(manager)
     subject = product("s08-receipt-station", "S")
+    Product.objects.create(
+        source=subject.source,
+        code="unattested-sibling",
+        family="F",
+        shape="S",
+        level="station",
+        synthetic=True,
+        evidence="free text",
+    )
     old = site(subject, "101")
     new = city(subject, "102", geography="F-destination")
     ident = StationIdentifier.objects.get(station=old.station)
-    data_grant(manager, subject, "retain_normalized", fields=REQUIRED | {"catalog"})
-    data_grant(manager, subject, "review", fields={"catalog"}, geography=old.city.geography)
-    target_review = data_grant(
-        manager, subject, "review", fields={"catalog"}, geography=new.geography
-    )
+    if blocked:
+        ingest(manager, subject, [candidate(subject, ident.code, START + HOUR, 1)])
     path = f"/api/v1/admin/stations/{old.station_id}/changes/"
     proof = check(
         web[0].get(
@@ -449,11 +454,19 @@ def test_station_change_requires_both_directory_scopes(registered):
         evidence_ref=proof["evidence_ref"],
     )
     original = check(post(web[0], path, change, web[1]), 200)
+    status = "mapping_review_required" if blocked else "applied"
+    assert original["status"] == status
     receipt = lookup(web, "station_change", old.station_id, change)
     assert (receipt["action_id"], receipt["state"], receipt["version"]) == (
         original["action_id"],
-        "applied",
+        status,
         original["version"],
     )
-    revoke_grant(manager.pk, target_review.pk, "fixture destination review withdrawn")
-    lookup(web, "station_change", old.station_id, change, 404)
+    if blocked:
+        assert not CatalogChange.objects.filter(action_id=original["action_id"]).exists()
+        issues = QualityIssue.objects.filter(last_action_id=original["action_id"])
+        assert issues.update(last_action=None) == 1
+        assert lookup(web, "station_change", old.station_id, change) == receipt
+    else:
+        SiteEpoch.objects.filter(station_id=old.station_id, city=new).update(location_evidence="")
+        lookup(web, "station_change", old.station_id, change, 404)

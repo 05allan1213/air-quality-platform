@@ -6,10 +6,11 @@ from datetime import timedelta
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.views.decorators.cache import never_cache
+from observations.authored_fixture import is_authored_fixture
 from observations.catalog import catalog_change_span
 from observations.models import CatalogChange, City, Product
 from observations.normalization import INDICATORS, LEVELS, WINDOWS
-from observations.policy import Denied, actor, applicable
+from observations.policy import Denied, actor
 from observations.queries import pk
 from observations.s04_city import hourly_rows
 from observations.s04_http import decode_cursor, encode_cursor, instant, page_size, params
@@ -193,14 +194,13 @@ def station_summaries(ctx, product, stations):
         epoch__station_id__in=stations,
         label__active_period__startswith__lte=ctx.now,
     ).select_related("epoch__city", "epoch__station", "identifier", "label"):
+        if not is_authored_fixture(product) or not all(
+            row.source_reference_id in (None, product.source_reference_id)
+            for row in (change.identifier, change.label, change.epoch)
+        ):
+            continue
         try:
-            applicable(
-                product,
-                "retain_normalized",
-                catalog_change_span(product, change),
-                {"catalog"},
-                ctx.now,
-            )
+            catalog_change_span(product, change)
         except Denied:
             continue
         names[change.epoch.station_id].append(change.label)

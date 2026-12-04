@@ -25,14 +25,18 @@ from s07_contract_upgrade import (
     SAVED,
     SCOPE,
     STATISTICS,
+    assert_frozen_imports,
+    copy_contract_helpers,
     csrf,
     csv_download,
     diagnostic,
+    frozen_environment,
     parse,
-    rejected_v1_download,
+    reject_source,
     session,
+    unavailable_research,
 )
-from s07_regression_upgrade import database_snapshot, migration_state
+from s07_regression_upgrade import comparison_reference, database_snapshot, migration_state
 
 BASELINE = "a3fde5b2239fbd55e83e54ad0006e034b26f57a1"  # s07-backend-v1
 SCRIPT = ROOT / "scripts/s08_contract_upgrade.py"
@@ -56,15 +60,27 @@ RUNS = "/api/v1/admin/collection-runs/"
 @contextmanager
 def baseline(root, receipt):
     archive = subprocess.check_output(
-        ["git", "archive", "--format=tar", BASELINE, "--", "backend"], cwd=ROOT, timeout=20
+        [
+            "git",
+            "archive",
+            "--format=tar",
+            BASELINE,
+            "--",
+            "backend",
+            "tests/s05_support.py",
+            "tests/s05_http.py",
+        ],
+        cwd=ROOT,
+        timeout=20,
     )
     with tempfile.TemporaryDirectory(prefix="s08-baseline-", dir=root) as directory:
         tree = Path(directory)
         with tarfile.open(fileobj=BytesIO(archive), mode="r:") as source:
             source.extractall(tree, filter="data")
+        copy_contract_helpers(tree / "backend")
         receipt["baseline"] = {
             "commit": BASELINE,
-            "backend_archive_sha256": hashlib.sha256(archive).hexdigest(),
+            "backend_and_helpers_archive_sha256": hashlib.sha256(archive).hexdigest(),
             "mounted_subtree": "backend",
         }
         yield tree / "backend"
@@ -93,8 +109,13 @@ def legacy_jobs(columns):
     return json.loads(json.dumps(rows, default=datetime.isoformat))
 
 
-def legacy_http(client, role, job, run):
-    expected = {"job": 200 if role == "manager" else 403, "run": 200 if role == "reviewer" else 403}
+def legacy_http(client, role, job, run, *, unregistered=False):
+    manager = role == "manager"
+    reviewer = role == "reviewer"
+    expected = {
+        "job": 200 if manager and not unregistered else 403,
+        "run": 200 if reviewer and not unregistered else 403,
+    }
     result = {"profile": parse(client.get(ME), 200, f"{role}_profile")}
     require(result["profile"]["username"] == f"s08-upgrade-{role}", f"{role}_session_owner")
     responses = {
@@ -104,21 +125,26 @@ def legacy_http(client, role, job, run):
     for kind, response in responses.items():
         value = parse(response, expected[kind], f"{role}_{kind}")
         if expected[kind] == 403:
-            require(value == {"code": "permission_denied"}, f"{role}_{kind}_denial")
+            code = "permission_denied"
+            if unregistered and manager and kind == "job":
+                code = "unregistered_profile"
+            if unregistered and reviewer and kind == "run":
+                code = "use_denied"
+            require(value == {"code": code}, f"{role}_{kind}_denial")
         result[kind] = {"status": response.status_code, "body": value}
-    if role == "manager":
+    if expected["job"] == 200:
         require(result["job"]["body"]["job"] == job, "legacy_job_projection")
-    if role == "reviewer":
+    if expected["run"] == 200:
         entries = result["run"]["body"]["runs"]
         require([entry["id"] for entry in entries] == [run], "legacy_run_projection")
     return result
 
 
-def research_http(client, contract, *, upgraded=False):
+def research_http(client, contract):
     csrf(client)
     page = parse(client.post(DETAILS, json=contract["page"]), 200, "legacy_detail_cursor")
     saved = parse(
-        client.post(f"{SAVED}{contract['saved_id']}/run/{SCOPE}"), 200, "legacy_saved_run"
+        client.post(f"{SAVED}{contract['saved']['id']}/run/{SCOPE}"), 200, "legacy_saved_run"
     )
     require(
         page["input_version"]
@@ -126,8 +152,7 @@ def research_http(client, contract, *, upgraded=False):
         == contract["page"]["input_version"],
         "legacy_research_version",
     )
-    download = rejected_v1_download if upgraded else csv_download
-    return {"page": page, "saved": saved, "csv": download(client, contract["ticket"])}
+    return {"page": page, "saved": saved, "csv": csv_download(client, contract["ticket"])}
 
 
 def national_http(client, params):
@@ -161,20 +186,23 @@ def catalog_pages(client, query):
     return {"cursor": cursor, "rows": first["results"] + second["results"]}
 
 
-def seed_national(client, curator):
+def seed_national(client, curator, *, old):
     from observations.normalization import STANDARD_2012
-    from observations.policy import REQUIRED
-    from s05_support import START, candidate, city, grant, ingest, product
+    from s05_support import START, candidate, city, ingest, product
 
-    item = product("s08-upgrade-national-L", "L")
+    item = product("s08-upgrade-national-L" if old else "s08-current-national-L", "L")
     first_city = city(item, "001", name="Upgrade city one")
     second_city = city(item, "002", name="Upgrade city two")
-    for operation, fields in {
-        "process_local": REQUIRED | {"overview_summary"},
-        "retain_normalized": REQUIRED | {"catalog"},
-        "display": REQUIRED | {"catalog", "overview_summary"},
-    }.items():
-        grant(curator, item, operation, fields=fields)
+    if old:
+        from observations.policy import REQUIRED
+        from s05_support import grant
+
+        for operation, fields in {
+            "process_local": REQUIRED | {"overview_summary"},
+            "retain_normalized": REQUIRED | {"catalog"},
+            "display": REQUIRED | {"catalog", "overview_summary"},
+        }.items():
+            grant(curator, item, operation, fields=fields)
     ingest(
         curator,
         item,
@@ -259,7 +287,7 @@ def seed_research(client, curator):
     )
     contract = {
         "page": pinned | {"page_size": 1, "cursor": cursor},
-        "saved_id": saved["id"],
+        "saved": saved,
         "ticket": ticket,
     }
     witnessed = research_http(client, contract)
@@ -270,26 +298,20 @@ def seed_research(client, curator):
     return {"contract": contract, "http": witnessed}
 
 
-def seed():
-    import django
-    from django.core.management import call_command
-
-    django.setup()
-    import config.settings
-    from accounts.models import AccountState
+def seed_jobs(curator, *, registered):
     from collection.admission import LEDGER
     from collection.models import Job, Run, WorkWindow
-    from django.contrib.auth import get_user_model
-    from django.contrib.auth.models import Group, Permission
+    from observations.models import Source
     from observations.policy import clock
     from s05_support import HOUR, START, city, grant, product
 
-    require(
-        Path(config.settings.__file__).resolve().is_relative_to(BASELINE_MOUNT), "wrong_s07_code"
-    )
-    call_command("migrate", interactive=False, verbosity=0)
-    curator = get_user_model().objects.create_superuser("s08-upgrade-curator")
-    item = product("s08-upgrade-C", "C")
+    if registered:
+        source = Source.objects.create(namespace="s03.fixture", publisher="S03 authored F")
+        item = product("C", "C", source=source)
+        item.contract_version = "s03.f.v1"
+        item.save(update_fields=["contract_version"])
+    else:
+        item = product("s08-upgrade-C", "C")
     due = clock().replace(minute=0, second=0, microsecond=0) + HOUR
     target = city(item, end=due + timedelta(days=1))
     for operation in ("review", "retain_normalized"):
@@ -342,6 +364,22 @@ def seed():
         started_at=START + HOUR,
         finished_at=START + 2 * HOUR,
     )
+    return {"job": job.pk, "run": str(retry.pk)}
+
+
+def seed():
+    import django
+    from django.core.management import call_command
+
+    django.setup()
+    assert_frozen_imports()
+    from accounts.models import AccountState
+    from django.contrib.auth import get_user_model
+    from django.contrib.auth.models import Group, Permission
+
+    call_command("migrate", interactive=False, verbosity=0)
+    curator = get_user_model().objects.create_superuser("s08-upgrade-curator")
+    fixtures = {name: seed_jobs(curator, registered=name == "fixed") for name in ("fixed", "other")}
     witnesses = {}
     for role, codenames in ROLES.items():
         password = secrets.token_urlsafe(24)
@@ -370,26 +408,32 @@ def seed():
             require(cookie, f"{role}_old_session_cookie")
             witnesses[role] = {
                 "session": cookie,
-                "http": legacy_http(client, role, job.pk, str(retry.pk)),
+                "http": {
+                    name: legacy_http(client, role, **target) for name, target in fixtures.items()
+                },
             }
             if role == "reader":
-                witnesses[role]["national"] = seed_national(client, curator)
+                witnesses[role]["national"] = seed_national(client, curator, old=True)
                 witnesses[role]["research"] = seed_research(client, curator)
     columns = job_columns()
+    reference = comparison_reference()
     return {
         "migrations": migration_state(),
         "columns": columns,
         "jobs": legacy_jobs(columns),
         "database": database_snapshot(),
+        "reference": reference,
+        "preserved": database_snapshot(reference=reference, before_upgrade=True),
         "permissions": permission_rows(),
         "witnesses": witnesses,
-        "active_job": job.pk,
-        "retry_run": str(retry.pk),
+        "fixtures": fixtures,
+        "curator": curator.pk,
     }
 
 
 def check_after(old, result):
     from collection.models import Job, Run, ScheduleTemplate, ScheduleTemplateRevision
+    from django.contrib.auth import get_user_model
 
     require(legacy_jobs(old["columns"]) == old["jobs"], "s07_job_columns_changed")
     new_fields = {
@@ -410,98 +454,116 @@ def check_after(old, result):
         not ScheduleTemplate.objects.exists() and not ScheduleTemplateRevision.objects.exists(),
         "migration_enrolled_legacy_jobs",
     )
-    run = Run.objects.select_related("predecessor").get(pk=old["retry_run"])
-    require(
-        run.job_id == run.predecessor.job_id == old["active_job"]
-        and run.window_id == run.predecessor.window_id
-        and run.attempt == 2,
-        "old_run_owner_changed",
-    )
     result["legacy_jobs"] = {"unchanged": len(jobs), "plan_state": "legacy", "templates": 0}
-    result["run_lineage"] = {"same_job": True, "same_window": True, "retry_attempt": run.attempt}
+    result["run_lineage"] = {}
+    for name, target in old["fixtures"].items():
+        run = Run.objects.select_related("predecessor").get(pk=target["run"])
+        require(
+            run.job_id == run.predecessor.job_id == target["job"]
+            and run.window_id == run.predecessor.window_id
+            and run.attempt == 2,
+            "old_run_owner_changed",
+        )
+        result["run_lineage"][name] = {"same_job": True, "same_window": True, "retry_attempt": 2}
     actual_permissions = {tuple(row) for row in permission_rows()}
-    previous_permissions = {tuple(row) for row in old["permissions"]}
+    retired = set(old["reference"]["retired_permission_ids"])
+    previous_permissions = {tuple(row) for row in old["permissions"] if row[0] not in retired}
     require(previous_permissions <= actual_permissions, "frozen_permissions_changed")
+    require(
+        not retired.intersection(row[0] for row in actual_permissions), "retired_permission_present"
+    )
     require(
         {row[1:4] for row in actual_permissions - previous_permissions} == NEW_PERMISSIONS,
         "unexpected_permissions_post_migrate",
     )
     result["permission_additions"] = sorted(map(list, NEW_PERMISSIONS))
+    result["retired_permissions"] = len(retired)
     result["old_sessions"] = {}
     for role, witness in old["witnesses"].items():
         with session() as client:
             client.cookies.set("sessionid", witness["session"])
-            actual = legacy_http(client, role, old["active_job"], old["retry_run"])
-            require(actual == witness["http"], f"{role}_s07_http_changed")
+            fixed = legacy_http(client, role, **old["fixtures"]["fixed"])
+            other = legacy_http(client, role, **old["fixtures"]["other"], unregistered=True)
+            require(
+                fixed["profile"] == witness["http"]["fixed"]["profile"], f"{role}_profile_changed"
+            )
+            require(fixed["job"] == witness["http"]["fixed"]["job"], f"{role}_fixed_job_changed")
+            if role == "reviewer":
+                before = witness["http"]["fixed"]["run"]["body"]["runs"][0]
+                after = fixed["run"]["body"]["runs"][0]
+                fields = ("id", "predecessor_id", "attempt", "status", "reason", "result")
+                require(all(after[key] == before[key] for key in fields), "fixed_run_changed")
             capability = parse(client.get(f"{ME}capabilities/"), 200, f"{role}_capabilities")
             require(capability["actions"] == list(ROLES[role]), f"{role}_permissions_changed")
             schedule = parse(
-                client.get(f"{JOBS}{old['active_job']}/schedule/"), 403, f"{role}_schedule"
+                client.get(f"{JOBS}{old['fixtures']['fixed']['job']}/schedule/"),
+                403,
+                f"{role}_schedule",
             )
             require(schedule == {"code": "permission_denied"}, f"{role}_schedule_denial")
             result["old_sessions"][role] = {
                 "profile": 200,
-                "job": actual["job"]["status"],
-                "raw_run": actual["run"]["status"],
+                "fixed_job": fixed["job"]["status"],
+                "fixed_run": fixed["run"]["status"],
+                "unregistered_job": other["job"]["status"],
+                "unregistered_run": other["run"]["status"],
                 "schedule": 403,
                 "actions": capability["actions"],
             }
             if role == "reader":
-                old_catalog = witness["national"]["catalog"]
-                query = old_catalog["query"]
-                stale_page = parse(
-                    client.get(CATALOG, params=query | {"cursor": old_catalog["cursor"]}),
-                    409,
-                    "legacy_catalog_changed_link",
-                )
-                require(stale_page == {"code": "page_changed"}, "legacy_catalog_page_conflict")
-                restarted = catalog_pages(client, query)
-                for before, after in zip(old_catalog["rows"], restarted["rows"], strict=True):
-                    require(before["link"] != after["link"], "legacy_catalog_link_not_corrected")
-                    require(before | {"link": after["link"]} == after, "legacy_catalog_row_changed")
-                result["legacy_catalog"] = {
-                    "s07_cursor_issued": True,
-                    "continuation_http": 409,
-                    "continuation_code": stale_page["code"],
-                    "restart_http": 200,
-                    "restarted_continuation_http": 200,
-                    "only_link_changed": True,
-                }
-                result["legacy_national"] = {}
-                for order, national in witness["national"]["national"].items():
-                    query = national["query"]
-                    page = national_http(client, query)
-                    require(page == national["page"], f"legacy_national_{order}_page_changed")
-                    mismatch = parse(
-                        client.get(NATIONAL, params=query | {"home": 1}),
-                        400,
-                        f"legacy_national_{order}_home_cursor",
-                    )
-                    require(mismatch == {"code": "invalid_cursor"}, "home_cursor_namespace")
-                    result["legacy_national"][order] = {
-                        "s07_cursor_issued": True,
-                        "continuation_http": 200,
-                        "continuation_unchanged": True,
-                        "home_cursor_http": 400,
-                        "home_cursor_code": mismatch["code"],
-                    }
+                curator = get_user_model().objects.get(pk=old["curator"])
+                result.update(check_pages(client, witness["national"], curator))
                 research = witness["research"]
-                observed = research_http(client, research["contract"], upgraded=True)
-                for point in observed["saved"]["result"]["chart"]["points"]:
-                    if point["key_id"] is not None:
-                        require(
-                            point.pop("drilldown")["support"] == "observed", "saved_point_support"
-                        )
-                for operation in ("page", "saved"):
-                    require(
-                        observed[operation] == research["http"][operation],
-                        f"legacy_research_{operation}_changed",
-                    )
-                result["private_research"] = {
-                    "detail_cursor_http": 200,
-                    "saved_query_run_http": 200,
-                    "export_download": observed["csv"],
-                }
+                csrf(client)
+                result["private_research"] = unavailable_research(client, **research["contract"])
+                result["private_research"]["old_csv_before"] = research["http"]["csv"]
+
+
+def check_pages(client, old, curator):
+    from observations.models import Batch
+
+    query = old["catalog"]["query"]
+    stale = parse(
+        client.get(CATALOG, params=query | {"cursor": old["catalog"]["cursor"]}),
+        409,
+        "old_catalog_cursor",
+    )
+    require(stale == {"code": "page_changed"}, "old_catalog_cursor_code")
+    emptied = parse(client.get(CATALOG, params=query), 200, "old_empty_catalog")
+    require(not emptied["results"] and not emptied["page"]["next_cursor"], "old_catalog_leak")
+    for order, national in old["national"].items():
+        reject_source(client.get(NATIONAL, params=national["query"]), f"old_national_{order}")
+    current = seed_national(client, curator, old=False)
+    for order, national in current["national"].items():
+        mismatch = parse(
+            client.get(NATIONAL, params=national["query"] | {"home": 1}),
+            400,
+            f"current_{order}_home_cursor",
+        )
+        require(mismatch == {"code": "invalid_cursor"}, "home_cursor_namespace")
+    # Inject loss of the current contributing batch; the old anchor cannot be replayed.
+    query = current["catalog"]["query"]
+    require(
+        Batch.objects.filter(product_id=query["product"]).update(redacted=True) == 1,
+        "one_current_contribution",
+    )
+    stale = parse(
+        client.get(CATALOG, params=query | {"cursor": current["catalog"]["cursor"]}),
+        409,
+        "current_catalog_cursor",
+    )
+    require(stale == {"code": "page_changed"}, "current_catalog_cursor_code")
+    return {
+        "legacy_catalog": {"before_http": 200, "continuation_http": 409, "restart_empty_http": 200},
+        "legacy_national": {
+            order: {"before_http": 200, "continuation_http": 403} for order in old["national"]
+        },
+        "current_catalog": {"continuation_http": 200, "stale_cursor_http": 409},
+        "current_national": {
+            order: {"continuation_http": 200, "home_cursor_http": 400}
+            for order in current["national"]
+        },
+    }
 
 
 def upgrade(env, result):
@@ -509,14 +571,9 @@ def upgrade(env, result):
     from django.core.management import call_command
 
     old = subprocess.run(
-        [sys.executable, "-B", str(SCRIPT), "--old"],
+        [sys.executable, "-BP", str(SCRIPT), "--old"],
         cwd=BASELINE_MOUNT,
-        env=env
-        | {
-            "PYTHONPATH": os.pathsep.join(
-                map(str, (BASELINE_MOUNT, ROOT / "scripts", ROOT / "tests"))
-            )
-        },
+        env=frozen_environment(env, BASELINE_MOUNT),
         capture_output=True,
         text=True,
         timeout=90,
@@ -550,13 +607,9 @@ def upgrade(env, result):
     require(
         result["s08_second"] == first and database_snapshot() == snapshot, "second_migration_drift"
     )
-    sections = {"auth_permission", "collection_job", "django_content_type", "django_migrations"}
-    preserved = original["database"].keys() - sections
+    preserved = database_snapshot(reference=original["reference"])
+    require(preserved == original["preserved"], "s07_table_contents_changed")
     result["preserved_tables"] = sorted(preserved)
-    require(
-        all(original["database"][name] == snapshot.get(name) for name in preserved),
-        "s07_table_contents_changed",
-    )
     result["legacy_ledger_rows"] = {
         name: snapshot[name][0] for name in ("collection_run", "collection_workwindow")
     }
@@ -565,13 +618,14 @@ def upgrade(env, result):
 
 def inside(old):
     env = os.environ.copy()
-    root = check_environment(env)
-    network = check_network()
-    check_database(env, expected_marker=env["S06_RUN"], empty=True)
-    require(os.statvfs(BASELINE_MOUNT).f_flag & os.ST_RDONLY, "s07_baseline_not_read_only")
     if old:
-        require(Path.cwd() == BASELINE_MOUNT, "s07_seed_cwd")
         try:
+            guarded = env | {"DJANGO_SETTINGS_MODULE": "s06_settings"}
+            check_environment(guarded)
+            check_network()
+            check_database(guarded, expected_marker=env["S06_RUN"], empty=True)
+            require(Path.cwd() == BASELINE_MOUNT, "s07_seed_cwd")
+            require(os.statvfs(BASELINE_MOUNT).f_flag & os.ST_RDONLY, "s07_baseline_not_read_only")
             state = seed()
         except Exception as exc:
             print(json.dumps(diagnostic(exc)))
@@ -580,6 +634,10 @@ def inside(old):
             json.dumps(state)
         )  # Private pipe only. Old session cookies are never written to receipts.
         return 0
+    root = check_environment(env)
+    network = check_network()
+    check_database(env, expected_marker=env["S06_RUN"], empty=True)
+    require(os.statvfs(BASELINE_MOUNT).f_flag & os.ST_RDONLY, "s07_baseline_not_read_only")
     result = {
         "scope": "S07-to-S08-forward",
         "commit": BASELINE,

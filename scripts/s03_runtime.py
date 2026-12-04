@@ -467,26 +467,21 @@ def urllib_query(p, code, at, *, entity="city", indicator="AQI", city=None):
 
 def prepare(p):
     p.shell(f"""
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from django.contrib.auth.models import User, Permission
 from observations.models import City, CityIdentifier, Product, SiteEpoch, Source, Station, StationIdentifier
-from observations.policy import OPERATIONS, register_grant
 from psycopg.types.range import Range
 u = User.objects.create_user('collector', password={p.password!r})
 u.user_permissions.set(Permission.objects.filter(content_type__app_label='observations', codename__in=[
-    'run_collection','manage_collection','review_observation','manage_grants']))
+    'run_collection','manage_collection','review_observation']))
 reader = User.objects.create_user('collection_reader', password={p.password!r})
 archivist = User.objects.create_user('collection_archivist', password={p.password!r})
 archivist.user_permissions.set(Permission.objects.filter(codename__in=['import_history','run_fixture']))
 limits = {LIMITS!r} | dict(max_requests=200, min_interval_seconds=0)
 s = Source.objects.create(namespace='s03.fixture', publisher='Synthetic S03', collection_limits=limits)
 for shape in 'LCST':
-    product = Product.objects.create(source=s, code=shape, family='F', shape=shape, level='station' if shape=='S' else 'city',
+    Product.objects.create(source=s, code=shape, family='F', shape=shape, level='station' if shape=='S' else 'city',
         synthetic=True, contract_version='s03.f.v1', source_timezone='UTC')
-    for op in ('acquire_online','process_local','retain_normalized','display','review'):
-        register_grant(u.pk, product.pk, operation=op, audience=OPERATIONS[op], geography='*',
-            fields=['*'], data_from=date.min, data_until=date.max, terms='Synthetic F', terms_version='1',
-            **(dict(collection_limits=limits) if op=='acquire_online' else {{}}))
 period = Range(datetime(2000,1,1,tzinfo=UTC), None)
 for pos in range(1, 201):
     code = f'{{pos:03d}}'

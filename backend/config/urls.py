@@ -42,8 +42,6 @@ urlpatterns = [
     path("api/v1/admin/history-imports/", observation_views.history_imports),
     path("api/v1/", include("collection.s07_urls")),
     path("api/v1/", include("observations.quality_urls")),
-    path("api/v1/", include("observations.disposition_control")),
-    path("api/v1/", include("observations.backup_urls")),
     path("api/v1/", include("observations.discovery")),
     path("api/v1/", include("observations.s04_national")),
     path(

@@ -41,7 +41,7 @@ def deployment(p):
         "V01", "ready HTTP", Client(p.base).call("/health/ready/"), (200, {"web": "ok", "pg": "ok"})
     )
     migrations = p.compose("exec", "-T", "web", "python", "backend/manage.py", "showmigrations")
-    assert "[ ]" not in migrations and "[X] 0002_local_grants" in migrations
+    assert "[ ]" not in migrations and "[X] 0003_retire_fixture_grant" in migrations
     p.record("V01", "showmigrations", migrations)
     repeated = p.compose("exec", "-T", "web", "python", "backend/manage.py", "migrate", "--noinput")
     assert "No migrations to apply" in repeated
@@ -59,11 +59,9 @@ def deployment(p):
     p.equal("V01", "fresh runs/observations/queued", p.snapshot(), [0, 0, 0])
     p.equal(
         "V01",
-        "independent installed F grants",
-        p.sql(
-            "SELECT string_agg(operation, ',' ORDER BY operation) FROM samples_fixturegrant WHERE enabled"
-        ),
-        "display,process_local,retain",
+        "no F approvals seeded into preserved table",
+        p.sql("SELECT count(*) FROM samples_fixturegrant"),
+        "0",
     )
     p.equal(
         "V01",
@@ -81,7 +79,48 @@ def deployment(p):
     )
 
 
-def quality(p):
+def legacy_upgrade(p):
+    # Separate database on the already claimed test cluster; no legacy application starts.
+    p.sql("CREATE DATABASE s01_legacy OWNER s01_app")
+    manage = ("exec", "-T", "-e", "POSTGRES_DB=s01_legacy", "web", "python", "backend/manage.py")
+    dump = """
+from django.db import connection
+with connection.cursor() as cursor:
+    for table in ('auth_user', 'samples_fixturegrant', 'samples_fixturerun', 'samples_fixtureobservation'):
+        cursor.execute(f'SELECT id, md5(to_jsonb(t)::text) FROM {table} t ORDER BY id')
+        print(table, cursor.fetchall())
+"""
+    legacy = """
+from dataclasses import asdict
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
+from django.db.migrations.loader import MigrationLoader
+from django.utils import timezone
+from samples.normalization import KEY, load_fixture, normalize
+
+executor = MigrationExecutor(connection)
+executor.loader = MigrationLoader(connection, replace_migrations=False)
+apps = executor.migrate([('samples', '0002_local_grants'), ('auth', '0012_alter_user_first_name_max_length')]).apps
+user = apps.get_model('auth', 'User').objects.create(username='legacy-operator')
+obs = apps.get_model('samples', 'FixtureObservation').objects.create(
+    **asdict(normalize(load_fixture())), fetched_at=timezone.now(),
+)
+apps.get_model('samples', 'FixtureRun').objects.create(
+    actor=user, observation=obs, fixture_key=KEY, reason='local_verification', state='succeeded',
+)
+assert apps.get_model('samples', 'FixtureGrant').objects.count() == 3
+"""
+    shell = (*manage, "shell", "--verbosity", "0")
+    try:
+        before = p.compose(*shell, stdin=legacy + dump)
+        p.compose(*manage, "migrate", "--noinput", timeout=120)
+        after = p.compose(*shell, stdin=dump)
+        p.equal("V10", "legacy users, approval rows and F lineage after upgrade", after, before)
+    finally:
+        p.sql("DROP DATABASE s01_legacy")
+
+
+def quality(p, fixture_only=False):
     # Only this disposable test login can create pytest's separate test_s01 database.
     p.sql(f"CREATE ROLE s01_pytest LOGIN CREATEDB PASSWORD '{p.test_password}'")
     versions = p.compose(
@@ -95,14 +134,32 @@ def quality(p):
     p.record(
         "V11", "locked tool versions", [p.compose("exec", "-T", "web", "uv", "--version"), versions]
     )
+    paths = (
+        [
+            "backend/samples",
+            "scripts/s01_runtime.py",
+            "scripts/verify_s01.py",
+            "tests/test_normalization.py",
+            "tests/test_persistence.py",
+        ]
+        if fixture_only
+        else ["."]
+    )
     commands = [
         ["uv", "lock", "--check"],
-        ["ruff", "check", "."],
-        ["ruff", "format", "--check", "."],
+        ["ruff", "check", *paths],
+        ["ruff", "format", "--check", *paths],
         ["mypy"],
         ["python", "backend/manage.py", "check"],
-        ["python", "backend/manage.py", "makemigrations", "--check", "--dry-run"],
-        ["pytest", "-v"],
+        [
+            "python",
+            "backend/manage.py",
+            "makemigrations",
+            "--check",
+            "--dry-run",
+            *(["samples"] if fixture_only else []),
+        ],
+        ["pytest", "-v", *(paths[-2:] if fixture_only else [])],
     ]
     try:
         for cmd in commands:
@@ -267,14 +324,6 @@ def empty_cases(p, reader, operator, staff):
         ("operator wrong CSRF", operator, "A" * 32, "csrf_failed"),
     ]:
         no_side_effect(p, "V04", label, client, FIXTURE_POST, 403, code, token)
-    for op in ("process_local", "retain"):
-        p.grant(op, False)
-        try:
-            no_side_effect(
-                p, "V09", "submit without " + op, operator, FIXTURE_POST, 403, "use_denied"
-            )
-        finally:
-            p.grant(op, True)
     for label, payload in [
         ("URL field", FIXTURE_POST | {"url": "http://example.invalid"}),
         ("valid JSON padded to 16385 bytes", json.dumps(FIXTURE_POST).encode().ljust(16385)),
@@ -283,15 +332,15 @@ def empty_cases(p, reader, operator, staff):
         no_side_effect(p, "V09", label, operator, payload, 400, "invalid_request")
     for condition, reason in [
         ("role", "permission_denied"),
-        ("process_local", "process_local_denied"),
-        ("retain", "retain_denied"),
+        ("inactive", "permission_denied"),
+        ("stored fixture key", "invalid_fixture_key"),
     ]:
         before = p.snapshot()
         assert before[1:] == [0, 0]
         run_id = http_case(
             p,
             "V08",
-            condition + " accepted before revocation",
+            condition + " accepted before state change",
             operator.call(RUNS, FIXTURE_POST),
             202,
         )["run_id"]
@@ -300,8 +349,14 @@ def empty_cases(p, reader, operator, staff):
             p.shell(
                 "from django.contrib.auth.models import User; User.objects.get(username='operator').user_permissions.clear()"
             )
+        elif condition == "inactive":
+            p.sql("UPDATE auth_user SET is_active=false WHERE username='operator'")
+            http_case(p, "V08", "inactive session", operator.call(OBS), 403, "not_authenticated")
+            http_case(p, "V08", "second user still authenticated", reader.call(OBS), 200)
         else:
-            p.grant(condition, False)
+            p.sql(
+                f"UPDATE samples_fixturerun SET fixture_key='other' WHERE id='{uuid.UUID(run_id)}'"
+            )
         p.compose("start", "worker")
         try:
             row = p.done(run_id, "rejected")
@@ -319,8 +374,9 @@ def empty_cases(p, reader, operator, staff):
                 p.shell(
                     "from django.contrib.auth.models import User,Permission; User.objects.get(username='operator').user_permissions.add(Permission.objects.get(content_type__app_label='samples',codename='run_fixture'))"
                 )
-            else:
-                p.grant(condition, True)
+            elif condition == "inactive":
+                p.sql("UPDATE auth_user SET is_active=true WHERE username='operator'")
+                operator.login("operator", p.password)
 
 
 def worker_failure(p, operator):
@@ -675,18 +731,14 @@ def read_denials(p, reader, operator):
                 403,
                 "use_denied",
             )
-    p.grant("display", False)
-    try:
-        for role, client in [("USER", reader), ("operator", operator), ("superuser", privileged)]:
-            http_case(p, "V09", role + " display revoked", client.call(OBS), 403, "use_denied")
-        p.equal(
-            "V09",
-            "retain still permits existing row",
-            p.sql("SELECT count(*) FROM samples_fixtureobservation"),
-            "1",
+    p.equal(
+        "V09", "F approvals remain absent", p.sql("SELECT count(*) FROM samples_fixturegrant"), "0"
+    )
+    for role, client in [("USER", reader), ("operator", operator), ("superuser", privileged)]:
+        body = http_case(
+            p, "V09", role + " reads fixed F without approval rows", client.call(OBS), 200
         )
-    finally:
-        p.grant("display", True)
+        p.equal("V09", role + " gets only the fixed F row", body["count"], 1)
     cfg = json.loads(p.compose("config", "--format", "json"))  # Do not persist secrets.
     for svc in ("worker", "beat", "db", "redis"):
         spec = cfg["services"][svc]
@@ -699,10 +751,14 @@ def read_denials(p, reader, operator):
     p.equal("V09", "internal backend network", cfg["networks"]["backend"]["internal"], True)
     p.equal("V09", "HTTP loopback bind", cfg["services"]["web"]["ports"][0]["host_ip"], "127.0.0.1")
     tasks = p.sql(
-        "SELECT task FROM django_celery_beat_periodictask WHERE enabled ORDER BY task"
+        "SELECT name, task FROM django_celery_beat_periodictask WHERE enabled ORDER BY name"
     ).splitlines()
     p.record("V09", "enabled periodic tasks", tasks)
-    assert set(tasks) <= {"celery.backend_cleanup"}
+    assert set(tasks) <= {
+        "celery.backend_cleanup|celery.backend_cleanup",
+        "s05.expired-private-metadata|observations.expire_research",
+        "v4.expired-import-stages|observations.expire_stages",
+    }
     p.equal(
         "V09",
         "restricted admin has no generic account add/change/delete/history routes",
@@ -783,7 +839,7 @@ def rate_limits(p, operator):
     p.equal("V04", "one F after rate-limit exercise", p.snapshot()[1:], [1, 0])
 
 
-def run_checks(p):
+def run_checks(p, fixture_only=False):
     p.claim()
     p.record(
         "V01",
@@ -800,7 +856,8 @@ def run_checks(p):
     )
     print("RUN", p.name, flush=True)
     deployment(p)
-    quality(p)
+    legacy_upgrade(p)
+    quality(p, fixture_only)
     reader, operator, staff = sessions(p)
     empty_cases(p, reader, operator, staff)
     worker_failure(p, operator)
@@ -814,11 +871,11 @@ def run_checks(p):
     rate_limits(p, operator)
 
 
-def verify():
+def verify(fixture_only=False):
     p = Project()
     try:
         try:
-            run_checks(p)
+            run_checks(p, fixture_only)
         finally:
             p.cleanup()
     except BaseException as exc:
@@ -831,7 +888,11 @@ def verify():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, choices=(1, 2), default=2)
+    parser.add_argument(
+        "--fixture-only", action="store_true", help="Limit static and pytest scope to S01"
+    )
     if not __debug__:
         sys.exit("Assertions must be enabled")
-    for _ in range(parser.parse_args().rounds):
-        verify()
+    args = parser.parse_args()
+    for _ in range(args.rounds):
+        verify(args.fixture_only)

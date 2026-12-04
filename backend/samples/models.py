@@ -5,26 +5,6 @@ from django.db import models
 from django.utils import timezone
 
 
-class FixtureGrant(models.Model):
-    product = models.CharField(max_length=8)
-    source = models.CharField(max_length=64)
-    audience = models.CharField(max_length=40)
-    geography = models.CharField(max_length=40)
-    operation = models.CharField(max_length=20)
-    basis = models.CharField(max_length=160)
-    enabled = models.BooleanField(default=True)
-    valid_from = models.DateTimeField()
-    valid_until = models.DateTimeField(null=True)
-
-    class Meta:
-        constraints = [
-            models.UniqueConstraint(
-                fields=["product", "source", "audience", "geography", "operation"],
-                name="fixture_grant_scope",
-            ),
-        ]
-
-
 class FixtureObservation(models.Model):
     fixture_key = models.CharField(max_length=32, unique=True)
     fixture_version = models.CharField(max_length=16)

@@ -8,24 +8,24 @@ from zoneinfo import ZoneInfo
 from accounts.research_session import request_transaction
 from django.db.models import Avg, Count, Exists, F, OuterRef, Q, Subquery
 from observations.catalog import resolve
+from observations.cnemc_sources import PROFILES
 from observations.models import (
     CityIdentifier,
     Product,
     Receipt,
     Source,
     StationIdentifier,
-    UseGrant,
 )
 from observations.normalization import INDICATORS
-from observations.policy import Denied, Scope, actor, applicable
+from observations.policy import Denied, actor
 from observations.quality_governance import product_lock
 from observations.queries import pk
 from observations.s04_http import decode_cursor, encode_cursor, instant, page_size, params
 
 from . import control
-from .admission import LEDGER
-from .models import Job, Run, RunItem, WorkWindow
-from .queries import tally, window_permission
+from .admission import is_fixture_product, is_fixture_profile
+from .models import Job, RunItem, WorkWindow
+from .queries import ledger_runs, tally, uses_publication_ledger, window_attempts, window_permission
 
 TERMINAL = frozenset({"finished", "failed", "paused", "expired", "coalesced"})
 BASE_KEYS = {"product", "scope", "page_size", "cursor"}
@@ -121,14 +121,14 @@ def projection_page(route, request, values, query, project):
     }
 
 
-def review_window(window, job, grants, now, values):
+def review_window(window, job, values):
     # The numeric job filter must denote a job represented by this business window.
     if window.disposed or job is None:
         raise Denied()
     code, indicator = values.get("object_code"), values.get("indicator")
     if indicator is not None and indicator not in INDICATORS[window.product.shape]:
         raise Denied()
-    authorization = window_permission(window, job, grants, now, code, indicator, match_object=True)
+    authorization = window_permission(window, job, code, indicator, match_object=True)
     _, allowed_cells, allowed_indicators = authorization
     if (
         indicator is not None
@@ -170,21 +170,17 @@ def review_window(window, job, grants, now, values):
 
 def window_candidates(product, values, window_days):
     windows = WorkWindow.objects.filter(product=product, disposed=False)
+    attempts = ledger_runs(product).filter(window_id=OuterRef("pk"))
+    windows = windows.filter(Exists(attempts))
     if window_days:
         zone = ZoneInfo(product.source_timezone)
         start, end = (datetime.combine(day, time.min, zone) for day in window_days)
         # The local day containing the end-exclusive window's last instant owns it.
         windows = windows.filter(target_end__gt=start, target_end__lte=end)
     if "job" in values:
-        windows = windows.filter(
-            Exists(Run.objects.filter(window_id=OuterRef("pk"), job_id=pk(values["job"])))
-        )
+        windows = windows.filter(Exists(attempts.filter(job_id=pk(values["job"]))))
     return windows.annotate(
-        first_job=Subquery(
-            Run.objects.filter(window_id=OuterRef("pk"))
-            .order_by("created_at", "pk")
-            .values("job_id")[:1]
-        )
+        first_job=Subquery(attempts.order_by("created_at", "pk").values("job_id")[:1])
     )
 
 
@@ -195,10 +191,13 @@ def selects_product(values):
     return product
 
 
-def grant_rows(product):
-    return list(
-        product.usegrant_set.filter(revoked_at=None, operation__in=("review", "retain_normalized"))
+def management_products():
+    """List candidates before locking. Row-level reviews still check the actual evidence."""
+    fixture = Q(
+        source__namespace="s03.fixture", synthetic=True, family="F", contract_version="s03.f.v1"
     )
+    current = Q(source_reference__isnull=False, code__in=("city-list-hour", *PROFILES))
+    return current | fixture
 
 
 def locked_job_products(values):
@@ -206,21 +205,8 @@ def locked_job_products(values):
     if "product" in values:
         products = products.filter(pk=pk(values["product"]))
     products = products.filter(
-        Exists(Job.objects.filter(product_id=OuterRef("pk"), disposed=False)),
-        Exists(
-            UseGrant.objects.filter(
-                product_id=OuterRef("pk"), operation="review", effect="allow", revoked_at=None
-            )
-        ),
-        Exists(
-            UseGrant.objects.filter(
-                product_id=OuterRef("pk"),
-                operation="retain_normalized",
-                effect="allow",
-                revoked_at=None,
-            )
-        ),
-    )
+        Exists(Job.objects.filter(product_id=OuterRef("pk"), disposed=False))
+    ).filter(management_products())
     ids = list(products.order_by("pk").values_list("pk", "source_id"))
     # This is the same source/product/principal lock sequence as collection control.
     list(Source.objects.select_for_update().filter(pk__in={s for _, s in ids}).order_by("pk"))
@@ -292,8 +278,7 @@ def list_activity(request, kind):
             auth.finish(())
             return result
         auth = control.lock_principals(request)
-        user = principal(request.user.pk)
-        grants = grant_rows(product)
+        principal(request.user.pk)
         windows = window_candidates(product, values, span)
         if window_id is not None:
             windows = windows.filter(pk=window_id)
@@ -308,26 +293,21 @@ def list_activity(request, kind):
             window.product = product
             job = jobs.get(run.job_id if run else selected_job_id or window.first_job)
             try:
-                authorization = review_window(window, job, grants, auth.now, values)
+                authorization = review_window(window, job, values)
             except Denied as error:
                 if error.code == "invalid_request":
                     raise
                 return None
             full = authorization[0]
-            if run and (not full or run.request_state == "disposed"):
-                return None
             checked[(window.pk, job.pk)] = (window, job, authorization)
             query = scope_args(product)
             links = {"quality_issues": link("quality-issues", **query, window=window.pk)}
-            if user.has_perm("observations.manage_grants"):
-                links["disposition"] = link(f"disposition-products/{product.pk}")
             if not run:
                 links["detail"] = link(
                     f"collection-windows/{window.pk}",
                     **{key: values[key] for key in ("object_code", "indicator") if key in values},
                 )
-                if full:
-                    links["runs"] = link("collection-runs", **query, window=window.pk)
+                links["runs"] = link("collection-runs", **query, window=window.pk)
                 return {
                     "id": window.pk,
                     "product": product.pk,
@@ -349,20 +329,24 @@ def list_activity(request, kind):
                 "created_at": run.created_at,
                 "status": run.status,
                 "dispatch": run.dispatch,
-                "result": run.result,
+                "result": run.result if full else None,
                 "links": links,
             }
 
         if kind == "runs":
-            rows = Run.objects.filter(window_id__in=windows.values("pk")).select_related("window")
+            rows = (
+                ledger_runs(product)
+                .filter(window_id__in=windows.values("pk"))
+                .select_related("window")
+            )
             if selected_job_id is not None:
                 rows = rows.filter(job_id=selected_job_id)
         else:
             rows = windows
         result = projection_page(route, request, values, rows, project)
-        now = auth.finish(())
+        auth.finish(())
         for window, job, before in checked.values():
-            if before != review_window(window, job, grants, now, values):
+            if before != review_window(window, job, values):
                 raise Denied()
         return result
 
@@ -381,10 +365,8 @@ def ratio(num, den):
     return {"numerator": num, "denominator": den, "ratio": num / den if den else None}
 
 
-def terminal_attempts(window_ids, job_id):
-    rows = Run.objects.filter(window_id__in=window_ids, status__in=TERMINAL).exclude(
-        request_state="disposed"
-    )
+def terminal_attempts(product, window_ids, job_id):
+    rows = ledger_runs(product).filter(window_id__in=window_ids, status__in=TERMINAL)
     if job_id is not None:
         rows = rows.filter(job_id=job_id)
     queue_valid = Q(started_at__gte=F("created_at"))
@@ -419,7 +401,7 @@ def terminal_attempts(window_ids, job_id):
     }
 
 
-def bucket(day, windows, job_id):
+def bucket(product, day, windows, job_id):
     totals = Counter()
     states = Counter()
     full_windows = []
@@ -453,7 +435,7 @@ def bucket(day, windows, job_id):
         ),
         # The collection ledger records fetch time. It does not record trusted publication time.
         "source_publication_delay": None,
-        **terminal_attempts(full_windows, job_id),
+        **terminal_attempts(product, full_windows, job_id),
     }
 
 
@@ -489,7 +471,19 @@ def day_identities(product, day, code, job):
     return rows.values_list("code", city + "__geography").distinct().iterator(chunk_size=100)
 
 
-def permitted_empty_day(product, values, day, grants, now, job=None):
+def permitted_empty_day(product, values, day, job=None):
+    fixture = is_fixture_product(product)
+    if product.national_publication:
+        from observations.national_source import publication_sources
+
+        if not publication_sources(product.source).filter(pk=product.source_reference_id).exists():
+            return False
+    elif not (fixture or product.current_publication):
+        return False
+    if job is not None and (
+        job.disposed or job.validation_grant_id or fixture and not is_fixture_profile(job)
+    ):
+        return False
     code, indicator = values.get("object_code"), values.get("indicator")
     fields = INDICATORS[product.shape]
     if indicator is not None:
@@ -497,32 +491,20 @@ def permitted_empty_day(product, values, day, grants, now, job=None):
             return False
         fields = (indicator,)
 
-    def readable(geography, object_code, field):
-        span = Scope(geography, object_code, field, day, day + DAY)
-        try:
-            for operation in ("review", "retain_normalized"):
-                applicable(product, operation, span, LEDGER, now, grants)
-        except Denied:
-            return False
-        return True
-
-    if job is None and code is None and readable("*", "*", indicator or "*"):
+    if job is None and code is None:
         return True
     objects = (
         job.selection.get("objects") if job and job.selection.get("mode") == "include" else None
     )
-    for object_code, geography in day_identities(product, day, code, job):
-        for field in fields:
-            if objects is not None and field not in objects.get(object_code, ()):
-                continue
-            if readable(geography, object_code, field):
-                return True
+    for object_code, _ in day_identities(product, day, code, job):
+        if objects is None or any(field in objects.get(object_code, ()) for field in fields):
+            return True
     return False
 
 
-def permitted_days(product, values, start, end, grants, now):
+def permitted_days(product, values, start, end):
     return any(
-        permitted_empty_day(product, values, start + offset * DAY, grants, now)
+        permitted_empty_day(product, values, start + offset * DAY)
         for offset in range((end - start).days)
     )
 
@@ -535,7 +517,6 @@ def trends(request):
         product = selects_product(values)
         auth = control.lock_principals(request)
         principal(request.user.pk, diagnose=True)
-        grants = grant_rows(product)
         zone = ZoneInfo(product.source_timezone)
         candidates = window_candidates(product, values, (start, end)).order_by("pk")
         jobs = {row.pk: row for row in Job.objects.filter(product=product).select_related("city")}
@@ -551,7 +532,7 @@ def trends(request):
             window.product = product
             job = selected_job or jobs.get(window.first_job)
             try:
-                authorization = review_window(window, job, grants, auth.now, values)
+                authorization = review_window(window, job, values)
             except Denied as error:
                 if error.code == "invalid_request":
                     raise
@@ -568,16 +549,25 @@ def trends(request):
                 full=False,
                 indicators=indicators,
             )
-            items = RunItem.objects.filter(window=window, accepted=True)
+            items = RunItem.objects.filter(
+                window=window, accepted=True, run__in=window_attempts(window)[0]
+            )
             if supported_code:
                 items = items.filter(object_code=supported_code)
             if indicator:
                 items = items.filter(indicator=indicator)
             if allowed is not None:
                 items = items.filter(item_key__in=allowed)
-            first = Receipt.objects.filter(
-                collection_item_id__in=items.values("pk"), outcome="first"
-            ).exists()
+            first_receipts = Receipt.objects.filter(
+                collection_item_id__in=items.values("pk"),
+                outcome="first",
+                batch_id=F("collection_item__run__batch_id"),
+            )
+            if uses_publication_ledger(product):
+                from observations.projection import publication_receipts
+
+                first_receipts = first_receipts.filter(pk__in=publication_receipts(product))
+            first = first_receipts.exists()
             day = (window.target_end - timedelta(microseconds=1)).astimezone(zone).date()
             buckets[day].append((window.pk, window.result if full else None, coverage, first))
         # An authorized window proves access to its projection. An empty day needs
@@ -586,24 +576,22 @@ def trends(request):
         empty_days = [
             day
             for day in dates
-            if day not in buckets
-            and permitted_empty_day(product, values, day, grants, auth.now, selected_job)
+            if day not in buckets and permitted_empty_day(product, values, day, selected_job)
         ]
         visible_days = buckets.keys() | set(empty_days)
         if not visible_days:
             raise Denied()
         job_id = selected_job.pk if selected_job else None
         rendered = [
-            bucket(day, buckets.get(day, ()), job_id) for day in dates if day in visible_days
+            bucket(product, day, buckets.get(day, ()), job_id)
+            for day in dates
+            if day in visible_days
         ]
         now = auth.finish(())
         for window, job, before in checked:
-            if before != review_window(window, job, grants, now, values):
+            if before != review_window(window, job, values):
                 raise Denied()
-        if any(
-            not permitted_empty_day(product, values, day, grants, now, selected_job)
-            for day in empty_days
-        ):
+        if any(not permitted_empty_day(product, values, day, selected_job) for day in empty_days):
             raise Denied()
         return {
             "product": product.pk,

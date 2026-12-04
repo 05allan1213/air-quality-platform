@@ -5,36 +5,29 @@ from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from django.db import transaction
+from django.db.models import F, Q
 from django.utils.crypto import salted_hmac
 from samples.normalization import Rejected, parse_time
 
 from .catalog import catalog_change_span
+from .dataset_reads import directory_rows, is_authored_fixture, receipt_credit, uses_batch_source
 from .models import (
-    Batch,
     Change,
-    City,
     CityIdentifier,
     QualityIssue,
-    Receipt,
     SiteEpoch,
     StationIdentifier,
 )
 from .normalization import DAY, WINDOWS, valid_selector
 from .policy import (
-    RAW,
-    REQUIRED,
     Denied,
-    Scope,
     actor,
-    applicable,
-    batch_issue_fields,
-    clock,
     locked_product,
 )
-from .projection import metadata, originals
-from .quality_events import check_detail, collection_issue
+from .projection import evidence_receipts, metadata, observation_receipts, unique_contributions
 from .revisions import key_scope, tables
-from .selection import grant_bins, read_basis
+
+BEIJING_BATCH_HOUR = datetime(2026, 11, 22, 9, tzinfo=UTC)
 
 
 def params_once(params):
@@ -94,39 +87,87 @@ def project_revision(r):
     )
 
 
-def dimensions(product, entity_id, stamp, start=None, end=None):
+def historical_beijing_receipt(product, key):
+    """The documented 2026-11-22 batch permits only an authenticated exact read."""
+    hour = BEIJING_BATCH_HOUR
+    if (
+        (product.source.namespace, product.code, product.shape, product.synthetic)
+        != ("cnemc", "city-live-hour", "C", False)
+        or key.object_code != "110000"
+        or key.observed_at_utc != hour
+        or key.window_definition != "hourly_label_unspecified"
+        or key.report_kind != "hourly"
+    ):
+        return None
+    origin = Q(
+        batch__source_reference__isnull=True,
+        batch__redacted=False,
+        batch__fetched_at=F("batch__collection_run__fetched_at"),
+        batch__collection_run__id="4592102d-dcf2-4fe0-b8a6-1399c154c2d9",
+        batch__collection_run__endpoint="A03",
+        batch__collection_run__source_reference__isnull=True,
+        batch__collection_run__job__product=product,
+        batch__collection_run__job__city_id=key.city_id,
+        batch__collection_run__window__product=product,
+        batch__collection_run__window__target_start=hour,
+        batch__collection_run__window__target_end=hour + timedelta(hours=1),
+        batch__collection_run__window__disposed=False,
+        batch__collection_run__status="finished",
+        batch__collection_run__request_state="responded",
+        batch__collection_run__fetched_at=datetime(2026, 11, 22, 9, 30, 19, 647191, UTC),
+        collection_item__run_id=F("batch__collection_run__id"),
+        collection_item__window_id=F("batch__collection_run__window_id"),
+        collection_item__status="accepted",
+        collection_item__object_code=key.object_code,
+        collection_item__observed_at=hour,
+        collection_item__indicator=key.indicator,
+        city_revision__kind="initial",
+        city_revision__revision_no=1,
+        city_revision__raw_value__isnull=True,
+        city_revision__raw_unit__isnull=True,
+    )
+    return (
+        unique_contributions(product, origin)
+        .filter(
+            outcome="first",
+            city_revision__key=key,
+            city_revision__is_current=True,
+            city_revision__candidate=False,
+        )
+        .select_related("city_revision", "batch")
+        .first()
+    )
+
+
+def exact_codes(product, entity_id, stamp, start=None, end=None):
+    """Use a documented directory edition for the whole reporting window."""
     period_filters = {"active_period__contains": stamp}
     if start is not None and end is not None:
         from psycopg.types.range import Range
 
         period_filters["active_period__contains"] = Range(start, end, "[)")
     if product.level == "station":
-        epoch = (
-            SiteEpoch.objects.select_related("city")
-            .filter(
-                pk=entity_id,
-                station__source=product.source,
-                city__source=product.source,
-                **period_filters,
-            )
-            .first()
+        epochs = SiteEpoch.objects.filter(
+            pk=entity_id,
+            station__source=product.source,
+            city__source=product.source,
+            **period_filters,
         )
-        if not epoch:
-            raise Denied()
         codes = StationIdentifier.objects.filter(
             source=product.source,
-            station_id=epoch.station_id,
+            station_id__in=directory_rows(product, epochs, station=True).values("station_id"),
             kind="code",
             **period_filters,
         )
-        return epoch.city.geography, tuple(codes.order_by("pk").values_list("code", flat=True))
-    city = City.objects.filter(pk=entity_id, source=product.source).first()
-    if city is None:
-        raise Denied()
+        return directory_rows(product, codes, station=True).values("code")
     codes = CityIdentifier.objects.filter(
-        source=product.source, city=city, kind="code", **period_filters
+        source=product.source,
+        city_id=entity_id,
+        city__source=product.source,
+        kind="code",
+        **period_filters,
     )
-    return city.geography, tuple(codes.order_by("pk").values_list("code", flat=True))
+    return directory_rows(product, codes).values("code")
 
 
 @transaction.atomic
@@ -185,53 +226,80 @@ def read_current(actor_id, params, purpose="display"):
             )
     except (ValueError, OverflowError, Rejected):
         raise Denied("invalid_request") from None
-    geo, codes = dimensions(product, ident, directory_at, start, end)
-    grants = grant_bins({product.pk})[product.pk]
-    extra_checks = []
-
-    def permissions(code, now):
-        scope = Scope(geo, code, ind, day, next_day)
-        return read_basis(product, scope, (), now, grants, purpose=purpose)
-
-    permitted = {}
-    now = clock()
-    for code in codes:
-        try:
-            permitted[code] = permissions(code, now)
-        except Denied:
-            continue
-    if not permitted:
+    if not uses_batch_source(product):
         raise Denied()
-    key = obs.objects.filter(
+    codes = exact_codes(product, ident, directory_at, start, end)
+    keys = obs.objects.filter(
         product=product,
         **{entity + "_id": ident},
-        object_code__in=permitted,
         source_local_date=day,
         indicator=ind,
         report_kind=params["report_kind"],
         window_definition=window,
         standard_series=params["standard_series"],
         **condition,
-    ).first()
+    )
+    legacy_directory = False
+    if not codes.exists():
+        # This one old directory predates source editions. It can identify a key,
+        # never qualify an ordinary receipt or expose it through another reader.
+        if not (
+            product.source.namespace == "cnemc"
+            and product.code == "city-live-hour"
+            and product.shape == "C"
+            and product.level == "city"
+            and not product.synthetic
+            and stamp == BEIJING_BATCH_HOUR
+            and CityIdentifier.objects.filter(
+                source=product.source,
+                city_id=ident,
+                city__source=product.source,
+                code="110000",
+                kind="code",
+                source_reference=None,
+                active_period__contains=directory_at,
+            ).exists()
+        ):
+            raise Denied()
+        legacy_directory = True
+        key = keys.filter(object_code="110000").first()
+    else:
+        key = keys.filter(object_code__in=codes).first()
     results = []
     reason = "no_observation_at_time"
+    credit = product.attribution
+    receipt = None
+    historical_exact = False
+    if key:
+        revision_fk = tables(product.level)[4]
+        if not legacy_directory:
+            receipt = (
+                observation_receipts(product)
+                .filter(
+                    **{
+                        revision_fk + "__key": key,
+                        revision_fk + "__is_current": True,
+                        revision_fk + "__candidate": False,
+                    }
+                )
+                .select_related(revision_fk, "batch__source_reference")
+                .first()
+            )
+        if receipt is None:
+            if purpose == "display":
+                receipt = historical_beijing_receipt(product, key)
+                historical_exact = receipt is not None
+        if receipt is None:
+            key = None
+        elif not historical_exact:
+            credit = receipt_credit(product, receipt)
     if key and not key.retired:
-        current = key.revisions.filter(is_current=True, candidate=False).first()
+        current = getattr(receipt, revision_fk)
         if key.disputed:
             reason = "unresolved_dispute"
         elif current and current.quality == "valid" and current.value is not None:
-            scope = Scope(geo, key.object_code, ind, day, next_day)
-
-            def allowed(field):
-                try:
-                    read_basis(product, scope, (field,), now, grants, purpose=purpose)
-                except Denied:
-                    return False
-                extra_checks.append(field)
-                return True
-
-            receipt = originals(product, [current]).get(current.pk)
-            fields = metadata(current, receipt, allowed)
+            permitted_metadata = (lambda _: False) if historical_exact else None
+            fields = metadata(current, receipt, permitted_metadata)
             projected = project_revision(current)
             projected = {
                 k: projected[k]
@@ -260,63 +328,124 @@ def read_current(actor_id, params, purpose="display"):
                     local_report_date=key.local_report_date,
                     standard_series=key.standard_series,
                     window_definition=window,
-                    attribution=product.attribution,
+                    attribution=credit,
                 )
             )
             reason = None
         elif current:
             reason = current.quality
-    end_clock = clock()
-    for code in permitted:
-        permitted[code] = permissions(code, end_clock)
-    basis = permitted[key.object_code] if key else next(iter(permitted.values()))
     if results:
-        fields = [product.attribution]
-        for field in (None, *sorted(extra_checks)):
-            wanted = (field,) if field else REQUIRED
-            permitted_field = (
-                read_basis(product, scope, wanted, end_clock, grants, purpose=purpose)
-                if field
-                else basis
-            )
-            retained = applicable(product, "retain_normalized", scope, wanted, end_clock, grants)
-            fields.append((field, permitted_field.ids, permitted_field.attributions, retained.ids))
-        results[0]["input_version"] = exact_version(actor_id, purpose, key, current, fields)
+        lineage = [receipt.pk, receipt.batch.source_reference_id, credit]
+        if receipt.outcome == "local_mapping_fix":
+            lineage.append(receipt.collection_metadata["derived_from_receipt"])
+        results[0]["input_version"] = exact_version(actor_id, purpose, key, current, lineage)
+    if (
+        receipt
+        and not historical_exact
+        and (
+            not observation_receipts(product).filter(pk=receipt.pk).exists()
+            or not codes.filter(code=key.object_code).exists()
+        )
+    ):
+        raise Denied()
     actor(actor_id, "review_observation" if purpose == "analyze" else None)
     return dict(
         count=len(results),
         results=results,
         reason=reason,
-        attribution=product.attribution,
-        rights_attributions=basis.attributions,
+        attribution=credit,
+        rights_attributions=[credit] if receipt else [],
         synthetic=product.synthetic,
     )
 
 
-def review_scope(product, key, grants, *, raw=False):
-    scope = key_scope(key)
-    now = clock()
-    for operation in ("retain_normalized", "review"):
-        applicable(product, operation, scope, RAW if raw else REQUIRED, now, grants)
-
-
-def details(r, raw, optional):
-    row = dict(
-        **project_revision(r),
-        current=r.is_current,
-        candidate=r.candidate,
-        kind=r.kind,
-        source_token=r.source_token,
-        rule=r.rule_version,
-        reason=r.reason,
-        actor_id=r.actor_id,
+def sourced_evidence(product, params, after):
+    """Review verified source or mapping evidence and its normalized revision."""
+    _, _, _, key_field, revision_field = tables(product.level)
+    receipts = evidence_receipts(product).select_related(
+        revision_field + "__key", "batch__source_reference"
     )
-    if raw:
-        row.update(raw_value=r.raw_value, raw_unit=r.raw_unit)
-    for field in ("source_time", "source_description"):
-        if field not in optional:
-            row.pop(field, None)
-    return row
+    by_batch = set(params) == {"batch"}
+    if by_batch:
+        receipts = receipts.filter(batch_id=pk(params["batch"]))
+        order = "pk"
+    elif set(params) == {key_field}:
+        receipts = receipts.filter(**{revision_field + "__key_id": pk(params[key_field])})
+        order = revision_field + "_id"
+    else:
+        raise Denied("invalid_request")
+    first = receipts.order_by("pk").first()
+    if first is None:
+        raise Denied()
+    fetched = list(receipts.filter(**{order + "__gt": after}).order_by(order)[:101])
+    page = fetched[:100]
+
+    def normalized(receipt):
+        rev = getattr(receipt, revision_field)
+        return {
+            "revision_id": rev.pk,
+            "revision_no": rev.revision_no,
+            "value": str(rev.value) if rev.value is not None else None,
+            "unit": rev.unit,
+            "quality": rev.quality,
+            "censor_limit": str(rev.limit_value) if rev.limit_value is not None else None,
+            "censor_direction": rev.limit_operator,
+            "current": rev.is_current,
+            "candidate": rev.candidate,
+            "kind": rev.kind,
+            "rule": rev.rule_version,
+            **metadata(rev, receipt),
+        }
+
+    # A receipt is not enough if the issue contradicts its batch, key or collection run.
+    issues = QualityIssue.objects.filter(
+        Q(batch__isnull=True) | Q(batch_id=F("receipt__batch_id")),
+        Q(**{key_field + "__isnull": True})
+        | Q(**{key_field + "_id": F(f"receipt__{revision_field}__key_id")}),
+        Q(run__isnull=True) | Q(run_id=F("receipt__batch__collection_run__id")),
+        Q(run_item__isnull=True) | Q(run_item_id=F("receipt__collection_item_id")),
+        product=product,
+        receipt__in=receipts.values("pk"),
+        **{"station_key__isnull" if product.level == "city" else "city_key__isnull": True},
+    )
+    result = {
+        "issues": list(issues.order_by("pk").values_list("code", flat=True)[:100]),
+        "attribution": receipt_credit(product, first),
+        "synthetic": product.synthetic,
+        "next_after": getattr(page[-1], order) if len(fetched) > 100 else None,
+    }
+    if by_batch:
+        result.update(
+            receipts=[
+                {
+                    "receipt_id": row.pk,
+                    "key_id": getattr(row, revision_field).key_id,
+                    "outcome": row.outcome,
+                    "revision": normalized(row),
+                }
+                for row in page
+            ],
+            fetched_at=first.batch.fetched_at,
+            profile=first.batch.profile,
+        )
+    else:
+        result.update(
+            revisions=[normalized(row) for row in page],
+            receipts=[
+                {
+                    "batch_id": row.batch_id,
+                    "outcome": row.outcome,
+                    revision_field + "_id": getattr(row, revision_field + "_id"),
+                }
+                for row in page
+            ],
+            disputed=getattr(first, revision_field).key.disputed,
+        )
+    # A study deadline can pass between SELECTs. Never release a stale page.
+    ids = {first.pk, *(row.pk for row in page)}
+    if receipts.filter(pk__in=ids).count() != len(ids):
+        raise Denied()
+    return result
 
 
 @transaction.atomic
@@ -327,149 +456,19 @@ def read_evidence(actor_id, params):
         params.pop("scope")
     product = product_space(params)
     after = pk(params.pop("after")) if "after" in params else 0
-    obs, _, _, fk, rf = tables(product.level)
-    grants = list(product.usegrant_set.filter(revoked_at__isnull=True))
-    checks = {}
-    optional_checks = set()
-    issue_scopes = set()
-    detail_scopes = set()
-    issue_fields = batch_issue_fields(product)
-
-    def permitted(key):
-        review_scope(product, key, grants)
-        try:
-            review_scope(product, key, grants, raw=True)
-            raw = True
-        except Denied:
-            raw = False
-        checks[key.pk] = (key, raw)
-        return raw
-
-    def optional(key):
-        scope = key_scope(key)
-        allowed = set()
-        for field in ("source_time", "source_description"):
-            try:
-                for op in ("retain_normalized", "review"):
-                    applicable(product, op, scope, {field}, clock(), grants)
-            except Denied:
-                continue
-            allowed.add(field)
-            optional_checks.add((scope, field))
-        return allowed
-
-    if set(params) == {fk}:
-        key = obs.objects.filter(product=product, pk=pk(params[fk])).first()
-        if key is None:
-            raise Denied()
-        raw = permitted(key)
-        revs = list(key.revisions.filter(pk__gt=after).order_by("pk")[:101])
-        rows = revs[:100]
-        issues = []
-        scope = key_scope(key)
-        for issue in QualityIssue.objects.filter(**{fk: key}).order_by("pk").iterator():
-            if collection_issue(issue):
-                try:
-                    check_detail(product, scope, clock(), grants, review=True)
-                except Denied:
-                    continue
-                detail_scopes.add(scope)
-            issues.append(issue.code)
-            if len(issues) == 100:
-                break
-        receipts = Receipt.objects.filter(**{rf + "__in": rows}).order_by("pk")
-        fields = ["batch_id", "outcome", "source_token", rf + "_id"] + (["locator"] if raw else [])
-        allowed_fields = optional(key)
-        result = dict(
-            revisions=[details(r, raw, allowed_fields) for r in rows],
-            watermark=key.watermark,
-            trusted_scheme=key.trusted_scheme,
-            disputed=key.disputed,
-            issues=issues,
-            receipts=list(receipts.values(*fields)[:100]),
-            next_after=rows[-1].pk if len(revs) > 100 else None,
-        )
-    elif set(params) == {"batch"}:
-        batch = Batch.objects.filter(product=product, pk=pk(params["batch"])).first()
-        if batch is None:
-            raise Denied()
-        rows = []
-        cursor = None
-        authorized = False
-        receipts = (
-            batch.receipts.filter(**{rf + "__isnull": False})
-            .select_related(rf + "__key")
-            .order_by("pk")
-        )
-        for receipt in receipts.iterator():
-            revision = getattr(receipt, rf)
-            try:
-                raw = permitted(revision.key)
-            except Denied:
-                continue
-            authorized = True
-            if receipt.pk <= after:
-                continue
-            if len(rows) == 100:
-                cursor = rows[-1]["receipt_id"]
-                break
-            rows.append(
-                dict(
-                    receipt_id=receipt.pk,
-                    key_id=revision.key_id,
-                    outcome=receipt.outcome,
-                    revision=details(revision, raw, optional(revision.key)),
-                    locator=receipt.locator if raw else None,
-                )
-            )
-        issues = []
-        for issue in QualityIssue.objects.filter(
-            batch=batch, station_key=None, city_key=None
-        ).order_by("pk"):
-            issue_scope = Scope.from_issue(issue.scope)
-            try:
-                for operation in ("review", "retain_normalized"):
-                    applicable(product, operation, issue_scope, issue_fields, clock(), grants)
-                if collection_issue(issue):
-                    check_detail(product, issue_scope, clock(), grants, review=True)
-                    detail_scopes.add(issue_scope)
-            except Denied:
-                continue
-            authorized = True
-            issue_scopes.add(issue_scope)
-            issues.append(issue.code)
-            if len(issues) == 100:
-                break
-        if not authorized:
-            raise Denied()
-        result = dict(
-            receipts=rows,
-            next_after=cursor,
-            issues=issues,
-            fetched_at=batch.fetched_at,
-            profile=batch.profile,
-        )
-    else:
-        raise Denied("invalid_request")
-    for detail_scope in detail_scopes:
-        check_detail(product, detail_scope, clock(), grants, review=True)
-    for issue_scope in issue_scopes:
-        for op in ("review", "retain_normalized"):
-            applicable(product, op, issue_scope, issue_fields, clock(), grants)
-    for key, raw in checks.values():
-        review_scope(product, key, grants, raw=raw)
-    for scope, field in optional_checks:
-        for op in ("retain_normalized", "review"):
-            applicable(product, op, scope, {field}, clock(), grants)
-    actor(actor_id, "review_observation")
-    return dict(**result, attribution=product.attribution, synthetic=product.synthetic)
+    if uses_batch_source(product):
+        result = sourced_evidence(product, params, after)
+        actor(actor_id, "review_observation")
+        return result
+    raise Denied()
 
 
 @transaction.atomic
 def changes_since(cursor, product_id, scope, actor_id):
     product = locked_product(product_id)
     actor(actor_id, "review_observation")
-    applicable(product, "review", scope, REQUIRED, clock())
+    if not uses_batch_source(product):
+        raise Denied()
     events = []
     rows = (
         Change.objects.filter(product=product, pk__gt=cursor)
@@ -488,7 +487,7 @@ def changes_since(cursor, product_id, scope, actor_id):
         directory = None
         if event.kind == "catalog_changed":
             detail = getattr(event, "catalogchange", None)
-            if detail is None or scope.indicator != "*":
+            if detail is None or scope.indicator != "*" or not is_authored_fixture(product):
                 continue
             try:
                 cell = catalog_change_span(product, detail)
@@ -498,9 +497,6 @@ def changes_since(cursor, product_id, scope, actor_id):
                     or max(scope.start, cell.start) >= min(scope.end, cell.end)
                 ):
                     continue
-                now = clock()
-                for operation in ("review", "retain_normalized"):
-                    applicable(product, operation, cell, {"catalog"}, now)
             except Denied:
                 continue
             period = detail.label.active_period if detail.label_id else detail.active_period
@@ -521,14 +517,20 @@ def changes_since(cursor, product_id, scope, actor_id):
                 and cell.end <= scope.end
             ):
                 continue
-            applicable(product, "retain_normalized", cell, REQUIRED, clock())
+            if (
+                not observation_receipts(product)
+                .filter(**{tables(product.level)[4] + "__key": key})
+                .exists()
+            ):
+                continue
+        elif directory is None:
+            continue
         events.append(
             dict(
                 id=event.pk,
                 kind=event.kind,
                 key_id=key.pk if key else None,
                 qualification=event.qualification_version,
-                rights=event.rights_version,
                 **({"directory": directory} if directory else {}),
             )
         )

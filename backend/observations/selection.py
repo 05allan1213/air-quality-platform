@@ -1,4 +1,4 @@
-"""Shared S04 read transaction. PostgreSQL joins current keys to authorized intervals.
+"""Read current, attributable observations inside their reporting identity intervals.
 
 An interval is specific to an entity, a time-qualified source code and an indicator.
 Its existence is independent of whether a value was ever published in that interval.
@@ -6,64 +6,22 @@ Its existence is independent of whether a value was ever published in that inter
 
 import json
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from django.db import connection
+from django.db.models import Exists, OuterRef
 from django.db.models.expressions import RawSQL
 
-from .models import CityIdentifier, Product, SiteEpoch, StationIdentifier, UseGrant
+from .authored_fixture import is_authored_fixture
+from .dataset_reads import collection_runs, directory_rows, uses_batch_source
+from .models import CityIdentifier, Product, SiteEpoch, StationIdentifier
 from .normalization import WINDOWS
-from .policy import REQUIRED, Basis, Denied, Scope, actor, applicable, clock
+from .policy import Denied, actor, clock
 from .revisions import tables
-from .shenzhen_daily import SOURCE as SHENZHEN_D_SOURCE
 
 TICK = timedelta(microseconds=1)
-
-
-def grant_bins(products):
-    bins = {key: [] for key in products}
-    for row in UseGrant.objects.filter(product_id__in=products, revoked_at__isnull=True).order_by(
-        "pk"
-    ):
-        bins[row.product_id].append(row)
-    return bins
-
-
-def read_basis(
-    product, scope, fields, now, grants, *, purpose="display", audience=None, summary=False
-):
-    if any(g.product_id != product.pk for g in grants):
-        raise ValueError("grant bucket does not belong to the selected product")
-    wanted = set(fields) or REQUIRED
-    if product.shape == "D" and product.source.namespace == SHENZHEN_D_SOURCE:
-        applicable(
-            product, "retain_normalized", replace(scope, indicator="*"), {"catalog"}, now, grants
-        )
-    applicable(product, "retain_normalized", scope, wanted, now, grants)
-    basis = applicable(product, purpose, scope, wanted, now, grants, audience=audience)
-    if summary:
-        if wanted != REQUIRED:
-            applicable(product, "retain_normalized", scope, REQUIRED, now, grants)
-            applicable(product, purpose, scope, REQUIRED, now, grants, audience=audience)
-        derived = REQUIRED | {"overview_summary"}
-        if summary == "national_hourly_share":
-            derived = derived | {summary}
-        processing, release = (
-            applicable(product, operation, scope, derived, now, grants)
-            for operation in ("process_local", "display")
-        )
-        if summary == "national_hourly_share":
-            # A change in the publishing or processing terms must invalidate an
-            # in-flight release even when another grant still permits the query.
-            bases = (basis, processing, release)
-            return Basis(
-                tuple(sorted({grant_id for b in bases for grant_id in b.ids})),
-                min((b.until for b in bases if b.until is not None), default=None),
-                tuple(sorted({credit for b in bases for credit in b.attributions})),
-            )
-    return basis
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,13 +46,22 @@ class Visibility:
         return bool(self.segments)
 
     def revisions(self, quality="valid"):
-        obs, rev, entity, _, _ = tables(self.product.level)
+        obs, rev, entity, _, fk = tables(self.product.level)
         query = rev.objects.select_related("key").filter(
             is_current=True, candidate=False, key__product=self.product, key__retired=False
         )
-        if not self.segments:
+        if not self.segments or not uses_batch_source(self.product):
             return query.none()
-        # A semijoin, not a row per grant. Identifiers below come only from the two model schemas.
+        from .projection import authored_mapping_receipts, publication_receipts
+
+        # Correlate each lineage check to the selected revision. A receipt-wide OR
+        # over two unbounded subqueries can hash every contribution in the product.
+        revision = {fk: OuterRef("pk")}
+        supported = Exists(publication_receipts(self.product).filter(**revision))
+        if is_authored_fixture(self.product):
+            supported |= Exists(authored_mapping_receipts(self.product).filter(**revision))
+        query = query.filter(supported)
+        # Identifiers below come only from the two model schemas.
         allowed = json.dumps(
             [
                 [
@@ -142,7 +109,7 @@ class ReadContext:
         self.products = {
             p.pk: p
             for p in Product.objects.select_for_update(of=("self",))
-            .select_related("source")
+            .select_related("source", "source_reference")
             .filter(pk__in=ids, synthetic=synthetic)
             .order_by("pk")
         }
@@ -152,71 +119,67 @@ class ReadContext:
         actor(user_id)
         self.now = clock()
         self.projection_at = self.now
-        self.grants = grant_bins(self.products)
-        self.boundaries = {
-            g_time
-            for rows in self.grants.values()
-            for g in rows
-            for g_time in (g.valid_from, g.valid_until, g.retain_until)
-            if g_time and g_time > self.now
-        }
-        self._checks = {}
         self._identities = {}
-        self._geographies = {}
-
-    def basis(self, product, scope, fields=(), *, purpose="display", audience=None, summary=False):
-        key = (product.pk, scope, frozenset(fields), purpose, audience, summary)
-        if key not in self._checks:
-            self._checks[key] = self._decide(key, self.now)
-        return self._checks[key]
-
-    def _decide(self, key, now):
-        product_id, scope, fields, purpose, audience, summary = key
-        try:
-            return read_basis(
-                self.products[product_id],
-                scope,
-                fields,
-                now,
-                self.grants[product_id],
-                purpose=purpose,
-                audience=audience,
-                summary=summary,
-            )
-        except Denied:
-            return None
+        self._used_national_sample = False
 
     def finish(self):
         actor(self.user_id)
-        end = clock()
-        if any(boundary <= end for boundary in self.boundaries):
-            if any(self._decide(key, end) != old for key, old in self._checks.items()):
-                raise Denied()
+        self.recheck_sample()
+
+    def recheck_sample(self):
+        if self._used_national_sample:
+            from .national_source import check_sample_access
+
+            check_sample_access()
 
     def identities(self, product, ids):
         cache_key = (
-            product.source_id,
-            product.level,
+            product.pk,
             tuple(sorted(set(ids))) if ids is not None else None,
         )
         if cache_key in self._identities:
             return self._identities[cache_key]
+        # A legacy edition with no publication provenance is not a public directory.
+        # The historical Beijing exception is handled only by the exact reader.
+        if not uses_batch_source(product):
+            return []
+        if (
+            product.source.namespace == "cnemc"
+            and not product.national_publication
+            and product.source_reference_id is None
+            and not collection_runs(product).filter(batch__isnull=False).exists()
+        ):
+            return []
         if product.level == "city":
             codes = CityIdentifier.objects.filter(
                 source_id=product.source_id, city__source_id=product.source_id, kind="code"
             )
+            codes = directory_rows(product, codes)
             if ids is not None:
                 codes = codes.filter(city_id__in=ids)
-            rows = [
-                (entity, code, geo, period.lower, period.upper)
-                for entity, code, geo, period in codes.values_list(
-                    "city_id", "code", "city__geography", "active_period"
-                )
-            ]
+            fields = ("city_id", "code", "city__geography", "active_period")
+            if product.source.namespace == "cnemc":
+                from .national_source import SAMPLE_DATASET, SAMPLE_VERSION
+
+                rows = []
+                for entity, code, geo, period, dataset, version in codes.values_list(
+                    *fields, "source_reference__dataset", "source_reference__version"
+                ):
+                    self._used_national_sample |= (dataset, version) == (
+                        SAMPLE_DATASET,
+                        SAMPLE_VERSION,
+                    )
+                    rows.append((entity, code, geo, period.lower, period.upper))
+            else:
+                rows = [
+                    (entity, code, geo, period.lower, period.upper)
+                    for entity, code, geo, period in codes.values_list(*fields)
+                ]
         else:
             epochs = SiteEpoch.objects.filter(
                 city__source_id=product.source_id, station__source_id=product.source_id
             )
+            epochs = directory_rows(product, epochs, station=True)
             if ids is not None:
                 epochs = epochs.filter(pk__in=ids)
             by_station = defaultdict(list)
@@ -227,6 +190,7 @@ class ReadContext:
             codes = StationIdentifier.objects.filter(
                 source_id=product.source_id, station_id__in=by_station, kind="code"
             )
+            codes = directory_rows(product, codes, station=True)
             rows = []
             for station, code, period in codes.values_list("station_id", "code", "active_period"):
                 for entity, geo, epoch in by_station[station]:
@@ -235,8 +199,6 @@ class ReadContext:
                     if upper is None or lower < upper:
                         rows.append((entity, code, geo, lower, upper))
         self._identities[cache_key] = rows
-        for entity, _, geo, _, _ in rows:
-            self._geographies[(product.source_id, product.level, entity)] = geo
         return rows
 
     def scope(
@@ -253,13 +215,12 @@ class ReadContext:
         audience=None,
         summary=False,
     ):
-        rows = self.grants[product.pk]
-        cuts = sorted({day for g in rows for day in (g.data_from, g.data_until)})
+        if not uses_batch_source(product):
+            return Visibility(product, [])
+        if purpose not in {"display", "analyze"}:
+            raise Denied()
         zone = ZoneInfo(product.source_timezone)
-        days = [
-            (a, b, midnight(a, zone), midnight(b, zone))
-            for a, b in zip(cuts, cuts[1:], strict=False)
-        ]
+        latest = end or midnight(date.max, zone)
         segments = []
         hours, position = WINDOWS[window]
         width = timedelta(hours=hours)
@@ -268,21 +229,12 @@ class ReadContext:
             low += width if position == "right" else timedelta(0)
             if high and position in ("left", "right"):
                 high += TICK - (width if position == "left" else timedelta(0))
-            for a, b, day_lo, day_hi in days:
-                lo = max(low, day_lo, start or day_lo)
-                hi = min(high or day_hi, day_hi, end or day_hi)
-                if lo >= hi:
-                    continue
-                for ind in indicators:
-                    if self.basis(
-                        product,
-                        Scope(geo, code, ind, a, b),
-                        fields,
-                        purpose=purpose,
-                        audience=audience,
-                        summary=summary,
-                    ):
-                        segments.append(Segment(entity, code, geo, ind, lo, hi, a, b))
+            lo, hi = max(low, start or low), min(high or latest, latest)
+            if lo < hi:
+                segments.extend(
+                    Segment(entity, code, geo, ind, lo, hi, date.min, date.max)
+                    for ind in indicators
+                )
         return Visibility(product, segments)
 
     @staticmethod

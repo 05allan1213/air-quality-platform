@@ -14,9 +14,8 @@ from accounts.models import GovernanceAction
 from collection import services
 from collection.models import ControlEvent, Job, Run
 from django.db import connection, transaction
-from observations.disposition import dispose_due
 from observations.models import Batch, CityIdentifier, QualityIssue, Source
-from observations.policy import clock, revoke_grant
+from observations.policy import clock
 from psycopg.types.range import TimestamptzRange
 from s02_support import BOUNDARY, START
 from s06_witness import witness
@@ -27,7 +26,7 @@ from test_s06_accounts import (
     sign_in,
 )
 
-from tests.collection.test_collection_postgres import LIMITS, grant, make_job, request
+from tests.collection.test_collection_postgres import LIMITS, make_job, request
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -48,7 +47,6 @@ def operators(django_user_model):
                 "run_collection",
                 "manage_collection",
                 "review_observation",
-                "manage_grants",
             )
         ]
     )
@@ -62,8 +60,6 @@ def collection_job(operators, settings):
     source = Source.objects.create(namespace="s03.fixture", publisher="F", collection_limits=LIMITS)
     job = make_job(operator, source)
     CityIdentifier.objects.filter(city=job.city).update(active_period=TimestamptzRange(START, None))
-    for operation in ("acquire_online", "retain_normalized", "process_local", "review", "display"):
-        grant(operator, job.product, operation)
     return job
 
 
@@ -293,11 +289,10 @@ def test_v05_v16_pre_manifest_failure_ledger(collection_job, operators, web_clie
     assert trace["quality_issues"][0]["id"] == event.pk
     assert trace["quality_issues"][0]["run"] == str(run.pk)
     assert trace["receipts"] == [] and trace["items"] == []
-    grant = job.product.usegrant_set.get(operation="retain_normalized")
-    revoke_grant(operator.pk, grant.pk, "F retention withdrawal")
-    denied(web.get(f"{RUNS}{run.pk}/"), "use_denied")
-    dispose_due(job.product_id)
-    assert not QualityIssue.objects.filter(pk=event.pk).exists()
+    type(run.window).objects.filter(pk=run.window_id).update(disposed=True)
+    disposed = json_status(web.get(f"{RUNS}{run.pk}/"), 200)
+    assert disposed == {"window_id": run.window_id, "state": "disposed", "coverage": None}
+    assert QualityIssue.objects.filter(pk=event.pk).exists()
 
 
 def test_v17_manual_submission_checks_session_after_job_wait(

@@ -124,17 +124,17 @@ S03_FIXTURE_HTTP = os.environ.get("S03_FIXTURE_HTTP") == "1"
 # A test namespace can only reach the fixed internal origin. Real jobs have a separate gate.
 CNEMC_FIXTURE_HTTP = os.environ.get("CNEMC_FIXTURE_HTTP") == "1"
 CNEMC_MODE = os.environ.get("CNEMC_MODE", "off")
-if CNEMC_MODE not in {"off", "limited", "periodic"}:
-    raise ImproperlyConfigured("Invalid CNEMC_MODE")
+if CNEMC_MODE not in {"off", "periodic"}:
+    raise ImproperlyConfigured("Invalid CNEMC_MODE: expected off or periodic")
 
 S02_STAGE_DIR = os.environ.get("S02_STAGE_DIR", "/run/s02-history")
 S02_STAGE_REQUIRE_VOLATILE = os.environ.get("AQ_HOST_OFFLINE") == "1"
-S06_BACKUP_DIR = os.environ.get("S06_BACKUP_DIR")
-S06_AUTHORITY_DIR = os.environ.get("S06_AUTHORITY_DIR")
 CELERY_TASK_ROUTES = {
     "collection.execute_run": {"queue": "s03.collection"},
     "collection.reconcile_due": {"queue": "s03.collection"},
     "observations.import_history": {"queue": "s02.history"},
+    "observations.expire_stages": {"queue": "s02.history"},
+    "observations.expire_research": {"queue": "s02.history"},
 }
 
 # Expire private export metadata independently of observation retention.
@@ -148,5 +148,5 @@ CELERY_BEAT_SCHEDULE = {
         "task": "observations.expire_research",
         "schedule": 60.0,
         "options": {"queue": "s02.history"},
-    }
+    },
 }

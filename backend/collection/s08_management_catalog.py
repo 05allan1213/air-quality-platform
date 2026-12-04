@@ -5,25 +5,25 @@ from itertools import islice
 from accounts.research_session import request_transaction
 from django.db.models import Exists, OuterRef, Q
 from django.views.decorators.cache import never_cache
-from observations.models import Product, QualityIssue, Source, UseGrant
+from observations.models import Product, QualityIssue, Source
 from observations.policy import Denied, actor
-from observations.quality_governance import checks
 from observations.queries import pk
 from observations.s04_http import decode_cursor, encode_cursor
 from rest_framework.decorators import api_view
 
 from . import cnemc_jobs, control, s07_admin, schedule_segments
 from .admission import (
-    LEDGER,
     admission,
     bounds,
     budget,
     can_fetch,
+    check_sample_trigger,
     expected,
     parse_hour,
     target_code,
 )
 from .models import Job, WorkWindow
+from .queries import management_issue_scope
 from .recovery import missing
 from .services import MAX_ATTEMPTS, allows_closed
 from .views import workbench
@@ -56,21 +56,13 @@ def _lock_products(values, purpose, product_id, after):
         products = products.filter(
             Exists(Job.objects.filter(product_id=OuterRef("pk"), enabled=True, disposed=False))
         )
+    elif purpose == "quality":
+        products = products.filter(Exists(QualityIssue.objects.filter(product_id=OuterRef("pk"))))
     else:
-        grants = UseGrant.objects.filter(product_id=OuterRef("pk"), effect="allow", revoked_at=None)
-        if purpose == "operations":
-            # Each ledger check requires a single allow covering all ledger fields.
-            # This only excludes impossible candidates before taking their locks.
-            grants = grants.filter(Q(fields__contains=["*"]) | Q(fields__contains=sorted(LEDGER)))
-        for operation in ("retain_normalized", "review"):
-            products = products.filter(Exists(grants.filter(operation=operation)))
+        products = products.filter(s07_admin.management_products())
         if purpose == "ledger":
             products = products.filter(
                 Exists(WorkWindow.objects.filter(product_id=OuterRef("pk"), disposed=False))
-            )
-        elif purpose == "quality":
-            products = products.filter(
-                Exists(QualityIssue.objects.filter(product_id=OuterRef("pk")))
             )
     ids = list(products.values_list("pk", "source_id"))
     sources = {
@@ -106,6 +98,7 @@ def _check_execution(job, user, target, reason, now):
     start, end = bounds(job, target)
     endpoint = cnemc_jobs.endpoint_for(job, reason)
     caps = admission(job, user, start, end, endpoint=endpoint)
+    check_sample_trigger(endpoint, job.product.source_reference, reason)
     schedule_segments.check_owner(job, target, now)
     if (
         job.plan_state == "active"
@@ -114,9 +107,8 @@ def _check_execution(job, user, target, reason, now):
         and schedule_segments.inherited_at(job.predecessor, job.effective_from)
     ):
         raise Denied()
-    if not can_fetch(job, end, now, endpoint):
+    if not can_fetch(job, end, now):
         raise Denied()
-    cnemc_jobs.check_total(job)
     budget(job, caps, now)
     target_code(job, target)
     if (
@@ -134,19 +126,8 @@ def _check_execution(job, user, target, reason, now):
         profile=job.profile,
     ).first()
     if window is None:
-        if reason == "backfill":
-            if not cells or (endpoint != "A10" and job.profile != "f-exact-v1"):
-                raise Denied()
-            # Like the recovery scanner, require a registered clock phase to
-            # claim an A10 gap when there is no existing collection window.
-            if endpoint == "A10":
-                phase = job.schedule_anchor_at or job.next_due_at
-                if (
-                    phase is None
-                    or (schedule_segments.hour(phase) - target).total_seconds()
-                    % job.cadence_seconds
-                ):
-                    raise Denied()
+        if reason == "backfill" and (not cells or job.profile != "f-exact-v1"):
+            raise Denied()
         return
     if (
         window.disposed
@@ -174,7 +155,7 @@ def _execute(jobs, user, target, reason, now):
         )
 
 
-def _window_basis(product, grants, span, now):
+def _window_basis(product, span):
     jobs = {}
     windows = s07_admin.window_candidates(product, {}, span).order_by("pk")
     for window in windows.iterator(chunk_size=100):
@@ -189,7 +170,7 @@ def _window_basis(product, grants, span, now):
         if job:
             job.product = product
         try:
-            s07_admin.review_window(window, job, grants, now, {})
+            s07_admin.review_window(window, job, {})
         except Denied as exc:
             if exc.code == "invalid_request":
                 raise
@@ -198,7 +179,7 @@ def _window_basis(product, grants, span, now):
     return None
 
 
-def _quality_basis(product, grants, span, now):
+def _quality_basis(product, span):
     start, end = span
     events = (
         QualityIssue.objects.filter(product=product)
@@ -221,7 +202,7 @@ def _quality_basis(product, grants, span, now):
     for event in events.iterator(chunk_size=100):
         key = event.city_key or event.station_key
         try:
-            scope = checks(event, product, key, grants, now)
+            scope = management_issue_scope(event, product, key)
         except Denied:
             continue
         if scope.start < end and start < scope.end:
@@ -229,19 +210,18 @@ def _quality_basis(product, grants, span, now):
     return None
 
 
-def _product_options(products, purpose, span, now):
+def _product_options(products, purpose, span):
     start, end = span
     for product in products:
-        grants = s07_admin.grant_rows(product)
         query = s07_admin.scope_args(product)
         dated = {**query, "start": start.isoformat(), "end": end.isoformat()}
         if purpose == "quality":
-            basis = _quality_basis(product, grants, span, now)
+            basis = _quality_basis(product, span)
             links = {"quality_issues": s07_admin.link("quality-issues", **query)}
         else:
-            basis = _window_basis(product, grants, span, now)
+            basis = _window_basis(product, span)
             if purpose == "operations":
-                if not basis and s07_admin.permitted_days(product, {}, start, end, grants, now):
+                if not basis and s07_admin.permitted_days(product, {}, start, end):
                     basis = ()
                 links = {"trends": s07_admin.link("operations/trends", **dated)}
             else:
@@ -258,18 +238,18 @@ def _product_options(products, purpose, span, now):
                     "shape": product.shape,
                     "links": links,
                 },
-                (product, grants, basis),
+                (product, basis),
             )
 
 
-def _check_product(purpose, span, authorization, now):
-    product, grants, basis = authorization
+def _check_product(purpose, span, authorization):
+    product, basis = authorization
     if purpose == "quality":
         event, key = basis
-        checks(event, product, key, grants, now)
+        management_issue_scope(event, product, key)
     elif basis:
-        s07_admin.review_window(*basis, grants, now, {})
-    elif not s07_admin.permitted_days(product, {}, *span, grants, now):
+        s07_admin.review_window(*basis, {})
+    elif not s07_admin.permitted_days(product, {}, *span):
         raise Denied()
 
 
@@ -312,7 +292,7 @@ def _options(request):
         options = (
             _execute(jobs, user, target, reason, session.now)
             if execute
-            else _product_options(products, purpose, span, session.now)
+            else _product_options(products, purpose, span)
         )
         visible = list(islice(options, size + 1))
         now = session.finish(())
@@ -324,7 +304,7 @@ def _options(request):
                 except Denied:
                     raise Denied() from None
             else:
-                _check_product(purpose, span, authorization, now)
+                _check_product(purpose, span, authorization)
     token = None
     if len(visible) > size:
         last = visible[size - 1][0]

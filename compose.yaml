@@ -47,7 +47,7 @@ services:
   migrate:
     <<: *app
     build: .
-    command: [python, backend/manage.py, migrate, --noinput]
+    command: [sh, -ec, 'python backend/manage.py migrate --noinput && python backend/manage.py init_public_catalog']
     depends_on:
       db: {condition: service_healthy}
   web:

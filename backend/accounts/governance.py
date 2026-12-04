@@ -19,14 +19,11 @@ PERMISSIONS = frozenset(
         "accounts.manage_catalog",
         MAINTAIN_CITY_ALIAS,
         "accounts.diagnose_operations",
-        "accounts.manage_backups",
-        "accounts.restore_backup",
         "observations.manage_collection",
         CONFIGURE_SCHEDULE,
         "observations.run_collection",
         "observations.import_history",
         "observations.review_observation",
-        "observations.manage_grants",
     }
 )
 ROLES = {

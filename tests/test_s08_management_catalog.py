@@ -11,21 +11,25 @@ from collection import services
 from collection.models import ControlEvent, Job, Run, WorkWindow
 from django.contrib.sessions.models import Session
 from observations.models import (
+    Batch,
     City,
     CityIdentifier,
     QualityIssue,
+    Receipt,
     SiteEpoch,
     Source,
     Station,
     StationIdentifier,
 )
-from observations.policy import Scope, clock, revoke_grant
+from observations.policy import Scope, clock
 from psycopg.types.range import TimestamptzRange
 from s02_support import BOUNDARY, create_product, observe_db
-from s08_backend_fixtures import seed_f
-from test_s06_accounts import denied, json_status, login, permission, sign_in
+from s05_support import candidate, ingest
+from s05_support import city as authored_city
+from s05_support import product as authored_product
+from test_s06_accounts import denied, json_status, permission, sign_in
 
-from tests.collection.test_collection_postgres import LIMITS, grant, make_job, request
+from tests.collection.test_collection_postgres import LIMITS, make_job, request
 
 pytestmark = pytest.mark.django_db(transaction=True)
 sql_hook = test_s06_accounts.sql_hook
@@ -53,13 +57,11 @@ EMPTY = {"results": [], "next_cursor": None}
 def catalog(settings, monkeypatch, django_user_model, web_clients):
     settings.S03_FIXTURE_HTTP = True
     executor = django_user_model.objects.create_user("catalog-executor")
-    executor.user_permissions.add(permission(RUN), permission("observations.manage_grants"))
+    executor.user_permissions.add(permission(RUN))
     source = Source.objects.create(namespace="s03.fixture", publisher="F", collection_limits=LIMITS)
     job = make_job(executor, source)
     job.product.source_timezone = "Asia/Shanghai"
     job.product.save(update_fields=["source_timezone"])
-    for operation in ("acquire_online", "process_local", "retain_normalized", "review"):
-        grant(executor, job.product, operation)
     deliveries = []
     monkeypatch.setattr(services, "publish", deliveries.append)
 
@@ -177,22 +179,25 @@ def test_ledger_quality_operations_use_different_witnesses(catalog):
     assert get(review, {**NEXT_DAY, "purpose": "ledger"}) == EMPTY
     assert get(review, {**DATES, "purpose": "quality"}) == EMPTY
 
-    # Retained unbound issue, independent of collection jobs and batch timestamps.
-    historical = create_product("quality-only", "S", source)
-    grant(executor, historical, "review")
-    retention = grant(executor, historical, "retain_normalized")
+    # An authored import issue is independent of collection jobs and has a verified batch.
+    historical = authored_product("quality-only", "C")
+    authored_city(historical)
+    executor.user_permissions.add(permission("observations.import_history"))
+    ingest(executor, historical, [candidate(historical, "001", BOUNDARY, 10)])
+    batch = Receipt.objects.get(batch__product=historical).batch
     issue = QualityIssue.objects.create(
         product=historical,
+        batch=batch,
         code="fixture_issue",
         scope=Scope("*", "*", "*", date(2024, 1, 2), date(2024, 1, 3)).serialize(),
     )
     entries = get(review, {**DATES, "purpose": "quality"})["results"]
-    assert [(row["product"], row["shape"]) for row in entries] == [(historical.pk, "S")]
+    assert [(row["product"], row["shape"]) for row in entries] == [(historical.pk, "C")]
     assert set(entries[0]["links"]) == {"quality_issues"}
     opened = json_status(review.get(entries[0]["links"]["quality_issues"]), 200)
     assert [event["id"] for event in opened["results"]] == [issue.pk]
     assert get(review, {**NEXT_DAY, "purpose": "quality"}) == EMPTY
-    revoke_grant(executor.pk, retention.pk, "F fixture rights ended")
+    Batch.objects.filter(pk=batch.pk).update(redacted=True)
     assert get(review, {**DATES, "purpose": "quality"}) == EMPTY
 
 
@@ -200,8 +205,6 @@ def test_empty_trends_require_matching_job_object_and_product_indicator(catalog)
     owner, source, job, _, client = catalog
     _, web = client("empty-filters", REVIEW, DIAGNOSE)
     different = create_product("T", "T", source)
-    for use in ("review", "retain_normalized"):
-        grant(owner, different, use)
     incompatible = Job.objects.create(product=different, city=job.city, executor=owner)
     other = City.objects.create(source=source, name="second F city", geography="other")
     CityIdentifier.objects.create(
@@ -227,55 +230,51 @@ def test_empty_trends_require_matching_job_object_and_product_indicator(catalog)
         {"object_code": "unregistered"},
     ):
         denied(web.get(path, params=query | filters), "use_denied")
-    grant(owner, job.product, "review", object_code="123", effect="deny")
+    Job.objects.filter(pk=job.pk).update(
+        disposed=True, enabled=False, expected_codes=None, roster_basis=""
+    )
     denied(web.get(path, params=query), "use_denied")
 
 
-def test_empty_day_with_partial_denial_uses_current_directory_and_finish_time(catalog, monkeypatch):
-    owner, source, job, _, client = catalog
-    _, web = client("partial-day", REVIEW, DIAGNOSE)
+def test_empty_day_uses_directory_period_and_rechecks_at_session_finish(catalog, monkeypatch):
+    _, source, job, _, client = catalog
+    _, web = client("directory-day", REVIEW, DIAGNOSE)
     product = job.product
-    grant(owner, product, "review", object_code="123", effect="deny")
     other = City.objects.create(source=source, name="daytime F city", geography="other")
-    # The code starts after local midnight and expires before the following local day.
-    CityIdentifier.objects.create(
+    identifier = CityIdentifier.objects.create(
         source=source,
         city=other,
         code="456",
         active_period=TimestamptzRange(BOUNDARY, BOUNDARY + timedelta(hours=4)),
         evidence="F",
     )
-    deadline = clock() + timedelta(minutes=10)
-    grant(owner, product, "review", object_code="456", effect="deny", valid_from=deadline)
     path = ADMIN + "operations/trends/"
-    one = DATES | {"product": product.pk}
+    one = DATES | {"product": product.pk, "object_code": "456"}
     wider = one | {"end": "2024-01-04"}
-    for filters in ({}, {"object_code": "456"}):
-        response = json_status(web.get(path, params=wider | filters), 200)
-        assert [(d["date"], d["window_count"]) for d in response["buckets"]] == [
-            (DATES["start"], 0)
-        ]
-    for code in ("123", "unregistered"):
-        denied(web.get(path, params=one | {"object_code": code}), "use_denied")
-    assert get(web, wider | {"purpose": "operations"})["results"][0]["product"] == product.pk
-    assert get(web, NEXT_DAY | {"purpose": "operations"}) == EMPTY
+    response = json_status(web.get(path, params=wider), 200)
+    assert [(d["date"], d["window_count"]) for d in response["buckets"]] == [(DATES["start"], 0)]
+    denied(web.get(path, params=one | {"object_code": "unregistered"}), "use_denied")
     finish = SessionCheck.finish
 
-    def cross_deny_boundary(session, relations):
-        assert finish(session, relations) < deadline
-        return deadline
+    def lose_identity(session, relations):
+        now = finish(session, relations)
+        CityIdentifier.objects.filter(pk=identifier.pk).update(
+            active_period=TimestamptzRange(
+                BOUNDARY - timedelta(days=2), BOUNDARY - timedelta(days=1)
+            )
+        )
+        return now
 
-    monkeypatch.setattr(SessionCheck, "finish", cross_deny_boundary)
+    monkeypatch.setattr(SessionCheck, "finish", lose_identity)
     denied(web.get(path, params=one), "use_denied")
-    denied(web.get(PRODUCTS, params=one | {"purpose": "operations"}), "use_denied")
 
 
 def test_empty_day_intersects_station_code_site_epoch_job_and_indicator(catalog):
     owner, source, city_job, _, client = catalog
     _, web = client("station-day", REVIEW, DIAGNOSE)
     product = create_product("S", "S", source)
-    for use in ("review", "retain_normalized"):
-        grant(owner, product, use)
+    product.contract_version = "s03.f.v1"
+    product.save(update_fields=["contract_version"])
     station = Station.objects.create(source=source, name="F station")
     other = City.objects.create(source=source, name="previous F city", geography="other")
     cutoff = BOUNDARY + timedelta(hours=4)
@@ -301,6 +300,7 @@ def test_empty_day_intersects_station_code_site_epoch_job_and_indicator(catalog)
         product=product,
         city=city_job.city,
         executor=owner,
+        profile="f-exact-v1",
         selection={"mode": "include", "objects": selected},
         expected_codes={"old": ["AQI"], "current": ["AQI"]},
         roster_basis="F",
@@ -319,18 +319,11 @@ def test_empty_day_intersects_station_code_site_epoch_job_and_indicator(catalog)
         denied(web.get(path, params=query | filters), "use_denied")
 
 
-def test_operations_skips_catalog_only_locks(web_clients, sql_hook, record_property):
-    seed = seed_f("s08-catalog-probe")
-    fixture = seed["operations"]
-    account = seed["accounts"]["ops_reviewer"]
-    web = web_clients()
-    web.headers.update(login(web, account["username"], account["password"]))
-    query = {
-        "purpose": "operations",
-        "scope": "synthetic",
-        "start": fixture["start"],
-        "end": fixture["end"],
-    }
+def test_operations_skips_catalog_only_locks(catalog, sql_hook, record_property):
+    _, _, job, _, client = catalog
+    _, web = client("operations-locks", REVIEW, DIAGNOSE)
+    catalog_only = authored_product("catalog-only", "L")
+    query = DATES | {"purpose": "operations"}
     sql_states = []
     sql_elapsed = []
 
@@ -350,7 +343,7 @@ def test_operations_skips_catalog_only_locks(web_clients, sql_hook, record_prope
     options = {"params": query, "headers": {"X-S06-Test-Hook": "catalog-operations"}}
     normal = json_status(web.get(PRODUCTS, **options), 200)
     result_ids = {row["product"] for row in normal["results"]}
-    assert fixture["product"] in result_ids and seed["products"]["L"] not in result_ids
+    assert job.product_id in result_ids and catalog_only.pk not in result_ids
 
     def while_product_locked(product_id):
         sql_states.clear()
@@ -361,11 +354,11 @@ def test_operations_skips_catalog_only_locks(web_clients, sql_hook, record_prope
             )
             return web.get(PRODUCTS, **options)
 
-    contended = while_product_locked(seed["products"]["L"])
+    contended = while_product_locked(catalog_only.pk)
     assert json_status(contended, 200) == normal
     assert sql_states == []
     assert len(sql_elapsed) < 80
-    required_lock = while_product_locked(fixture["product"])
+    required_lock = while_product_locked(job.product_id)
     denied(required_lock, "database_unavailable", 503)
     assert sql_states == ["55P03"]
     record_property(
@@ -384,7 +377,8 @@ def test_cursor_binds_user_purpose_scope_and_conditions(catalog):
     executor, source, job, _, client = catalog
     _, web = client("page", RUN, REVIEW)
     _, other = client("other", RUN, REVIEW)
-    make_job(executor, source, "L")  # No rights; must not supply a continuation position.
+    excluded = make_job(executor, source, "L")
+    Job.objects.filter(pk=excluded.pk).update(enabled=False)
     product = create_product("T", "T", source)
     product.contract_version = "s03.f.v1"
     product.save(update_fields=["contract_version"])
@@ -395,8 +389,6 @@ def test_cursor_binds_user_purpose_scope_and_conditions(catalog):
         profile="f-exact-v1",
         enabled=True,
     )
-    for operation in ("acquire_online", "process_local", "retain_normalized", "review"):
-        grant(executor, next_job.product, operation)
     one = {**EXECUTE, "page_size": 1}
     first = get(web, one)
     assert [row["job"] for row in first["results"]] == [job.pk]
@@ -464,20 +456,25 @@ def test_strict_input_and_end_session_recheck(catalog, monkeypatch):
     assert not WorkWindow.objects.exists()
 
 
-def test_expiring_lookahead_cannot_create_a_continuation(catalog, monkeypatch):
-    executor, source, _, _, client = catalog
-    _, web = client("expiry", REVIEW, DIAGNOSE)
-    expiring = create_product("expiration", "C", source)
-    deadline = clock() + timedelta(minutes=10)
-    grant(executor, expiring, "review", valid_until=deadline)
-    grant(executor, expiring, "retain_normalized")
-    one = {**DATES, "purpose": "operations", "page_size": 1}
+def test_unprovable_lookahead_cannot_create_a_continuation(catalog, monkeypatch):
+    executor, source, job, _, client = catalog
+    _, web = client("lookahead", REVIEW)
+    product = create_product("T", "T", source)
+    product.contract_version = "s03.f.v1"
+    product.save(update_fields=["contract_version"])
+    second = Job.objects.create(
+        product=product, city=job.city, executor=executor, profile=job.profile, enabled=True
+    )
+    services.submit(executor.pk, request(job, target=TARGET))
+    lookahead = services.submit(executor.pk, request(second, target=TARGET))
+    one = {**DATES, "purpose": "ledger", "page_size": 1}
     assert get(web, one)["next_cursor"]
     finish = SessionCheck.finish
 
-    def after_deadline(session, relations):
-        assert finish(session, relations) < deadline
-        return deadline
+    def lose_lookahead(session, relations):
+        now = finish(session, relations)
+        WorkWindow.objects.filter(pk=lookahead.window_id).update(disposed=True)
+        return now
 
-    monkeypatch.setattr(SessionCheck, "finish", after_deadline)
+    monkeypatch.setattr(SessionCheck, "finish", lose_lookahead)
     denied(web.get(PRODUCTS, params=one), "use_denied")

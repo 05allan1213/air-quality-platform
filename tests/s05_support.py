@@ -1,10 +1,9 @@
-"""Project-authored S05 data and grants, for disposable F verification databases only."""
+"""Project-authored S05 data, for disposable F verification databases only."""
 
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from zoneinfo import ZoneInfo
 
-from accounts.research_exports import OPTIONAL, export_fields
 from observations.models import (
     City,
     CityIdentifier,
@@ -15,9 +14,9 @@ from observations.models import (
     StationIdentifier,
 )
 from observations.normalization import LEVELS, BatchContext, ProductProfile, normalize
-from observations.policy import LOCAL_AUTHENTICATED, OPERATIONS, REQUIRED, register_grant
 from observations.revisions import Candidate, fixture_ticket, ingest_batch
 from psycopg.types.range import TimestamptzRange
+from s02_support import authored_reference
 
 START = datetime(2024, 1, 1, tzinfo=UTC)
 END = datetime(2025, 1, 1, tzinfo=UTC)
@@ -26,14 +25,6 @@ PROFILE = "s05-fixture-v1"
 NAMESPACE = "test.s05"
 EVIDENCE = "S05 authored F calendar and reporting identity v1"
 ATTRIBUTION = "S05 项目自制 F，供本地隔离验证"
-ANALYZE = REQUIRED | {"catalog", "research_coverage", "research_summary"}
-RETAIN = (
-    REQUIRED
-    | {"catalog", "research_coverage", "statistics_baseline"}
-    | export_fields("detail", OPTIONAL["detail"])
-    | export_fields("aggregate", OPTIONAL["aggregate"])
-)
-DISPLAY = ANALYZE
 
 
 def product(code="fixture", shape="S", *, timezone="UTC", known=True, source=None):
@@ -43,6 +34,7 @@ def product(code="fixture", shape="S", *, timezone="UTC", known=True, source=Non
         )
     return Product.objects.create(
         source=source,
+        source_reference=authored_reference(source),
         code=code,
         family="F",
         shape=shape,
@@ -87,41 +79,6 @@ def site(p, code="001", *, parent=None, start=START, end=END, name="F station"):
         location_evidence=EVIDENCE,
         certainty="dataset_reporting_identity_only" if p.shape == "H" else "confirmed",
     )
-
-
-def grant(operator, p, operation, *, fields=None, start=START, end=END, **terms):
-    zone = ZoneInfo(p.source_timezone)
-    defaults = {
-        "operation": operation,
-        "audience": LOCAL_AUTHENTICATED
-        if operation in ("analyze", "export", "export_aggregate")
-        else OPERATIONS[operation],
-        "geography": "*",
-        "data_from": start.astimezone(zone).date(),
-        # Include the source day containing the last instant in the authorized interval.
-        "data_until": (end - timedelta(microseconds=1)).astimezone(zone).date() + timedelta(days=1),
-        "fields": sorted(fields if fields is not None else REQUIRED),
-        "terms": "Project-authored F, local authenticated verification by named operation",
-        "terms_version": "s05-fixture-rights-v1",
-        "attribution": ATTRIBUTION,
-    }
-    return register_grant(operator.pk, p.pk, **(defaults | terms))
-
-
-def authorize(operator, p, *, detail_fields=(), aggregate_fields=(), **scope):
-    grants = {
-        op: grant(operator, p, op, fields=fields, **scope)
-        for op, fields in {
-            "process_local": REQUIRED,
-            "retain_normalized": RETAIN,
-            "analyze": ANALYZE,
-            "display": DISPLAY,
-        }.items()
-    }
-    for op, fields in (("export", detail_fields), ("export_aggregate", aggregate_fields)):
-        if fields:
-            grants[op] = grant(operator, p, op, fields=fields, **scope)
-    return grants
 
 
 def candidate(

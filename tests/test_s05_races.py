@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from decimal import Decimal
 from io import StringIO
 from pathlib import Path
@@ -21,9 +22,10 @@ from django.contrib.auth.models import Permission
 from django.contrib.sessions.models import Session
 from django.db import connection, connections, transaction
 from observations.catalog import relocate
-from observations.policy import clock, revoke_grant
+from observations.models import Batch, Product
+from observations.policy import clock
 from s05_http import loopback
-from s05_support import HOUR, START, authorize, candidate, grant, ingest, product, site
+from s05_support import HOUR, START, candidate, ingest, product, site
 from test_s05_selection import DETAIL, parent, post, session
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -54,12 +56,11 @@ def state(django_user_model):
     reader.user_permissions.add(permission)
     p = product("race")
     target = site(p, "101")
-    grants = authorize(op, p, detail_fields=exports.export_fields("detail"))
     ingest(op, p, [candidate(p, "101", token=1)])
     web = session(reader)
     query = parent(p, [target], hours=6)
     stamp = version(web, query)
-    return op, reader, web, p, target, grants, query, stamp
+    return op, reader, web, p, target, Batch.objects.get(product=p).pk, query, stamp
 
 
 def csv_matches(response, ticket, expected_version):
@@ -78,7 +79,7 @@ def rejection(response, status, code):
     assert "Content-Disposition" not in response.headers
 
 
-# Fixed detail format and one full-day, unexpiring allow per purpose in the race fixture.
+# Fixed detail format independent of the export encoder.
 DETAIL_COLUMNS = (
     "group",
     "data_scope",
@@ -113,94 +114,66 @@ def capture_export_snapshot(state, web):
     with connection.cursor() as cursor:
         cursor.execute(
             """SELECT k.id, r.id, k.observed_at_utc, r.value, r.quality, r.unit,
-                      k.window_definition, k.standard_series, b.fetched_at
+                      k.window_definition, k.standard_series, b.fetched_at, ref.credit
                  FROM observations_stationobservation k
                  JOIN observations_stationrevision r ON r.key_id = k.id AND r.is_current
                  JOIN observations_receipt rc ON rc.station_revision_id = r.id
                  JOIN observations_batch b ON b.id = rc.batch_id
+                 JOIN observations_sourcereference ref ON ref.id = b.source_reference_id
                 WHERE k.product_id = %s AND k.site_epoch_id = %s AND k.indicator = 'CO'
                   AND k.observed_at_utc >= %s AND k.observed_at_utc < %s
                   AND rc.outcome IN ('first', 'content_changed') AND b.product_id = %s
-                  AND NOT b.redacted
+                  AND NOT b.redacted AND b.source_reference_id = %s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM observations_receipt sibling
+                       WHERE sibling.station_revision_id = r.id AND sibling.id <> rc.id
+                         AND sibling.outcome IN ('first', 'content_changed')
+                  )
                 ORDER BY k.observed_at_utc""",
-            [product.pk, target.pk, selection["start"], selection["end"], product.pk],
+            [
+                product.pk,
+                target.pk,
+                selection["start"],
+                selection["end"],
+                product.pk,
+                product.source_reference_id,
+            ],
         )
         rows = cursor.fetchall()
-        cursor.execute(
-            """SELECT operation, id, audience, fields, attribution
-                 FROM observations_usegrant WHERE product_id = %s
-                  AND operation IN ('export', 'retain_normalized') AND effect = 'allow'
-                  AND revoked_at IS NULL AND valid_from <= clock_timestamp()
-                  AND valid_until IS NULL AND retain_until IS NULL
-                  AND data_from <= %s AND data_until >= %s""",
-            [product.pk, START.date(), (START + 24 * HOUR).date()],
-        )
-        grants = {row[0]: row[1:] for row in cursor.fetchall()}
     details = web.post(DETAIL, json=query)
     assert details.status_code == 200
     detail = details.json()
     assert [(r["key"], r["revision"], Decimal(r["value"])) for r in detail["results"]] == [
         (key, revision, value) for key, revision, _, value, *_ in rows
     ]
-    return detail["input_version"], rows, grants
+    return detail["input_version"], rows
 
 
 def assert_frozen_snapshot(state, ticket, snapshot):
     _, owner, _, product, target, _, query, _ = state
-    stamp, rows, grants = snapshot
-    manifest = []
-    required = (
-        (
-            "retain_normalized",
-            "platform",
-            {
-                "catalog",
-                "export_manifest",
-                "normalized",
-                "provenance",
-                *("csv_" + c for c in DETAIL_COLUMNS),
-            },
-        ),
-        (
-            "export",
-            "local_authenticated",
-            {"export_manifest", *("csv_" + c for c in DETAIL_COLUMNS)},
-        ),
-    )
-    for operation, audience, fields in required:
-        grant_id, registered_audience, granted_fields, credit = grants[operation]
-        assert registered_audience == audience and fields.issubset(json.loads(granted_fields))
-        manifest.append(
-            {
-                "operation": operation,
-                "audience": audience,
-                "fields": sorted(fields),
-                "product": product.pk,
-                "ids": [grant_id],
-                "grant_until": None,
-                "until": None,
-                "attributions": [credit],
-                "scope": {
-                    "geography": target.city.geography,
-                    "object_code": "101",
-                    "indicator": "CO",
-                    "start": START.date().isoformat(),
-                    "end": (START + 24 * HOUR).date().isoformat(),
-                },
-            }
-        )
-    attribution = "\n".join(sorted({product.attribution, *(r[3] for r in grants.values())}))
+    stamp, rows = snapshot
     output = StringIO(newline="")
     writer = csv.writer(output)
     writer.writerow(DETAIL_COLUMNS)
-    for key, revision, observed_at, value, quality, unit, window, standard, fetched_at in rows:
+    for (
+        key,
+        revision,
+        observed_at,
+        value,
+        quality,
+        unit,
+        window,
+        standard,
+        fetched_at,
+        credit,
+    ) in rows:
         writer.writerow(
             (
                 1,
                 "synthetic",
                 product.source.namespace,
                 product.pk,
-                attribution,
+                credit,
                 ticket.created_at.isoformat(),
                 product.source_timezone,
                 "CO",
@@ -231,7 +204,7 @@ def assert_frozen_snapshot(state, ticket, snapshot):
             "detail",
             "s05.csv.v2",
             list(DETAIL_COLUMNS),
-            [{k: v for k, v in row.items() if k != "until"} for row in manifest],
+            [],
             checksum,
         ],
     ]
@@ -240,7 +213,7 @@ def assert_frozen_snapshot(state, ticket, snapshot):
     )
     signature = hmac.digest(settings.SECRET_KEY.encode(), canonical.encode(), "sha256").hex()
     assert ticket.input_versions == [stamp]
-    assert ticket.basis == manifest
+    assert ticket.basis == []
     assert ticket.fields == list(DETAIL_COLUMNS)
     assert ticket.row_count == len(rows)
     assert ticket.byte_count == len(body)
@@ -282,7 +255,7 @@ def record(case, **data):
 
 
 def apply_change(state, change, ticket_id, *, session_key=None):
-    op, user, web, p, target, grants, _, _ = state
+    op, user, web, p, target, batch_id, _, _ = state
     if change == "revision":
         ingest(op, p, [candidate(p, "101", value="30", token=4)])
     elif change == "fill":
@@ -296,10 +269,11 @@ def apply_change(state, change, ticket_id, *, session_key=None):
             certainty="confirmed",
             location_evidence="S05 F",
         )
-    elif change == "withdraw":
-        revoke_grant(op.pk, grants["export"].pk, "V14 F withdrawal")
-    elif change == "deny":
-        grant(op, p, "export", object_code="101", fields=["*"], effect="deny")
+    elif change == "redact_batch":
+        Product.objects.select_for_update().get(pk=p.pk)
+        Batch.objects.filter(pk=batch_id).update(redacted=True)
+    elif change == "lose_source":
+        Product.objects.filter(pk=p.pk).update(source_reference=None)
     elif change == "logout":
         Session.objects.filter(
             session_key=session_key or web.cookies[settings.SESSION_COOKIE_NAME].value
@@ -323,8 +297,8 @@ CHANGES = (
     "revision",
     "fill",
     "relocate",
-    "withdraw",
-    "deny",
+    "redact_batch",
+    "lose_source",
     "logout",
     "password",
     "disable",
@@ -420,8 +394,8 @@ def test_v14_serializes_real_writes(state, live_race, monkeypatch, action, chang
         "revision": (409, "input_changed"),
         "fill": (409, "input_changed"),
         "relocate": (409, "input_changed"),
-        "withdraw": (403, "use_denied"),
-        "deny": (403, "use_denied"),
+        "redact_batch": (409, "input_changed"),
+        "lose_source": (403, "use_denied"),
         "logout": (403, "not_authenticated"),
         "password": (403, "not_authenticated"),
         "disable": (403, "not_authenticated"),
@@ -464,7 +438,7 @@ def test_v14_serializes_real_writes(state, live_race, monkeypatch, action, chang
             commit_order=[first, "writer" if first == "reader" else "fresh prepare"],
             checks=[
                 "input_version",
-                "grants",
+                "batch_credit",
                 "fields",
                 "lineage",
                 "rows",
@@ -531,20 +505,10 @@ def test_v14_deadlines_rollback_before_any_bytes(state, monkeypatch, action, tim
 
 
 @pytest.mark.parametrize("action", ["prepare", "download"])
-@pytest.mark.parametrize("boundary", ["grant", "future_deny", "ttl"])
-def test_v14_last_pg_clock_after_encoding(state, monkeypatch, action, boundary):
-    op, _, web, p, _, grants, query, stamp = state
-    from datetime import timedelta
-
-    # Install actual grant boundaries through the controlled registration service.
-    deadline = clock() + timedelta(seconds=1.0)
-    if boundary == "grant":
-        revoke_grant(op.pk, grants["export"].pk, "time-limited fixture")
-        grant(op, p, "export", fields=exports.export_fields("detail"), valid_until=deadline)
-    elif boundary == "future_deny":
-        grant(op, p, "export", object_code="101", fields=["*"], effect="deny", valid_from=deadline)
-    else:
-        monkeypatch.setattr(exports, "TICKET_TTL", timedelta(seconds=1))
+def test_v14_last_pg_clock_after_encoding(state, monkeypatch, action):
+    _, _, web, _, _, _, query, stamp = state
+    monkeypatch.setattr(exports, "TICKET_TTL", timedelta(seconds=1))
+    deadline = clock() + timedelta(seconds=1.5)
     old = None
     if action == "download":
         old = prepare(web, query, stamp)
@@ -565,25 +529,9 @@ def test_v14_last_pg_clock_after_encoding(state, monkeypatch, action, boundary):
 
     monkeypatch.setattr(exports, "encode_csv", cross)
     response = prepare(web, query, stamp) if old is None else web.get(location(old.json()["id"]))
-    rejection(
-        response,
-        410 if boundary == "ttl" else 403,
-        "expired" if boundary == "ttl" else "use_denied",
-    )
+    rejection(response, 410, "expired")
     assert before == ExportTicket.objects.count()
-    record(f"{action}-{boundary}-boundary", http=response.status_code, tickets=before)
-
-
-def test_v14_transient_deny_never_resurrects_ticket(state):
-    op, _, web, p, _, _, query, stamp = state
-    first = prepare(web, query, stamp).json()["id"]
-    foreign = grant(op, p, "export", effect="deny", fields=["*"], object_code="somewhere-else")
-    assert web.get(location(first)).status_code == 200
-    revoke_grant(op.pk, foreign.pk, "unrelated")
-    stop = grant(op, p, "export", effect="deny", fields=["*"], object_code="101")
-    revoke_grant(op.pk, stop.pk, "restored")
-    rejection(web.get(location(first)), 403, "use_denied")
-    assert prepare(web, query, stamp).status_code == 201
+    record(f"{action}-ttl-boundary", http=response.status_code, tickets=before)
 
 
 def test_v14_writer_first_fresh_version_prepares_one_new_snapshot(state):
@@ -599,42 +547,6 @@ def test_v14_writer_first_fresh_version_prepares_one_new_snapshot(state):
     (row,) = csv.DictReader(StringIO(response.content.decode(), newline=""))
     assert Decimal(row["value"]) == 30 and row["input_version"] == new_stamp
     assert hashlib.sha256(response.content).hexdigest() == new_ticket.data_sha256
-
-
-def test_v18_dispose_scoped_manifest_and_saved_baseline(state):
-    from accounts.models import SavedQuery
-    from observations.disposition import reconcile_product
-
-    op, user, web, p, target, grants, query, stamp = state
-
-    def saved(p, target):
-        body = parent(p, [target], method="statistics", hours=6) | {"title": "F intent"}
-        response = post(web, "/api/v1/me/saved-queries/", body)
-        assert response.status_code == 201, response.content
-        return SavedQuery.objects.get(pk=response.json()["id"])
-
-    first = saved(p, target)
-    first_ticket = prepare(web, query, stamp).json()["id"]
-    q = product("v18-unaffected", "S")
-    b = site(q, "201")
-    authorize(op, q, detail_fields=exports.export_fields("detail"))
-    ingest(op, q, [candidate(q, "201")])
-    second = saved(q, b)
-    other = parent(q, [b], hours=6)
-    second_ticket = prepare(web, other, version(web, other)).json()["id"]
-    assert first.baseline and first.baseline_basis
-    revoke_grant(op.pk, grants["display"].pk, "display only")
-    first.refresh_from_db()
-    assert first.baseline
-    assert web.get(location(first_ticket)).status_code == 200
-    revoke_grant(op.pk, grants["retain_normalized"].pk, "retention withdrawal")
-    reconcile_product(p.pk)
-    first.refresh_from_db()
-    second.refresh_from_db()
-    assert (first.baseline, first.baseline_basis, first.baseline_until) == ("", [], None)
-    assert first.title == "F intent" and first.owner == user
-    assert second.baseline and web.get(location(second_ticket)).status_code == 200
-    rejection(web.get(location(first_ticket)), 404, "not_found")
 
 
 def test_v14_two_sessions_recheck_password_and_logout_via_http(state):
@@ -746,7 +658,6 @@ def test_v14_reverse_product_order_completes_without_deadlock(state):
     op, reader, web, p, target, _, _, _ = state
     second_product = product("race-other")
     other = site(second_product, "201")
-    authorize(op, second_product, detail_fields=exports.export_fields("detail"))
     ingest(op, second_product, [candidate(second_product, "201")])
     groups = []
     for prod, entity in ((p, target), (second_product, other)):

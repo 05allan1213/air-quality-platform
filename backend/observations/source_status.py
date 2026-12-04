@@ -7,45 +7,40 @@ from zoneinfo import ZoneInfo
 from django.db import connection
 from psycopg import sql
 
+from .authored_fixture import is_authored_fixture
+from .dataset_reads import collection_runs
 from .normalization import LEVELS, UNKNOWN_STANDARD
-from .policy import Scope
 
 
 def collection_status(ctx, product, revisions, entity):
     from collection.admission import PROFILES, cell_key
     from collection.cnemc_jobs import PROFILE, cnemc
 
+    # File imports have no live collection attempt whose success, age or failure can be projected.
+    if product.shape in {"H", "D"} or is_authored_fixture(product):
+        return {}
     cells = []
     for revision in revisions:
         key = revision.key
         if key.observed_at_utc is None:
             continue
         entity_id = getattr(key, entity + "_id")
-        day = key.source_local_date
-        scope = Scope(
-            ctx._geographies[product.source_id, product.level, entity_id],
-            key.object_code,
-            key.indicator,
-            day,
-            day + timedelta(days=1),
-        )
-        if ctx.basis(product, scope, ("source_status",)):
-            cells.append(
-                dict(
-                    key_id=key.pk,
-                    item_key=cell_key(entity_id, key.observed_at_utc, key.indicator),
-                    object_code=key.object_code,
-                    indicator=key.indicator,
-                    observed_at=key.observed_at_utc.isoformat(),
-                    window_standard=key.standard_series
-                    if (key.report_kind, key.window_definition)
-                    == ("hourly", "hourly_label_unspecified")
-                    else None,
-                    default_standard=UNKNOWN_STANDARD
-                    if key.indicator == "AQI" or key.indicator in LEVELS
-                    else "not_applicable",
-                )
+        cells.append(
+            dict(
+                key_id=key.pk,
+                item_key=cell_key(entity_id, key.observed_at_utc, key.indicator),
+                object_code=key.object_code,
+                indicator=key.indicator,
+                observed_at=key.observed_at_utc.isoformat(),
+                window_standard=key.standard_series
+                if (key.report_kind, key.window_definition)
+                == ("hourly", "hourly_label_unspecified")
+                else None,
+                default_standard=UNKNOWN_STANDARD
+                if key.indicator == "AQI" or key.indicator in LEVELS
+                else "not_applicable",
             )
+        )
     if not cells:
         return {}
     side = "city" if entity == "city" else "station"
@@ -56,6 +51,9 @@ def collection_status(ctx, product, revisions, entity):
         and endpoint is not None
         and cnemc.ENDPOINTS[endpoint].shape == product.shape
     )
+    query = collection_runs(product).order_by().values("pk").query
+    statement, run_params = query.get_compiler(connection=connection, elide_empty=False).as_sql()
+    run_filter = sql.SQL("AND r.id IN ({})").format(sql.SQL(statement))
     # Receipts associate responses with a full observation key. The roster alone
     # identifies a request cell. For receipt-free events, retain one candidate per
     # frozen standard so an invalid or unrelated configuration can be skipped.
@@ -101,6 +99,7 @@ def collection_status(ctx, product, revisions, entity):
                                 ELSE w.standard END AS standard
                 ) basis
                 WHERE w.product_id=%s AND NOT w.disposed AND NOT j.disposed
+                    {run_filter}
                     AND w.target_start <= c.observed_at AND w.target_end > c.observed_at
                     AND (item.id IS NOT NULL OR ((w.expected -> c.item_key) ->> 0 = c.object_code
                          AND (w.expected -> c.item_key) ->> 2 = c.indicator))
@@ -124,11 +123,13 @@ def collection_status(ctx, product, revisions, entity):
         """).format(
                 revision=sql.Identifier(f"observations_{side}revision"),
                 revision_fk=sql.Identifier(f"{side}_revision_id"),
+                run_filter=run_filter,
             ),
             [
                 json.dumps(cells),
                 sorted(PROFILES),
                 product.pk,
+                *run_params,
                 ctx.projection_at,
                 ctx.projection_at,
                 ctx.projection_at,

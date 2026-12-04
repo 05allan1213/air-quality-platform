@@ -9,22 +9,20 @@ from hashlib import sha256
 from io import StringIO
 
 import pytest
-from accounts.models import ExportTicket, SavedQuery
-from accounts.research_exports import export_fields
+from accounts import research_exports
+from accounts.models import AccountState, ExportTicket, SavedQuery
 from django.core.cache import cache
 from django.db import connection, connections, transaction
+from django.db.migrations.executor import MigrationExecutor
 from django.test import Client
 from observations.models import CityObservation, CityRevision, Product, Receipt
-from observations.policy import clock, revoke_grant
-from observations.research_disposition import cleanup_expired
+from observations.policy import clock
+from observations.tasks import expire_research
 from s05_support import (
-    ATTRIBUTION,
     HOUR,
     START,
-    authorize,
     candidate,
     city,
-    grant,
     ingest,
     product,
     site,
@@ -103,7 +101,6 @@ def test_v10_saved_crud_csrf_owner_and_target_deletion(users):
     web = login(owner)
     p = product("v10", "S")
     epoch = site(p)
-    authorize(op, p)
     query = parent(p, [epoch], method="statistics", hours=24)
     created = create_plan(web, query)
     item = SAVED + created["id"] + "/"
@@ -115,9 +112,7 @@ def test_v10_saved_crud_csrf_owner_and_target_deletion(users):
         assert check(login(stranger).get(item + SCOPE), 404) == {"code": "not_found"}
     assert check(web.get(item), 404) == {"code": "not_found"}
     stored = SavedQuery.objects.get(pk=created["id"])
-    assert stored.baseline and {tuple(row["fields"]) for row in stored.baseline_basis} == {
-        ("statistics_baseline",)
-    }
+    assert stored.baseline and stored.baseline_basis == [] and stored.baseline_until is None
     assert stored.intent["selection"]["site_epochs"] == []
     web.defaults.pop("HTTP_X_CSRFTOKEN")
     assert check(web.delete(item + SCOPE), 403) == {"code": "csrf_failed"}
@@ -147,7 +142,6 @@ def test_v10_sessions_scope_and_method(users):
     web, second = login(owner), login(owner)
     p = product("v10-method", "C")
     a = city(p)
-    grants = authorize(op, p)
     item = create_plan(web, parent(p, [a], method="statistics"))["id"]
     url = SAVED + item + "/run/" + SCOPE
     assert post(web, AUTH + "logout/", {}).status_code == 204
@@ -160,12 +154,12 @@ def test_v10_sessions_scope_and_method(users):
     row.intent["method_version"] = "old-test-method"
     row.save(update_fields=["intent"])
     assert check(post(second, url, {}), 200)["state"] == "method_changed"
-    revoke_grant(op.pk, grants["analyze"].pk, "research intentionally disabled")
+    Product.objects.filter(pk=p.pk).update(source_reference=None)
     assert check(post(second, url, {}), 403) == {"code": "use_denied"}
     check(second.delete(SAVED + item + "/" + SCOPE), 204)
 
 
-def test_v11_csv_roundtrip_and_distinct_grants(users):
+def test_v11_csv_roundtrip_and_batch_credit(users, monkeypatch):
     op, owner, other = users
     web, outsider = login(owner), login(other)
     detail_opts = ("qualification_version",)
@@ -174,7 +168,6 @@ def test_v11_csv_roundtrip_and_distinct_grants(users):
     p.attribution = ' \ufeff\t＝SUM(2,3), "引号"\n第二行'
     p.save(update_fields=["attribution"])
     a = city(p)
-    authorize(op, p, detail_fields=export_fields("detail", detail_opts))
     ingest(
         op, p, [candidate(p, at=START + i * HOUR, value=v) for i, v in enumerate([0, "<3", "NA"])]
     )
@@ -185,9 +178,7 @@ def test_v11_csv_roundtrip_and_distinct_grants(users):
     assert [row["quality"] for row in rows] == ["valid", "censored", "missing"]
     assert Decimal(rows[0]["value"]) == 0 and rows[1]["value"] == ""
     assert Decimal(rows[1]["censor_limit"]) == 3 and rows[1]["censor_direction"] == "<"
-    assert all(
-        "'" == row["attribution"][0] and '"引号"\n第二行' in row["attribution"] for row in rows
-    )
+    assert {row["attribution"] for row in rows} == {p.source_reference.credit}
     assert [int(row["revision"]) for row in rows] == [row["revision"] for row in result["results"]]
     assert all(row["input_version"] == result["input_version"] for row in rows)
     meta = ExportTicket.objects.get(pk=ticket["id"])
@@ -198,18 +189,31 @@ def test_v11_csv_roundtrip_and_distinct_grants(users):
     )
     assert "Content-Disposition" not in csv_response(outsider, ticket).headers
     assert check(csv_response(outsider, ticket), 404) == {"code": "not_found"}
+
+    encode = research_exports.encode_csv
+
+    def formula_cell(fields, input_rows, budget):
+        return encode(fields, (row | {"attribution": p.attribution} for row in input_rows), budget)
+
+    # Inject punctuation and a formula at the encoder boundary without changing fixed credit.
+    with monkeypatch.context() as unsafe_text:
+        unsafe_text.setattr(research_exports, "encode_csv", formula_cell)
+        escaped = check(prepare_csv(web, group), 201)
+        _, escaped_rows = csv_rows(web, escaped)
+        assert {row["attribution"] for row in escaped_rows} == {"'" + p.attribution}
+    check(web.delete(EXPORTS + escaped["id"] + "/" + SCOPE), 204)
+
     assert check(prepare_csv(web, group, fields=["source_description"]), 400) == {
         "code": "invalid_request"
     }
-    assert check(prepare_csv(web, group, fields=["report_kind"]), 403) == {"code": "use_denied"}
+    check(prepare_csv(web, group, fields=["report_kind"]), 201)
     stats, group_stats = read_version(web, parent(p, [a], method="statistics", hours=3))
-    assert check(prepare_csv(web, group_stats, kind="aggregate"), 403) == {"code": "use_denied"}
+    check(prepare_csv(web, group_stats, kind="aggregate"), 201)
 
     q = product("v11-b", "C")
     q.attribution = "F-B 独立来源"
     q.save(update_fields=["attribution"])
     b = city(q)
-    authorize(op, q, aggregate_fields=export_fields("aggregate", aggregate_opts))
     ingest(op, q, [candidate(q, at=START + i * HOUR, value=i) for i in range(3)])
     stats, q_statistics = read_version(web, parent(q, [b], method="statistics", hours=3))
     aggregate = check(prepare_csv(web, q_statistics, kind="aggregate", fields=aggregate_opts), 201)
@@ -220,20 +224,16 @@ def test_v11_csv_roundtrip_and_distinct_grants(users):
         Decimal(summarized[0][field]) == Decimal(stats["buckets"][0][field])
         for field in ("mean", *aggregate_opts)
     )
-    assert ATTRIBUTION in summarized[0]["attribution"]
+    assert q.source_reference.credit in summarized[0]["attribution"]
     _, q_detail = read_version(web, parent(q, [b], hours=3))
-    assert check(prepare_csv(web, group, q_detail), 403) == {"code": "use_denied"}
-    q_export = grant(op, q, "export", fields=export_fields("detail"))
     combined = check(prepare_csv(web, group, q_detail), 201)
     _, data = csv_rows(web, combined)
     assert [r["group"] for r in data] == ["1", "2"] * 3
     assert {r["source"] for r in data} == {p.source.namespace, q.source.namespace}
     assert all(
-        (p.attribution in r["attribution"], q.attribution in r["attribution"])
-        == (r["group"] == "1", r["group"] == "2")
-        for r in data
+        r["attribution"] == p.source_reference.credit == q.source_reference.credit for r in data
     )
-    revoke_grant(op.pk, q_export.pk, "withdraw second group")
+    Product.objects.filter(pk=q.pk).update(source_reference=None)
     rejected = csv_response(web, combined)
     assert check(rejected, 403) == {"code": "use_denied"}
     assert "Content-Disposition" not in rejected.headers
@@ -245,7 +245,6 @@ def test_v11_aggregate_csv_round_trips_negative_difference_as_a_number(users):
     p = product("signed-difference", "C")
     a, b = city(p, "001"), city(p, "002")
     fields = ["mean_difference"]
-    authorize(op, p, aggregate_fields=export_fields("aggregate", fields))
     ingest(op, p, [candidate(p, "001", value=0), candidate(p, "002", value=9)])
     report, group = read_version(web, parent(p, [a, b], method="compare", hours=1))
     assert report["mean_difference"] == -9
@@ -259,14 +258,11 @@ def test_v11_aggregate_csv_round_trips_negative_difference_as_a_number(users):
 
 
 def test_partial_compare_csv_uses_common_pairs_and_rechecks_prior_bytes(users, monkeypatch):
-    from accounts import research_exports
-
     op, owner, _ = users
     web = login(owner)
     p = product("partial-export", "C")
     a, b = city(p, "first-day"), city(p, "002")
     fields = ["rank", "mean_difference"]
-    authorize(op, p, aggregate_fields=export_fields("aggregate", fields))
     hour = START + 23 * HOUR
     ingest(
         op,
@@ -326,7 +322,6 @@ def test_empty_compare_pairs_hide_drilldown_on_direct_and_saved_read(users):
     web = login(owner)
     p = product("no-common-pairs", "C")
     a, b = city(p, "001"), city(p, "002")
-    authorize(op, p)
     ingest(op, p, [candidate(p, "001"), candidate(p, "002", START + HOUR)])
     query = parent(p, [a, b], method="compare", hours=2)
     saved = create_plan(web, query)
@@ -343,7 +338,6 @@ def test_v13_same_content_watermark_and_later_correction(users):
     web = login(owner)
     p = product("v13", "C")
     a, b = city(p, "001"), city(p, "002")
-    authorize(op, p, detail_fields=export_fields("detail"))
     ingest(op, p, [candidate(p, "001", value=10, token=1), candidate(p, "002", value=20, token=1)])
     query = parent(p, [a, b], method="compare", hours=1)
     plan = create_plan(web, query)
@@ -417,17 +411,23 @@ def test_v18_cleanup_expired_metadata(users):
     web = login(owner)
     p = product("v18", "C")
     a = city(p)
-    authorize(op, p, detail_fields=export_fields("detail"))
     ingest(op, p, [candidate(p)])
     _, group = read_version(web, parent(p, [a]))
     ticket = check(prepare_csv(web, group), 201)
+    current = check(prepare_csv(web, group), 201)
+    saved = create_plan(web, parent(p, [a], method="statistics"))
     now = clock()
     ExportTicket.objects.filter(pk=ticket["id"]).update(
         created_at=now - timedelta(seconds=2), expires_at=now - timedelta(seconds=1)
     )
-    assert cleanup_expired() == (1, 0)
+    SavedQuery.objects.filter(pk=saved["id"]).update(baseline_until=now - timedelta(seconds=1))
+    assert check(csv_response(web, ticket), 410) == {"code": "expired"}
+    expire_research()
     assert check(csv_response(web, ticket), 404) == {"code": "not_found"}
-    assert not ExportTicket.objects.exists()
+    assert csv_response(web, current).status_code == 200
+    stored = SavedQuery.objects.get(pk=saved["id"])
+    assert (stored.baseline, stored.baseline_basis, stored.baseline_until) == ("", [], None)
+    assert stored.owner == owner and stored.title == saved["title"]
 
 
 def reject(response, status=403, code="use_denied"):
@@ -440,8 +440,8 @@ def test_export_prepare_cannot_probe_restricted_product_lock(users):
     web = login(owner)
     p = product("preflight-restricted", "C")
     target = city(p)
-    authorize(op, p)
     _, group = read_version(web, parent(p, [target]))
+    Product.objects.filter(pk=p.pk).update(source_reference=None)
     missing = deepcopy(group)
     missing["selection"]["product"] += 10_000
 
@@ -470,10 +470,9 @@ def test_export_authorizes_every_group_before_compatibility_and_versions(users):
     web = login(owner)
     allowed, restricted = product("preflight-allowed", "C"), product("preflight-denied", "C")
     a, b = city(allowed), city(restricted)
-    authorize(op, allowed, detail_fields=export_fields("detail"))
-    authorize(op, restricted)
     _, visible = read_version(web, parent(allowed, [a]))
     _, hidden = read_version(web, parent(restricted, [b]))
+    Product.objects.filter(pk=restricted.pk).update(source_reference=None)
     incompatible = deepcopy(visible)
     incompatible["selection"]["units"] = {"CO": "µg/m³"}
     reject(prepare_csv(web, incompatible), 422, "incompatible_series")
@@ -488,8 +487,6 @@ def test_export_download_prioritizes_current_use_over_frozen_versions(users, fie
     web, outsider = login(owner), login(other)
     allowed, expiring = product("download-allowed", "C"), product("download-denied", "C")
     a, b = city(allowed), city(expiring)
-    authorize(op, allowed, detail_fields=export_fields("detail"))
-    rights = authorize(op, expiring, detail_fields=export_fields("detail"))
     ingest(op, allowed, [candidate(allowed, token=1)])
     ingest(op, expiring, [candidate(expiring, token=1)])
     _, first = read_version(web, parent(allowed, [a]))
@@ -513,39 +510,29 @@ def test_export_download_prioritizes_current_use_over_frozen_versions(users, fie
             reject(csv_response(web, info), 409, "method_changed")
         reject(csv_response(outsider, info), 404, "not_found")
 
-    # Simulate time advancing past a required grant's boundary without eager invalidation.
-    # The existing ticket metadata still contains its previous boundary and must be rechecked.
-    rights["export"].valid_until = clock()
-    rights["export"].save(update_fields=["valid_until"])
+    Product.objects.filter(pk=expiring.pk).update(source_reference=None)
     for info in tickets:
         assert ExportTicket.objects.get(pk=info["id"]).invalidated_at is None
         reject(csv_response(web, info))
 
 
-@pytest.mark.parametrize("scope", ["synthetic", "formal"])
 @pytest.mark.parametrize("kind,width", [("detail", 24), ("aggregate", 25)])
-def test_csv_v2_scope_in_downloaded_bytes(users, scope, kind, width):
+def test_csv_v2_scope_in_downloaded_bytes(users, kind, width):
     op, owner, _ = users
     web = login(owner)
     p = product("neutral", "C")
     a = city(p)
-    fields = export_fields(kind)
-    authorize(op, p, **{f"{kind}_fields": fields})
     ingest(op, p, [candidate(p, value=1), candidate(p, at=START + HOUR, value=2)])
-    if scope == "formal":
-        # Inject a formal-domain fixture only in this disposable DB. Both domains
-        # intentionally use the same neutral source namespace and records.
-        Product.objects.filter(pk=p.pk).update(synthetic=False, family="C")
     query = parent(p, [a], method="detail" if kind == "detail" else "statistics")
-    query["selection"]["scope"] = scope
     _, group = read_version(web, query)
     ticket = check(post(web, EXPORTS, {"kind": kind, "groups": [group]}), 201)
-    download = web.get(f"{EXPORTS}{ticket['id']}/download/?scope={scope}")
+    download = web.get(f"{EXPORTS}{ticket['id']}/download/?scope=synthetic")
     assert download.status_code == 200, download.content
     rows = list(csv.reader(StringIO(download.content.decode("utf-8"))))
     assert rows[0][:3] == ["group", "data_scope", "source"]
     assert len(rows[0]) == width
-    assert {tuple(row[:3]) for row in rows[1:]} == {("1", scope, p.source.namespace)}
+    assert {tuple(row[:3]) for row in rows[1:]} == {("1", "synthetic", p.source.namespace)}
+    reject(web.get(f"{EXPORTS}{ticket['id']}/download/?scope=formal"), 404, "not_found")
     persisted = ExportTicket.objects.get(pk=ticket["id"])
     assert persisted.format_version == "s05.csv.v2"
     assert (len(download.content), len(rows) - 1, sha256(download.content).hexdigest()) == (
@@ -555,31 +542,23 @@ def test_csv_v2_scope_in_downloaded_bytes(users, scope, kind, width):
     )
 
 
-@pytest.mark.parametrize("purpose", ["export", "retain_normalized"])
-def test_csv_scope_column_cannot_be_deselected_or_covered_by_wildcard(users, purpose):
+def test_csv_scope_column_cannot_be_deselected(users):
     op, owner, _ = users
     web = login(owner)
     p = product("csv-field-grants", "C")
     a = city(p)
-    grants = authorize(op, p, detail_fields=export_fields("detail"))
     ingest(op, p, [candidate(p)])
     _, group = read_version(web, parent(p, [a]))
-    original = grants[purpose]
-    # Simulate expiry without the separate eager-disposition pathway.
-    type(original).objects.filter(pk=original.pk).update(
-        fields=sorted(set(original.fields) - {"csv_data_scope"} | {"*"})
-    )
-    rejection = prepare_csv(web, group, fields=["value"])
-    assert (rejection.status_code, rejection.json()) == (403, {"code": "use_denied"})
-    assert not ExportTicket.objects.exists()
+    ticket = check(prepare_csv(web, group, fields=["qualification_version"]), 201)
+    _, rows = csv_rows(web, ticket)
+    assert {row["data_scope"] for row in rows} == {"synthetic"}
 
 
-def test_retained_legacy_csv_without_new_rights_expires_by_format(users):
+def test_retained_legacy_csv_expires_by_format(users):
     op, owner, other = users
     web, outsider = login(owner), login(other)
     p = product("csv-v1", "C")
     a = city(p)
-    grants = authorize(op, p, detail_fields=export_fields("detail"))
     ingest(op, p, [candidate(p)])
     _, group = read_version(web, parent(p, [a]))
     ticket = check(prepare_csv(web, group), 201)
@@ -587,18 +566,73 @@ def test_retained_legacy_csv_without_new_rights_expires_by_format(users):
     old.format_version = "s05.csv.v1"
     old.fields.remove("data_scope")
     old.save(update_fields=["format_version", "fields"])
-    for purpose in ("export", "retain_normalized"):
-        original = grants[purpose]
-        fields = (
-            set(original.fields) - {"csv_data_scope"}
-            if purpose == "export"
-            else {f for f in original.fields if not f.startswith("csv_")}
-        )
-        type(original).objects.filter(pk=original.pk).update(fields=sorted(fields))
     for client, status, code in ((web, 409, "method_changed"), (outsider, 404, "not_found")):
         response = csv_response(client, ticket)
         assert (response.status_code, response.json()) == (status, {"code": code})
         assert "Content-Disposition" not in response.headers
+
+
+def test_v4_legacy_csv_metadata_survives_migration_without_reading_data(users, monkeypatch):
+    _, owner, other = users
+    p = product("legacy-csv-upgrade", "C")
+    target = city(p)
+    Product.objects.filter(pk=p.pk).update(source_reference=None)
+    spec = research_exports.parse_spec(parent(p, [target]))
+    assert spec.method_version == "s05.v1"
+    executor = MigrationExecutor(connection)
+    leaves = executor.loader.graph.leaf_nodes()
+    tickets = []
+    try:
+        legacy = executor.migrate([("observations", "0024_station_identity_source")]).apps
+        old_tickets = legacy.get_model("accounts", "ExportTicket")
+        web, stale_session, outsider = login(owner), login(owner), login(other)
+        now = clock()
+        for version in ("s05.csv.v1", "s05.csv.v2"):
+            fields = list(research_exports.DETAIL_REQUIRED)
+            if version == "s05.csv.v1":
+                fields.remove("data_scope")
+            for expired in (False, True):
+                row = old_tickets.objects.create(
+                    owner_id=owner.pk,
+                    synthetic_scope=True,
+                    kind="detail",
+                    format_version=version,
+                    groups=[spec.canonical],
+                    fields=fields,
+                    basis=[{"product": p.pk, "operation": "export", "ids": [1]}],
+                    input_versions=["1" * 64],
+                    projection_signature="2" * 64,
+                    data_sha256="3" * 64,
+                    row_count=1,
+                    byte_count=100,
+                    created_at=now - timedelta(minutes=5),
+                    expires_at=now + timedelta(minutes=-1 if expired else 10),
+                )
+                row.products.add(p.pk)
+                tickets.append((row.pk, expired))
+        before = list(old_tickets.objects.order_by("pk").values())
+    finally:
+        MigrationExecutor(connection).migrate(leaves)
+
+    assert list(ExportTicket.objects.order_by("pk").values()) == before
+    assert check(web.get("/api/v1/me/"), 200)["username"] == owner.username
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Legacy downloads must not parse, authorize, or recompute any inputs")
+
+    for fn in ("frozen_specs", "export_accesses", "lock_dependencies", "materialize"):
+        monkeypatch.setattr(research_exports, fn, forbidden)
+
+    for pk, expired in tickets:
+        path = f"{EXPORTS}{pk}/download/"
+        status, code = (410, "expired") if expired else (409, "method_changed")
+        reject(web.get(path + SCOPE), status, code)
+        reject(web.get(path), 404, "not_found")
+        reject(outsider.get(path + SCOPE), 404, "not_found")
+
+    AccountState.objects.update_or_create(user=owner, defaults={"session_generation": 1})
+    for pk, _ in tickets:
+        reject(stale_session.get(f"{EXPORTS}{pk}/download/{SCOPE}"), 403, "not_authenticated")
 
 
 def test_csv_no_data_and_invalid_group_combinations_leave_no_ticket(users):
@@ -606,7 +640,6 @@ def test_csv_no_data_and_invalid_group_combinations_leave_no_ticket(users):
     web = login(owner)
     p = product("no-data", "C")
     a = city(p)
-    authorize(op, p, detail_fields=export_fields("detail"))
     _, group = read_version(web, parent(p, [a]))
     assert check(prepare_csv(web, group), 200) == {"state": "no_data"}
     formal = group | {"selection": group["selection"] | {"scope": "formal"}}

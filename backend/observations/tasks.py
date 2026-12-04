@@ -2,6 +2,7 @@ from celery import shared_task
 from celery.utils.log import get_task_logger
 
 from .history import consume, expire_stages
+from .research_disposition import cleanup_expired
 
 logger = get_task_logger(__name__)
 
@@ -17,8 +18,6 @@ def process_history(attempt_id):
 
 @shared_task(name="observations.expire_research", ignore_result=True)
 def expire_research():
-    from .research_disposition import cleanup_expired
-
     cleanup_expired()
 
 

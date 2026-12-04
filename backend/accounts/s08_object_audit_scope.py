@@ -1,12 +1,11 @@
 """Object-specific lineage and current source-use checks for S08 audit reads."""
 
 from collections import defaultdict
-from dataclasses import replace
-from datetime import date, timedelta
 
 from collection import control
-from collection.admission import LEDGER, lock_job
+from collection.admission import lock_job
 from collection.models import ControlEvent, Job, Run, WorkWindow
+from collection.queries import ledger_runs
 from collection.s07_admin import review_window
 from collection.s08_schedule import REASONS as SCHEDULE_ACTIONS
 from collection.s08_schedule import review as review_schedule
@@ -24,12 +23,11 @@ from observations.models import (
     Source,
     Station,
     StationIdentifier,
-    UseGrant,
 )
-from observations.policy import RAW, Denied, Scope, actor, applicable
+from observations.policy import Denied, actor
+from observations.quality_events import source_revision, uses_source_lineage
 from observations.quality_governance import ACTIONS as QUALITY_ACTIONS
-from observations.quality_governance import checks, product_lock, review_retained
-from observations.revisions import key_scope
+from observations.quality_governance import checks, product_lock
 from psycopg.types.range import Range
 
 from .assigned_permissions import CONFIGURE_SCHEDULE, assigned_permissions
@@ -42,7 +40,6 @@ PERMISSIONS = {
     "run": {REVIEW},
     "quality_issue": {REVIEW},
     "station": {REVIEW, "accounts.manage_catalog"},
-    "grant": {"observations.manage_grants"},
 }
 
 
@@ -57,10 +54,6 @@ def authorize(user_id, kind):
     if not allowed:
         raise Denied("permission_denied")
     return permissions
-
-
-def grant_rows(product):
-    return list(product.usegrant_set.filter(revoked_at__isnull=True))
 
 
 def action_rows(kind, target, actions):
@@ -102,14 +95,6 @@ class CollectionTarget(Target):
         self.job = job
         self.run = run
         self.product = job.product
-        # The origin Job/Run lock already owns its Source. Fence source-wide rights
-        # writers on their Product rows before the principal is locked.
-        self.products = list(
-            Product.objects.select_for_update()
-            .filter(source_id=job.product.source_id)
-            .order_by("pk")
-        )
-        self.grants = {p.pk: grant_rows(p) for p in self.products}
 
     def rows(self):
         rows = ControlEvent.objects.filter(job=self.job, receipt__outcome="applied")
@@ -117,27 +102,27 @@ class CollectionTarget(Target):
             rows = rows.filter(run=self.run)
         return rows.select_related("receipt", "run__window")
 
-    def full_run(self, run, now):
+    def full_run(self, run):
         window = run.window
         if (
             self.job.disposed
             or window.product_id != self.product.pk
             or run.job_id != self.job.pk
             or run.executor_id != self.job.executor_id
-            or run.validation_grant_id != self.job.validation_grant_id
             or window.profile != self.job.profile
             or window.selection != self.job.selection
             or window.standard != self.job.standard
             or window.scope_key != (f"city:{self.job.city_id}" if self.job.city_id else "national")
+            or not ledger_runs(self.product).filter(pk=run.pk).exists()
         ):
             raise Denied()
         window.product = self.product
-        if not review_window(window, self.job, self.grants[self.product.pk], now, {})[0]:
+        if not review_window(window, self.job, {})[0]:
             raise Denied()
 
     def authorized_target(self, now, permissions):
         if self.run is not None:
-            self.full_run(self.run, now)
+            self.full_run(self.run)
         elif MANAGE in permissions:
             control.review_job(self.job, now)
         else:
@@ -206,7 +191,7 @@ class CollectionTarget(Target):
         if event.run_id and REVIEW not in permissions:
             return None
         if event.run_id and self.run is None:
-            self.full_run(event.run, now)
+            self.full_run(event.run)
         kind = record.target_kind
         if kind == "job" and not event.run_id and record.target == str(self.job.pk):
             if record.action in {"pause", "resume", "auto_pause"}:
@@ -226,13 +211,7 @@ class CollectionTarget(Target):
                 "auto_pause",
             }:
                 return None
-            # No historical impact list exists. Narrow current grants cannot prove
-            # the full effects of a shared-control action, even when its origin is known.
-            products = self.products if kind == "source" else (self.product,)
-            for product in products:
-                scope = Scope("*", "*", "*", date.min, date.max)
-                for operation in ("review", "retain_normalized"):
-                    applicable(product, operation, scope, LEDGER, now, self.grants[product.pk])
+            # The receipt proves the origin and control target, with no sibling ledger details.
             if event.run_id is None:
                 control.review_job(
                     self.job,
@@ -248,13 +227,12 @@ class QualityTarget(Target):
         self.event = event
         self.product = product
         self.key = event.city_key or event.station_key
-        self.grants = grant_rows(product)
 
     def rows(self):
         return action_rows("quality", self.event.pk, QUALITY_ACTIONS)
 
     def authorized_target(self, now, permissions):
-        checks(self.event, self.product, self.key, self.grants, now)
+        checks(self.event, self.product, self.key)
 
     def authorized_record(self, record, now, permissions):
         if (
@@ -265,6 +243,9 @@ class QualityTarget(Target):
             return None
         if record.action not in {"correct_source", "correct_mapping"}:
             return record
+        if uses_source_lineage(self.product):
+            # The current connectors have no registered correction protocol.
+            return None
         decision = (
             QualityDecision.objects.filter(action=record)
             .select_related(
@@ -289,8 +270,7 @@ class QualityTarget(Target):
         if record.action == "correct_mapping":
             if after.key_id == before.key_id:
                 return None  # A no-op doesn't prove the mapping target scope.
-            checks(self.event, self.product, self.key, self.grants, now, raw=True)
-            review_retained(self.product, key_scope(after.key), RAW, now, self.grants)
+            source_revision(self.product, after)
         elif before.key_id != after.key_id:
             return None
         return record
@@ -327,23 +307,17 @@ class StationTarget(Target):
                     continue
                 period = Range(start, end)
                 for product in self.products.values():
+                    if any(
+                        r not in {None, product.source_reference_id}
+                        for r in (code.source_reference_id, epoch.source_reference_id)
+                    ):
+                        continue
                     scope = directory_span(product, code.code, epoch.city.geography, period)
-                    candidates = {scope.start} | {
-                        day
-                        for grant in grant_rows(product)
-                        for day in (grant.data_from, grant.data_until)
-                        if scope.start < day < scope.end
-                    }
-                    for day in sorted(candidates):
-                        try:
-                            review_catalog(
-                                product,
-                                [replace(scope, start=day, end=day + timedelta(days=1))],
-                                now,
-                            )
-                        except Denied:
-                            continue
-                        return
+                    try:
+                        review_catalog(product, [scope], now)
+                    except Denied:
+                        continue
+                    return
         raise Denied()
 
     def authorized_record(self, record, now, permissions):
@@ -361,14 +335,19 @@ class StationTarget(Target):
         expected = 1 if record.action == "rename" else 2
         groups = defaultdict(list)
         for detail in details:
+            product = self.products.get(detail.change.product_id)
             if (
-                detail.change.product_id not in self.products
+                product is None
                 or detail.change.kind != "catalog_changed"
                 or detail.epoch.station.source_id != self.station.source_id
                 or detail.epoch.city.source_id != self.station.source_id
                 or detail.identifier.source_id != self.station.source_id
                 or detail.identifier.station_id != detail.epoch.station_id
                 or detail.identifier.kind != "code"
+                or not detail.identifier.evidence
+                or not detail.epoch.location_evidence
+                or detail.identifier.source_reference_id not in {None, product.source_reference_id}
+                or detail.epoch.source_reference_id not in {None, product.source_reference_id}
                 or (record.action == "rename") != bool(detail.label_id)
                 or (
                     detail.label_id
@@ -384,8 +363,8 @@ class StationTarget(Target):
             groups[detail.change.product_id].append(detail)
         if not groups or any(len(group) != expected for group in groups.values()):
             return None
-        # The initiating product isn't persisted on the receipt: verify the effect
-        # under every possible initiating product, even if one sibling link was disposed.
+        # The initiating product is absent from the audit projection. Each recorded
+        # product must attest the same directory effects.
         original = next(iter(groups.values()))
         pairs = {(d.epoch_id, d.identifier_id, d.label_id, d.active_period) for d in original}
         if any(
@@ -403,41 +382,14 @@ class StationTarget(Target):
             or (record.action == "relocate" and len({d.identifier_id for d in original}) != 1)
         ):
             return None
-        for product in self.products.values():
-            if product.pk in groups or (
-                product.synthetic and product.family == "F" and product.evidence
-            ):
-                spans = [
-                    directory_span(
-                        product, d.identifier.code, d.epoch.city.geography, d.active_period
-                    )
-                    for d in original
-                ]
-                review_catalog(product, spans, now)
+        for product_id, effects in groups.items():
+            product = self.products[product_id]
+            spans = [
+                directory_span(product, d.identifier.code, d.epoch.city.geography, d.active_period)
+                for d in effects
+            ]
+            review_catalog(product, spans, now)
         return record
-
-
-class GrantTarget(Target):
-    def __init__(self, grant):
-        self.grant = grant
-
-    def rows(self):
-        return action_rows("use_grant", self.grant.pk, {"withdraw"})
-
-    def authorized_record(self, record, now, permissions):
-        # As on the existing grant action endpoint, handoff supplies one known ID;
-        # the application's check is the current named grant-management permission.
-        grant = self.grant
-        if (
-            grant.revoked_at is not None
-            and grant.revoked_at <= record.created_at
-            and record.actor_id == grant.revoked_by_id
-            and record.origin == ""
-            and (record.before_state, record.after_state) == ("registered", "withdrawn")
-            and record.before_version < record.after_version <= grant.product.rights_version
-        ):
-            return record
-        return None
 
 
 def load_target(kind, target_id):
@@ -476,14 +428,6 @@ def load_target(kind, target_id):
             )
             station = Station.objects.select_for_update().get(pk=target_id, source_id=source_id)
             return StationTarget(station, products)
-        if kind == "grant":
-            product_id = (
-                UseGrant.objects.filter(pk=target_id).values_list("product_id", flat=True).first()
-            )
-            product = product_lock(product_id)
-            grant = UseGrant.objects.get(pk=target_id, product=product)
-            grant.product = product
-            return GrantTarget(grant)
     except (
         Job.DoesNotExist,
         Run.DoesNotExist,
@@ -491,7 +435,6 @@ def load_target(kind, target_id):
         Source.DoesNotExist,
         QualityIssue.DoesNotExist,
         Station.DoesNotExist,
-        UseGrant.DoesNotExist,
         Denied,
     ):
         raise Denied() from None

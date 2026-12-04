@@ -49,12 +49,14 @@ class Row:
     source_description: str
     source_grade: int | None
     primary_pollutant: str
+    ordinal: int = 0
 
 
 @dataclass(frozen=True)
 class Parsed:
     rows: tuple[Row, ...]
     issues: tuple[str, ...]
+    rejected_rows: tuple[tuple[int, str], ...] = ()
 
 
 def _bounded_structure(text):

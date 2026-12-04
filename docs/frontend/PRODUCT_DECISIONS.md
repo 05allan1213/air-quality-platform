@@ -1,5 +1,7 @@
 # Phase 02 产品决策
 
+> 08.10 以 V4.0 为现行基线。下表保留 Phase 02 的原决策；其中按受众、用途或字段发许可、撤权处置与签认备份的要求已经退役。现行查询与导出依来源和批次的实际适用范围，不改变账号权限、个人资源隔离、统计口径或封版视觉。接口以本仓 `CONTRACT_BASELINE.md` 为准。
+
 **Phase 02 v1.0 · 2026-11-27 · 项目负责人已确认 PD-01 至 PD-11。** 后端维护正本 `air-quality-platform:docs/frontend/PRODUCT_DECISIONS.md`，前端只读副本为 `air-quality-frontend:docs/PRODUCT_DECISIONS.md`。变更须先核对两端页面、权限、数据来源和接口影响，修改正本后按字节同步，核对 SHA-256。本表冻结需求和验收口径。实现状态、错误分支及测试证据分别见 `CONTRACT_BASELINE.md` 和各仓台账。
 
 ## 决策与验收

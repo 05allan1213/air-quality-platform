@@ -1,4 +1,4 @@
-"""Exercise the actual A03 Docker network with a private DNS/TLS origin on a different bridge."""
+"""Exercise dedicated CNEMC egress using a private DNS/TLS origin, never a business job."""
 
 import json
 import os
@@ -26,6 +26,8 @@ def verify(tmp, cleanup):
         CNEMC_MODE="off",
         WEB_PORT="0",
         DJANGO_SECRET_KEY=secrets.token_hex(32),
+        POSTGRES_DB=project,
+        POSTGRES_USER=project,
         POSTGRES_PASSWORD=secrets.token_hex(24),
         POSTGRES_ADMIN_PASSWORD=secrets.token_hex(24),
     )
@@ -42,14 +44,12 @@ def verify(tmp, cleanup):
         "-f",
         "compose.cnemc.yaml",
     ]
-    base_cmd = cmd.copy()
-    cmd.extend(["-f", "compose.cnemc.once.yaml"])
 
     def base(*args):
-        return run(*base_cmd, *args, env=env)
+        return run(*cmd, *args, env=env)
 
     def compose(*args):
-        return run(*cmd, *args, env=env)
+        return run(*cmd, "-f", str(overlay), *args, env=env | {"CNEMC_MODE": "periodic"})
 
     def inspect(container, template):
         return run("docker", "inspect", "--format", template, container)
@@ -60,21 +60,12 @@ def verify(tmp, cleanup):
     def logs(tag):
         return run("docker", "logs", fixture).splitlines().count(tag)
 
-    # No published LAN ports: bind the fixture to its own Docker bridge's WSL address.
-    outside_net = run("docker", "network", "create", project + "_fixture")
+    # Replace the normal uplink with a private internal bridge, even for the positive case.
+    # The gateway can reach the fixture there, but has no route to a real origin.
+    uplink = project + "_fixture"
+    outside_net = run("docker", "network", "create", "--internal", uplink)
     cleanup.callback(run, "docker", "network", "rm", outside_net)
-    outside = run(
-        "docker",
-        "network",
-        "inspect",
-        "--format",
-        "{{(index .IPAM.Config 0).Gateway}}",
-        outside_net,
-    )
-    overlay = tmp / "fixture.yaml"
-    overlay.write_text(f"services:\n  cnemc-gateway:\n    dns: [{outside}]\n")
-    cmd.extend(["-f", str(overlay)])
-    compose("build", "migrate")
+    base("build", "migrate")
     cleanup.callback(run, "docker", "image", "rm", image)
     run(
         "openssl",
@@ -104,28 +95,41 @@ def verify(tmp, cleanup):
         "--network",
         outside_net,
         "--cap-drop=ALL",
+        "--sysctl",
+        "net.ipv4.ip_unprivileged_port_start=0",
         "--user",
         f"{os.getuid()}:{os.getgid()}",
         "-v",
         f"{tmp}:/fixture:ro",
-        "-p",
-        f"{outside}:53:1053/udp",
-        "-p",
-        f"{outside}:18007:18007",
-        "-p",
-        f"{outside}:18008:18008",
         image,
         *PROBE,
         "serve",
-        outside,
     )
     cleanup.callback(run, "docker", "rm", "-f", fixture)
+    outside = attachments(fixture)[uplink]["IPAddress"]
     deadline = time.monotonic() + 15
     while not logs("FIXTURE READY"):
         if time.monotonic() >= deadline:
             raise RuntimeError("private DNS/TLS origin did not start")
         time.sleep(0.2)
 
+    overlay = tmp / "fixture.yaml"
+    overlay.write_text(
+        f"services:\n  cnemc-gateway:\n    dns: [{outside}]\n"
+        f"networks:\n  cnemc-uplink: !override {{external: true, name: {uplink}}}\n"
+    )
+    rendered = json.loads(compose("config", "--format", "json"))
+    real_services = rendered["services"]
+    uplink_config = rendered["networks"]["cnemc-uplink"]
+    assert uplink_config["name"] == uplink and uplink_config["external"] is True
+    assert real_services["cnemc-gateway"]["dns"] == [outside]
+    assert all(
+        real_services[name]["environment"]["CNEMC_MODE"] == "periodic"
+        for name in ("worker-cnemc", "web", "beat")
+    )
+    assert real_services["worker"].get("scale") == 0
+
+    cleanup.callback(base, "down", "-v", "--timeout", "5")
     cleanup.callback(compose, "down", "-v", "--timeout", "5")
     base("up", "--wait", "--wait-timeout", "90", "-d", "web", "redis")
     offline_db = base("ps", "-q", "db")
@@ -135,9 +139,8 @@ def verify(tmp, cleanup):
     compose("up", "--wait", "--wait-timeout", "90", "-d", "web", "worker-cnemc")
     worker = compose("ps", "-q", "worker-cnemc")
     gateway = compose("ps", "-q", "cnemc-gateway")
-    backend, inside, uplink = (
-        project + "_" + n for n in ("backend", "cnemc-egress", "cnemc-uplink")
-    )
+    assert compose("exec", "-T", "worker-cnemc", "printenv", "CNEMC_MODE") == "periodic"
+    backend, inside = (project + "_" + n for n in ("backend", "cnemc-egress"))
     assert set(attachments(worker)) == {backend, inside}
     assert set(attachments(gateway)) == {inside, uplink}
     gate_ip = attachments(gateway)[inside]["IPAddress"]
@@ -153,10 +156,13 @@ def verify(tmp, cleanup):
         assert not run("docker", "port", container)
         routes = run("docker", "exec", container, "cat", "/proc/net/route").splitlines()[1:]
         assert routes and not any(r.split()[1] == "00000000" for r in routes)
-    for net in (inside, backend):
+    for net in (inside, backend, uplink):
         data = json.loads(run("docker", "network", "inspect", net))[0]
         assert data["Internal"] and not data["EnableIPv6"]
-        assert data["Options"]["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated"
+        if net != uplink:
+            assert data["Options"]["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated"
+    routes = run("docker", "exec", gateway, "cat", "/proc/net/route").splitlines()[1:]
+    assert routes and not any(r.split()[1] == "00000000" for r in routes)
     assert not run("docker", "port", gateway)
     deadline = time.monotonic() + 40
     while True:
@@ -170,9 +176,7 @@ def verify(tmp, cleanup):
         else:
             assert "pong" in pong
             break
-    print(
-        f"PASS {project}: single real-source Worker, internal DB/Redis, Beat/default replicas zero"
-    )
+    print(f"PASS {project}: single dedicated Worker in periodic mode, internal DB/Redis, no Beat")
 
     compose("run", "--rm", "-T", "--no-deps", "worker", *PROBE, "default", gate_ip, outside)
     # Positive controls on both target ports from the uplink; the gateway has no uplink listener.
@@ -207,7 +211,7 @@ def verify(tmp, cleanup):
     assert logs("FIXTURE DNS A") > 0 and logs("FIXTURE TCP 18007") == tcp + 2
     assert logs("FIXTURE TCP 18008") == 1
     print(
-        f"PASS {result}; gateway {uplink_ip} -> WSL fixture {outside}:18007; default CA rejected test cert"
+        f"PASS {result}; gateway {uplink_ip} -> private fixture {outside}:18007; default CA rejected test cert"
     )
     compose("stop", "cnemc-gateway")
     # Use the actual client hostname after shutdown (never fall back to a routable endpoint).

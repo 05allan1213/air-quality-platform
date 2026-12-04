@@ -5,7 +5,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 from s01_runtime import wait_for
-from s06_guard import IsolationError, require
+from s06_guard import require
 
 COLLECTION_RUNS = "/api/v1/admin/collection-runs/"
 HEALTH = "/api/v1/admin/operations/health/"
@@ -19,13 +19,13 @@ def verify_window_wait(runtime, web, user, checks):
     from observations.models import City, CityIdentifier, Source
     from observations.policy import clock
     from psycopg.types.range import TimestamptzRange
-    from s02_support import BOUNDARY, START, allow, create_product
+    from s02_support import BOUNDARY, START, create_product
     from s03_runtime import LIMITS
 
     user.user_permissions.add(
         *Permission.objects.filter(
             content_type__app_label="observations",
-            codename__in=("manage_grants", "run_collection", "review_observation"),
+            codename__in=("run_collection", "review_observation"),
         )
     )
     limits = LIMITS | {"max_requests": 1, "period_seconds": 600}
@@ -43,9 +43,6 @@ def verify_window_wait(runtime, web, user, checks):
         evidence="F",
         active_period=TimestamptzRange(START, None),
     )
-    for op in ("acquire_online", "process_local", "retain_normalized", "review"):
-        options = {"collection_limits": limits} if op == "acquire_online" else {}
-        allow(user, product, op, fields=["*"], **options)
     job = Job.objects.create(
         product=product,
         city=city,
@@ -132,174 +129,87 @@ def verify_window_wait(runtime, web, user, checks):
     runtime.beat()
 
 
-def verify_file_disposition(runtime, user, checks):
+def verify_file_expiry(runtime, user, checks):
     import fcntl
 
     from accounts.models import ServicePulse
-    from django.contrib.auth.models import Permission
-    from django.db import transaction
+    from django.conf import settings
     from observations.controlled_storage import register_volume
-    from observations.disposition import PACKAGE_SCOPE, private_dir
-    from observations.models import DispositionJob, StagedInput
-    from observations.policy import Denied, clock, require_use
-    from observations.tasks import dispose
-    from s02_support import allow, create_product, observe_db, reject_observation_write
+    from observations.models import StagedInput
+    from observations.policy import clock
+    from observations.stage_storage import private_dir
+    from observations.tasks import expire_import_stages, expire_research
+    from s02_support import create_product, observe_db, reject_observation_write
 
-    user.user_permissions.add(
-        Permission.objects.get(content_type__app_label="observations", codename="manage_grants")
-    )
-    terms = {
-        "data_from": PACKAGE_SCOPE.start,
-        "data_until": PACKAGE_SCOPE.end,
-        "fields": ["archive"],
-    }
-    content = b"F scope check"
-    result = checks["worker_disposition"] = {}
+    root = private_dir()
+    content = b"F storage recovery"
+    product = create_product("v12-file-expiry")
 
-    def register_stage(product):
-        with transaction.atomic():
-            require_use(user.pk, product, "retain_raw", PACKAGE_SCOPE, {"archive"})
-            stage = StagedInput.objects.create(
-                product=product,
-                owner=user,
-                state="ready",
-                expires_at=clock() + timedelta(minutes=10),
-                volume_generation=register_volume(private_dir()),
-            )
-            path = private_dir() / str(stage.pk)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(content)
-        return stage, path
+    def stage(expires):
+        row = StagedInput.objects.create(
+            product=product,
+            owner=user,
+            state="ready",
+            expires_at=expires,
+            volume_generation=register_volume(root),
+        )
+        path = root / str(row.pk)
+        with os.fdopen(
+            os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb"
+        ) as stream:
+            stream.write(content)
+        return row, path
 
-    def read_stage(product, path):
-        with transaction.atomic():
-            require_use(user.pk, product, "retain_raw", PACKAGE_SCOPE, {"archive"})
-            with path.open("rb") as stream:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
-                return stream.read()
-
-    def reject_code(operation):
-        try:
-            operation()
-        except Denied as exc:
-            return exc.code
-        raise IsolationError("old_or_hard_expiry_use_allowed")
+    def state(row):
+        with observe_db() as sql:
+            return sql.execute(
+                "SELECT state FROM observations_stagedinput WHERE id=%s", [row.pk]
+            ).fetchone()[0]
 
     runtime.stop("beat")
-    runtime.stop("worker")
-    target = create_product("v12-expiring-file")
-    independent = create_product("v12-independent-file")
-    hard = create_product("v12-hard-file")
-    allow(user, independent, "retain_raw", **terms)
-    keep, keep_path = register_stage(independent)
-    allow(user, hard, "retain_raw", retain_until=clock() + timedelta(minutes=5), **terms)
-    existing_paths = set(private_dir().iterdir())
-    result["hard_cutoff_denied"] = reject_code(lambda: register_stage(hard))
-    require(
-        not StagedInput.objects.filter(product=hard).exists()
-        and existing_paths == set(private_dir().iterdir()),
-        "hard_cutoff_staged",
-    )
-    cutoff = clock() + timedelta(seconds=4)
-    grant = allow(
-        user, target, "retain_raw", valid_until=cutoff, expiry_mode="recoverable", **terms
-    )
-    stage, path = register_stage(target)
-    require(read_stage(target, path) == content, "old_file_unreadable_before_cutoff")
-    with observe_db() as sql:
-        sql.execute(
-            "SELECT pg_sleep(greatest(0, extract(epoch FROM %s-clock_timestamp()))+.02)", [cutoff]
-        )
-    result["after_cutoff_denied"] = reject_code(lambda: read_stage(target, path))
-    replacement = allow(user, target, "retain_raw", valid_from=grant.valid_from, **terms)
-    job = DispositionJob.objects.get(boundary_grant=grant)
-    require(
-        job.completed_at is None and replacement.pk not in job.boundary_basis,
-        "expiry_basis_changed",
-    )
-    result["after_regrant_denied"] = reject_code(lambda: read_stage(target, path))
-    require(path.exists() and read_stage(independent, keep_path) == content, "file_control_missing")
-    result["before_restart"] = {
-        "cutoff_at": cutoff.isoformat(),
-        "file_present": True,
-        "pending": True,
-    }
+    expiring, path = stage(clock())
+    independent, keep = stage(clock() + timedelta(minutes=10))
+    history = settings.CELERY_TASK_ROUTES["observations.expire_stages"]["queue"]
 
-    def job_state(field):
-        job.refresh_from_db()
-        return getattr(job, field)
-
-    with path.open("rb") as held:
-        fcntl.flock(held.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-        runtime.worker()
-        dispose.apply_async(args=[target.pk], retry=False)
+    def sweep():
+        after = clock()
+        expire_import_stages.apply_async(retry=False)
+        # A failed sweep does not record a SUCCESS pulse. The solo Worker handles
+        # this trailing job on the same FIFO history queue after the sweep returns.
+        expire_research.apply_async(queue=history, retry=False)
         wait_for(
-            "Worker to reject outstanding reader",
-            lambda: job_state("error_code") == "cleanup_failed",
+            "history Worker to consume cleanup",
+            lambda: ServicePulse.objects.filter(
+                component="worker", queue=history, consumed_at__gte=after
+            ).exists(),
             seconds=10,
         )
+
+    with path.open("rb") as reader:
+        fcntl.flock(reader.fileno(), fcntl.LOCK_SH)
+        sweep()
         require(
-            job.completed_at is None and path.exists() and os.fstat(held.fileno()).st_nlink == 1,
-            "reader_open_but_disposition_complete",
+            state(expiring) == "cleanup_pending" and os.fstat(reader.fileno()).st_nlink == 1,
+            "reader_file_lost",
         )
-    result["worker_open_reader"] = {"pending": True, "error": "cleanup_failed", "links": 1}
-    with reject_observation_write(DispositionJob, "UPDATE", "NEW.completed_at IS NOT NULL"):
-        dispose.apply_async(args=[target.pk], retry=False)
-        wait_for("Worker to unlink before injected rollback", lambda: not path.exists(), seconds=10)
-        with observe_db() as sql:
-            sql.execute("SET LOCAL lock_timeout = '3s'")
-            stage_state = sql.execute(
-                "SELECT state FROM observations_stagedinput WHERE id=%s FOR UPDATE", [stage.pk]
-            ).fetchone()
-            job_state_sql = sql.execute(
-                "SELECT completed_at, error_code FROM observations_dispositionjob WHERE id=%s",
-                [job.pk],
-            ).fetchone()
+    with reject_observation_write(StagedInput, "UPDATE", "NEW.state = 'cleared'"):
+        sweep()
         require(
-            stage_state == ("ready",) and job_state_sql == (None, "cleanup_failed"),
-            "disposition_rollback_published_completion",
+            not path.exists() and state(expiring) == "cleanup_pending", "rollback_lost_obligation"
         )
-    result["after_injected_pg_rollback"] = {
-        "path_present": False,
-        "pg_stage_state": "ready",
-        "pg_job_completed": False,
-    }
-    dispose.apply_async(args=[target.pk], retry=False)
-    complete = wait_for(
-        "Worker to reconcile expired file", lambda: job_state("completed_at"), seconds=10
-    )
-    with observe_db() as sql:
-        states = sql.execute(
-            "SELECT id, state FROM observations_stagedinput WHERE id IN (%s,%s)",
-            [stage.pk, keep.pk],
-        ).fetchall()
+    sweep()
+    require(state(expiring) == "cleared" and not path.exists(), "worker_stage_expiry_incomplete")
+    sweep()
     require(
-        dict(states) == {stage.pk: "cleared", keep.pk: "ready"}
-        and not os.path.lexists(path)
-        and read_stage(independent, keep_path) == content,
-        "worker_file_disposition_incomplete",
+        state(expiring) == "cleared"
+        and state(independent) == "ready"
+        and keep.read_bytes() == content,
+        "independent_or_replayed_expiry",
     )
-    after = clock()
-    dispose.apply_async(args=[target.pk], retry=False)
-    history_queue = runtime.queue.removesuffix(".fixture") + ".history"
-    wait_for(
-        "Worker to complete idempotent rescan",
-        lambda: ServicePulse.objects.filter(
-            component="worker", queue=history_queue, consumed_at__gte=after
-        ).exists(),
-        seconds=10,
-    )
-    require(
-        job_state("completed_at") == complete and not os.path.lexists(path),
-        "repeat_file_disposition",
-    )
-    result["after_worker_sweeps"] = {
-        "completed_at": complete.isoformat(),
-        "old_path_present": False,
-        "old_pg_state": "cleared",
-        "independent_pg_state": "ready",
-        "independent_readable": True,
+    checks["worker_stage_expiry"] = {
+        "open_reader_preserved": True,
+        "unlink_then_pg_rollback_recovered": True,
+        "independent_preserved": True,
         "idempotent": True,
     }
     runtime.beat()

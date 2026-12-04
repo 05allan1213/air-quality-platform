@@ -70,6 +70,8 @@ python3.13 -B scripts/s07_v12_index.py | cmp docs/verification/S07_V12.json -
 
 ## 受控备份和隔离恢复
 
+> 此节仅为 S07 历史收据的操作说明。以下签认接口、处置与恢复命令不再提供；现行入口和来源边界见 [08.10 宿主说明](S07.md#2-宿主配置与一次性准备)。旧包原地保全，不用新工具导入相同业务库。
+
 备份操作者须有 `accounts.manage_backups`，权利保管人须由包外信任配置指定并有 `observations.manage_grants`。操作者在每个段的产品、地区、对象、指标、日期和字段范围内核 `backup` 及 `retain_normalized`，恢复时再核 `restore`。应用使用自有 `S06_BACKUP_DIR`，只读访问 `S06_AUTHORITY_DIR`。保管人另行持有现行条款、可信锚、主体映射、签发记录及离线私钥。原段、签认及身份凭证留在各自受控介质上。
 
 1. 在已验证归属的实例中，操作者用已登录会话和 CSRF 向 `/api/v1/admin/backup-products/<product_id>/segments/` POST `{"scope":{"geography":"F-city","object_code":"001","indicator":"CO","start":"2024-01-01","end":"2024-01-02"}}`。`201` 返回 `operation_id`，准备中的段尚不可读取。公开 F 样例使用规范化数据。

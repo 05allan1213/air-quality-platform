@@ -4,15 +4,15 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import timedelta
 from urllib.parse import urlencode
-from zoneinfo import ZoneInfo
 
 from django.db import transaction
 from django.db.models import Case, DateTimeField, F, Func, Q, When
 from django.urls import path
 
+from .dataset_reads import directory_rows, is_authored_fixture, uses_batch_source
 from .models import City, SiteEpoch
 from .normalization import INDICATORS, REPORT_KIND, WINDOWS
-from .policy import Denied, Scope
+from .policy import Denied
 from .queries import pk
 from .s04_http import (
     decode_cursor,
@@ -24,6 +24,7 @@ from .s04_http import (
     read_view,
 )
 from .selection import TICK, ReadContext
+from .uci_source import is_uci_product
 
 HOURLY = "hourly_label_unspecified"
 HOUR = timedelta(hours=1)
@@ -62,10 +63,11 @@ def history_link(product, entity, window, indicators, start, end, **series):
 
 
 def epoch_queryset(product):
-    return SiteEpoch.objects.select_related("station", "city").filter(
+    qs = SiteEpoch.objects.select_related("station", "city").filter(
         station__source_id=product.source_id,
         city__source_id=product.source_id,
     )
+    return directory_rows(product, qs, station=True)
 
 
 def station_rows(ctx, product, epoch_ids, indicators, as_of):
@@ -123,6 +125,9 @@ def _codes_at(segments, reference):
 
 
 def _coordinates(ctx, product, epoch, at, codes):
+    if not is_authored_fixture(product):
+        # Current CNEMC identities and historical UCI reporting sites do not supply a verified CRS.
+        return None
     if (
         not codes
         or epoch.certainty not in {"confirmed", "documented"}
@@ -137,23 +142,7 @@ def _coordinates(ctx, product, epoch, at, codes):
         or not (-180 <= epoch.longitude <= 180 and -90 <= epoch.latitude <= 90)
     ):
         return None
-    reference = _directory_instant(epoch.active_period, at)
-    day = reference.astimezone(ZoneInfo(product.source_timezone)).date()
-    if any(
-        ctx.basis(
-            product,
-            Scope(epoch.city.geography, code, indicator, day, day + timedelta(days=1)),
-            {"coordinates"},
-        )
-        for code in codes
-        for indicator in INDICATORS[product.shape]
-    ):
-        return {
-            "longitude": str(epoch.longitude),
-            "latitude": str(epoch.latitude),
-            "crs": epoch.crs,
-        }
-    return None
+    return {"longitude": str(epoch.longitude), "latitude": str(epoch.latitude), "crs": epoch.crs}
 
 
 def _site_projection(ctx, product, epoch, at, codes):
@@ -243,12 +232,10 @@ def _catalog_page(ctx, product, candidates, at, controls, route, conditions, *, 
 
 def directory_permitted(ctx, product, city, at):
     """A broadly authorized product may provide a genuinely empty directory."""
-    day = at.astimezone(ZoneInfo(product.source_timezone)).date()
-    return any(
-        ctx.basis(
-            product, Scope(city.geography, "*", indicator, day, day + timedelta(days=1)), CATALOG
-        )
-        for indicator in INDICATORS[product.shape]
+    return (
+        uses_batch_source(product)
+        and (product.current_publication or is_authored_fixture(product) or is_uci_product(product))
+        and epoch_queryset(product).filter(city=city).exists()
     )
 
 

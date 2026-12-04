@@ -4,8 +4,9 @@ import re
 from uuid import UUID
 
 from collection import cnemc_jobs, control, s08_schedule, services
-from collection.admission import LEDGER, bounds, lock_job, parse_hour, selected_use
+from collection.admission import bounds, lock_job, parse_hour
 from collection.models import ControlEvent, Run
+from collection.queries import ledger_runs
 from django.core import signing
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import DatabaseError
@@ -21,9 +22,8 @@ from observations.models import (
     QualityIssue,
     Source,
     Station,
-    UseGrant,
 )
-from observations.policy import RAW, Denied, Scope, actor, locked_catalog_product
+from observations.policy import Denied, Scope, actor
 from observations.s04_http import fingerprint
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
@@ -33,6 +33,7 @@ from .governance import command, replay
 from .limits import limited
 from .models import GovernanceAction
 from .research_session import request_transaction
+from .s08_object_audit_scope import StationTarget
 
 
 def found(value):
@@ -95,30 +96,19 @@ def run_status(run):
     }
 
 
-def run_use(run, now):
+def run_use(run):
     """Disclosure of one's submission is distinct from permission to fetch again."""
-    job, window = run.job, run.window
+    job = run.job
     intent = services.intent(run)
     if (
-        job.disposed
-        or window.disposed
-        or run.request_state == "disposed"
-        or cnemc_jobs.endpoint_for(job, intent) != run.endpoint
+        cnemc_jobs.endpoint_for(job, intent) != run.endpoint
+        or not ledger_runs(job.product).filter(pk=run.pk).exists()
     ):
         raise Denied("not_found")
     actor(run.actor_id, "run_collection")
     actor(run.executor_id, "run_collection")
     if intent == "review":
         actor(run.actor_id, "review_observation")
-    selected_use(
-        job,
-        window.target_start,
-        window.target_end,
-        "retain_normalized",
-        LEDGER,
-        now,
-        job.product.usegrant_set.filter(revoked_at=None),
-    )
 
 
 def manual_run(request, target, data):
@@ -148,7 +138,8 @@ def manual_run(request, target, data):
     ) != bounds(run.job, when):
         raise Denied("not_found")
     session = control.lock_principals(request, {run.executor_id})
-    run_use(run, session.finish(()))
+    session.finish(())
+    run_use(run)
     return {
         "state": "submitted",
         "action": run.reason,
@@ -196,9 +187,9 @@ def redeliver(request, target, data):
     session = control.lock_principals(request, {run.actor_id, run.executor_id})
     record = found(control.previous(run.job, args, "run", run, session.user_id))
     control_record(record, run.job, run=run)
-    now = session.finish(())
+    session.finish(())
     control.manager(session.user_id)
-    run_use(run, now)
+    run_use(run)
     return {**governance_result(record), **run_status(run)}
 
 
@@ -289,6 +280,8 @@ def quality(request, target, data):
         raise Denied("not_found")
     initial = found(QualityIssue.objects.filter(pk=target).first())
     product = rules.product_lock(initial.product_id)
+    if correcting and rules.uses_source_lineage(product):
+        raise Denied("not_found")
     key = rules.lock_key(product, initial, proof[5][1] if mapping else None)
     event = found(
         QualityIssue.objects.select_for_update().filter(pk=target, product=product).first()
@@ -313,13 +306,10 @@ def quality(request, target, data):
             .first()
         )
         after = getattr(decision, f"{relation}_after")
-    now = session.finish(())
+    session.finish(())
     rules.user_permission(session.user_id, "accounts.adjudicate_quality")
-    grants = list(product.usegrant_set.filter(revoked_at=None))
-    scope = rules.checks(event, product, key, grants, now, raw=mapping)
-    if mapping:
-        rules.review_retained(product, Scope.from_issue(proof[5][5]), RAW, now, grants)
-    impact = rules.receipt_impact(record, product, event, key, scope, after, proof, grants, now)
+    scope = rules.checks(event, product, key)
+    impact = rules.receipt_impact(record, product, event, key, scope, after, proof)
     return governance_result(record) | {"impact": impact}
 
 
@@ -344,47 +334,26 @@ def station_change(request, target, data):
         .filter(pk=proof[3][0], source_id=source_id, level="station")
         .first()
     )
-    found(Station.objects.select_for_update().filter(pk=target, source_id=source_id).first())
+    station = found(
+        Station.objects.select_for_update().filter(pk=target, source_id=source_id).first()
+    )
     session = control.lock_principals(request)
     parameter = salted_hmac(rules.PROFILE, fingerprint(proof), algorithm="sha256").hexdigest()
     record = found(replay(session.user_id, args, "station", target, parameter=parameter))
-    if record.after_state == "applied":
-        found(
-            CatalogChange.objects.filter(action=record, identifier__station_id=target)
-            .filter(change__product=product)
-            .values_list("pk", flat=True)
-            .first()
-        )
     # A blocked edit changes no directory row. Its optional conflict issues can
     # later be adjudicated, so their mutable last_action cannot identify the command.
-    elif record.after_state != "mapping_review_required":
+    if record.after_state not in {"applied", "mapping_review_required"}:
         raise Denied("not_found")
     now = session.finish(())
     rules.user_permission(session.user_id, "accounts.manage_catalog")
     rules.allowed(product, [Scope.from_issue(span) for span in proof[5]], now)
-    return governance_result(record)
-
-
-def grant_withdraw(request, target, data):
-    args = command(data, {"withdraw"}, {"terms_ended", "retention_withdrawn", "rights_review"})
-    owned_command(request, args, target_kind="use_grant", target=str(target))
-    product_id = found(
-        UseGrant.objects.filter(pk=target).values_list("product_id", flat=True).first()
-    )
-    product, _ = locked_catalog_product(product_id)
-    found(
-        UseGrant.objects.filter(
-            pk=target,
-            product=product,
-            revoked_at__isnull=False,
-            revoked_by_id=request.user.pk,
-            revoke_reason=args["reason_code"],
-        ).first()
-    )
-    session = control.lock_principals(request)
-    record = found(replay(session.user_id, args, "use_grant", target))
-    session.finish(())
-    actor(session.user_id, "manage_grants")
+    if record.after_state == "applied":
+        # The source lock fences both directory effects so an intact origin cannot
+        # stand in for missing or inconsistent destination evidence.
+        products = Product.objects.filter(source_id=source_id, level="station")
+        if not CatalogChange.objects.filter(action=record, change__product=product).exists():
+            raise Denied("not_found")
+        found(StationTarget(station, products).authorized_record(record, now, ()))
     return governance_result(record)
 
 
@@ -396,7 +365,6 @@ LOOKUPS = {
     "schedule": schedule,
     "quality": quality,
     "station_change": station_change,
-    "grant_withdraw": grant_withdraw,
 }
 
 

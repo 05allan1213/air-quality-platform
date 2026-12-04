@@ -728,10 +728,6 @@ def permission_change(p, account, reader, archivist, job):
         assert status == 403
     p.equal(tag, "refused requests did not reach provider", p.count("C"), count)
     p.compose("stop", "-t", "3", "worker", "worker-b")
-    acquire = p.sql(
-        """SELECT id FROM observations_usegrant WHERE product_id=(SELECT id FROM observations_product WHERE code='C') AND operation='acquire_online' AND revoked_at IS NULL"""
-    )
-    assert acquire.isdigit()
     run, window = identification(p.post(tag, account, job, at))
     p.sql("UPDATE auth_user SET is_active=false WHERE username='collector'")
     try:
@@ -750,26 +746,23 @@ def permission_change(p, account, reader, archivist, job):
         )
     finally:
         p.sql("UPDATE auth_user SET is_active=true WHERE username='collector'")
-    p.script("C", {"gate": "rights-withdrawn", "body": city_packet(at)})
+    p.script("C", {"gate": "product-paused", "body": city_packet(at)})
     arrived, window2 = identification(p.post(tag, account, job, at))
-    p.hit("rights-withdrawn")
-    p.shell(f"""
-from django.contrib.auth.models import User
-from observations.policy import revoke_grant
-revoke_grant(User.objects.get(username='collector').pk,{int(acquire)},'synthetic withdrawal while in flight')
-""")
+    p.hit("product-paused")
+    product = "WHERE code='C' AND source_id=(SELECT id FROM observations_source WHERE namespace='s03.fixture')"
+    p.sql(f"UPDATE observations_product SET collection_pause='operator_pause' {product}")
     try:
-        p.release("rights-withdrawn")
+        p.release("product-paused")
         result = p.settled(arrived)
         p.equal(
             tag,
-            "no writes from response returned after acquire withdrawal",
+            "no writes from response returned after the product was paused",
             [p.accepted_count(window2), p.receipt_count(arrived), p.count("C") - count],
             [0, 0, 1],
         )
         p.record(
             tag,
-            "late response after rights change",
+            "late response after product pause",
             [result["status"], result["error_code"], result["request_state"]],
         )
         assert result["status"] in ("failed", "paused")
@@ -780,10 +773,7 @@ revoke_grant(User.objects.get(username='collector').pk,{int(acquire)},'synthetic
                 f"UPDATE collection_run SET occupied_until=clock_timestamp() WHERE id='{arrived}'"
             )
     finally:
-        # Restore authority for independent scenarios in this disposable dataset only.
-        p.sql(
-            f"UPDATE observations_usegrant SET revoked_at=NULL,revoked_by_id=NULL,revoke_reason='' WHERE id={int(acquire)}"
-        )
+        p.sql(f"UPDATE observations_product SET collection_pause='' {product}")
 
 
 def request_scope_and_budget(p, account, job):
@@ -793,18 +783,13 @@ def request_scope_and_budget(p, account, job):
     site_job = register_job(p, "S")
     trend_job = register_job(p, "T")
     starting = {shape: p.count(shape) for shape in "LCST"}
-    for shape, target, replacement in (
-        ("L", list_job, "geography='f-001'"),
-        ("S", site_job, "object_code='101'"),
-        (
-            "T",
-            trend_job,
-            f"data_from='{at.date().isoformat()}',data_until='{(at.date() + timedelta(days=1)).isoformat()}'",
-        ),
-    ):
-        selector = f"WHERE operation='acquire_online' AND product_id=(SELECT id FROM observations_product WHERE code='{shape}')"
-        p.sql(f"UPDATE observations_usegrant SET {replacement} {selector}")
-        try:
+    source = "WHERE namespace='s03.fixture'"
+    previous_limits = json.loads(
+        p.sql(f"SELECT collection_limits FROM observations_source {source}")
+    )
+    p.sql(f"UPDATE observations_source SET collection_limits=NULL {source}")
+    try:
+        for shape, target in (("L", list_job), ("S", site_job), ("T", trend_job)):
             # UTC midnight always makes the 24-label selection straddle two dates.
             target_at = at.replace(hour=0) if shape == "T" else at
             code, body = account.call(
@@ -816,17 +801,13 @@ def request_scope_and_budget(p, account, job):
                     "reason": "manual",
                 },
             )
-            p.record(tag, f"narrow {shape} acquisition rights", [code, body])
-            assert code == 403
-            p.equal(tag, f"narrow {shape} rights HTTP hits", p.count(shape), starting[shape])
-        finally:
-            p.sql(
-                f"UPDATE observations_usegrant SET geography='*',object_code='*',data_from='0001-01-01',data_until='9999-12-31' {selector}"
-            )
-    source = "WHERE namespace='s03.fixture'"
-    previous_limits = json.loads(
-        p.sql(f"SELECT collection_limits FROM observations_source {source}")
-    )
+            p.record(tag, f"{shape} with unconfigured source limits", [code, body])
+            assert code == 403 and body["code"] == "unconfirmed_limits"
+            p.equal(tag, f"{shape} unconfigured source HTTP hits", p.count(shape), starting[shape])
+    finally:
+        p.sql(
+            f"UPDATE observations_source SET collection_limits='{json.dumps(previous_limits)}' {source}"
+        )
     limits = previous_limits | {"max_requests": 1, "period_seconds": 60, "min_interval_seconds": 0}
     reservations = f"""
         SELECT count(*) FROM collection_run r JOIN collection_job j ON j.id=r.job_id

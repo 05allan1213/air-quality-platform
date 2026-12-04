@@ -104,6 +104,7 @@ def measure(root, runtime):
             row["N"] == row["correct"] == 50
             and row["overlap"]["max"] == 5
             and row["warmup_errors"] == 0
+            and row["within_hot_budget"]
             for row in reports.values()
         )
         emit(
@@ -115,7 +116,7 @@ def measure(root, runtime):
                 "run": manifest["run"],
             },
         )
-        require(correct, "v13_host_sample_or_content")
+        require(correct, "v13_host_sample_content_or_budget")
     except Exception as exc:
         if not (folder / "result.json").exists():
             emit(

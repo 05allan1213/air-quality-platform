@@ -144,9 +144,7 @@ class SessionCheck:
         # Recheck the complete frozen basis on the same PG clock as the session and
         # principal. The locked user was just revalidated above.
         for relation in relations:
-            access = relation.access
-            if access.evaluate(access.obligations, now) != access.basis:
-                raise Denied()
+            relation.access.recheck(now)
         return now
 
     def verify(self, user, row, now):

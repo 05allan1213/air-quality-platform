@@ -342,7 +342,7 @@ def verify_services(root, network):
     from django.utils import timezone
     from django_celery_beat.models import IntervalSchedule, PeriodicTask
     from redis.exceptions import ConnectionError as RedisConnectionError
-    from s06_runtime_cases import verify_file_disposition, verify_window_wait
+    from s06_runtime_cases import verify_file_expiry, verify_window_wait
     from samples.models import FixtureObservation, FixtureRun
 
     receipt = {
@@ -532,7 +532,7 @@ def verify_services(root, network):
                 web, web=healthy, pg=healthy, redis=healthy, worker=healthy, beat=healthy
             )
             verify_window_wait(runtime, web, user, checks)
-            verify_file_disposition(runtime, user, checks)
+            verify_file_expiry(runtime, user, checks)
             postgres_failure(runtime, web, checks)
         receipt["result"] = "PASS"
     except (AssertionError, IsolationError, OSError, subprocess.SubprocessError) as exc:

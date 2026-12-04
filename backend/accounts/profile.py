@@ -41,7 +41,6 @@ CAPABILITY_REQUIREMENTS = (
     ),
     ("import_history", ("observations.import_history",), False),
     ("diagnose_operations", ("accounts.diagnose_operations",), False),
-    ("manage_grants", ("observations.manage_grants",), False),
     ("manage_accounts", ("accounts.manage_accounts",), True),
     ("maintain_city_search_alias", (MAINTAIN_CITY_ALIAS,), True),
 )

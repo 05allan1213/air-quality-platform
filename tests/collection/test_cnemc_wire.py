@@ -88,7 +88,7 @@ def requests(monkeypatch):
     ],
 )
 def test_request_contract(settings, requests, endpoint, method, path, query, form):
-    settings.CNEMC_MODE = "limited"
+    settings.CNEMC_MODE = "periodic"
     body, fetched = cnemc.fetch(endpoint, CODE, AREA, TARGET, synthetic=False)
     (request,) = requests
     assert body == b"[]" and fetched.tzinfo is UTC
@@ -105,10 +105,11 @@ def test_request_contract(settings, requests, endpoint, method, path, query, for
 
 
 def test_switches_and_invalid_params_do_not_send(settings, requests):
-    settings.CNEMC_MODE = "off"
     settings.CNEMC_FIXTURE_HTTP = False
-    with pytest.raises(WireError, match="unregistered_profile"):
-        cnemc.fetch("A01", "", "", TARGET, synthetic=False)
+    for mode in ("off", "limited"):
+        settings.CNEMC_MODE = mode
+        with pytest.raises(WireError, match="unregistered_profile"):
+            cnemc.fetch("A01", "", "", TARGET, synthetic=False)
     with pytest.raises(WireError, match="unregistered_profile"):
         cnemc.fetch("A01", "", "", TARGET, synthetic=True)
     settings.CNEMC_MODE = "periodic"
@@ -118,6 +119,7 @@ def test_switches_and_invalid_params_do_not_send(settings, requests):
     with pytest.raises(WireError, match="invalid_target"):
         cnemc.fetch("A10", "", "", TARGET + timedelta(minutes=1), synthetic=False)
     assert requests == []
+    settings.CNEMC_MODE = "off"
     settings.CNEMC_FIXTURE_HTTP = True
     cnemc.fetch("A03", "CITY-F", AREA, TARGET, synthetic=True)
     assert requests[0].url.host == "s03-origin"

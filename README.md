@@ -48,7 +48,7 @@ docker compose ps -a
 curl --fail --retry 10 --retry-connrefused http://127.0.0.1:8000/health/ready/
 ```
 
-如果 8000 已占用，修改 `.env` 的 `WEB_PORT` 并对下文示例使用同一端口。PG 和 Redis 仅使用内部网络。`migrate` 退出码应为 `0`，Web、Worker、PostgreSQL 和 Redis 四个服务保持运行。手工投递 F 的示例只启动这四个常驻服务。基础或正式 Compose 需要 Beat 时，先在该独立实例登记 PG、Redis 与锁文件，再启动整组。见 [S07 运维手册](docs/operations/S07.md#4-compose-与-beat-切换)。`{"web":"ok","pg":"ok"}` 表示 Web 可读 PG。迁移只预置三项 F 许可，观测表初始为零行。
+如果 8000 已占用，修改 `.env` 的 `WEB_PORT` 并对下文示例使用同一端口。PG 和 Redis 仅使用内部网络。`migrate` 退出码应为 `0`，Web、Worker、PostgreSQL 和 Redis 四个服务保持运行。手工投递 F 的示例只启动这四个常驻服务。基础或正式 Compose 需要 Beat 时，先在该独立实例登记 PG、Redis 与锁文件，再启动整组。见 [S07 运维手册](docs/operations/S07.md#4-compose-与-beat-切换)。`{"web":"ok","pg":"ok"}` 表示 Web 可读 PG。新库初始化仅登记全国 L 产品身份，没有批准记录、真实观测或启用的采集作业；全国页此时显示无数据。
 
 PG 初始化密码和应用角色密码独立。首次初始化时，应用角色获得本应用库的所有权。已有卷保留原角色和密码，重建时继续使用原 `.env` 和同一 Compose 项目名。Web、Worker、Beat 和迁移共用同一镜像。此基础配置的 Web 是单进程 Django 开发服务，`DEBUG=False`。默认回环 HTTP 使用 `COOKIE_SECURE=0`，HTTPS 环境应设为 `1`。
 
@@ -97,14 +97,14 @@ admin.call(AUTH + 'logout/', {})
 PY
 ```
 
-将示例中的 `admin` 换成实际管理员用户名。另一个选择是让维护者在可信 Django shell 中给活动的日常操作账号单独授予 `samples.run_fixture`。`is_staff` 本身没有该权限，所有账号均须通过当前 F 用途检查。普通注册、登录、任务触发分别限每 60 秒 8、12、12 次，前两者按直连来源计数，触发按账号计数。
+将示例中的 `admin` 换成实际管理员用户名。维护者也可在可信 Django shell 中给活动账号授予 `samples.run_fixture`。`is_staff` 本身没有该权限。此入口只执行固定的自编 CO 样本，不接受其他数据，不需要来源审批。普通注册、登录、任务触发分别限每 60 秒 8、12、12 次，前两者按直连来源计数，触发按账号计数。
 
 | 请求 | 结果 |
 |---|---|
 | `POST /api/v1/admin/fixture-runs/`，JSON 为 `{"fixture_key":"co-hour-v1","reason":"local_verification"}` | `202` 返回 `run_id`。执行结果由 Worker 在 PG 中记录 |
 | `GET /api/v1/fixtures/observations/?product=F&observed_at=2001-02-03T00:00:00Z` | 观测日期来自夹具。`1250 µg/m³` 换算为 `"1.250" mg/m³`，区间为 `23:00Z` 至次日 `00:00Z`，左闭右开 |
 | 将时刻换成 `2001-02-03T01:00:00Z` | `200`、`count=0`、`no_observation_at_time`。时间参数必须带时区，URL 中的 `+` 需要编码为 `%2B` |
-| 匿名读取、普通用户触发、无效 CSRF、缺用途 | `403`，分别返回 `not_authenticated`、`permission_denied`、`csrf_failed`、`use_denied` |
+| 匿名读取、无具名权限的用户触发、无效 CSRF | `403`，分别返回 `not_authenticated`、`permission_denied`、`csrf_failed` |
 
 ## 按 UUID 对账与保卷重建
 
@@ -161,7 +161,7 @@ python3.13 scripts/verify_s02.py --uci-archive "$S02_UCI_ZIP" --profile uci501-e
 
 ### 在已明确授权的本地项目导入
 
-由受信维护者执行登记。`--actor` 指定活动账号，登记和撤回需要 `observations.manage_grants`，暂存及提交需要 `observations.import_history`，治理还需要 `observations.review_observation`。系统另按产品、用途、受众、日期、对象和字段核对当前来源许可。注册命令重复运行会保留已有的撤回记录。
+由有 `accounts.manage_catalog` 权限的维护者执行登记。`--actor` 指定活动账号，暂存及提交需要 `observations.import_history`，审阅需要 `observations.review_observation`。登记复用 UCI 数据集的出处和署名。暂存、接收与读取均追溯取得时的资料版本，不创建逐用途批准。
 
 ```bash
 docker compose exec worker python backend/manage.py s02_register_uci --actor "$S02_OPERATOR"
@@ -182,35 +182,23 @@ status, result = session.call(
 print(status, result)
 ```
 
-`202` 和投递状态未确认的 `503` 都返回可对账的 `attempt_id`。在可信终端查询 `observations.models.ImportAttempt` 的 `state`、`error_code`、`batch_id` 和 `finished_at`。需要重投时用原账号执行 `docker compose exec worker python backend/manage.py s02_redeliver --actor "$S02_OPERATOR" --attempt "$ATTEMPT_ID"`。Worker 在每次实际打开文件及入库时重查许可。已终结的尝试保留原结果。暂存过期或失败后，需要重新暂存获权原件。
+`202` 和投递状态未确认的 `503` 都返回可对账的 `attempt_id`。在可信终端查询 `observations.models.ImportAttempt` 的 `state`、`error_code`、`batch_id` 和 `finished_at`。需要重投时用原账号执行 `docker compose exec worker python backend/manage.py s02_redeliver --actor "$S02_OPERATOR" --attempt "$ATTEMPT_ID"`。Worker 在打开文件及写入时核对操作者及已登记的来源资料。已终结的尝试保留原结果；暂存过期后需重新暂存原件。
 
 普通登录用户用 `GET /api/v1/observations/current/` 精确查一笔。指定 `product` 和 `site_epoch` 的数据库 ID（城市层用 `city`），再指定 `indicator=CO`、`report_kind=hourly`、`window_definition=hourly_label_unspecified`、`standard_series=not_applicable`、`observed_at=2013-02-28T16:00:00Z`。日报用 `local_report_date`。自制 F 请求另带 `scope=synthetic`。授权治理读 `GET /api/v1/admin/observation-evidence/` 指定 `product` 及 `batch`、`station_key` 或 `city_key` 之一，用 `after` 继续读取。只返回仍获准查看的字段。UCI 署名随观测和治理响应提供。
 
-### 撤回与恢复
-
-Worker 独享 `32 MiB` 的 `/run/s02-history` tmpfs，每个暂存件有 20 分钟操作期限。撤权命令先提交授权失效，再核对该产品的独立留存依据、数据库明细及暂存件。仅在有明确授权的目标项目执行。运行器的撤回及故障演练仅使用其自有资源。
-
-```bash
-docker compose exec worker python backend/manage.py s02_revoke_grant \
-  --actor "$S02_OPERATOR" --grant "$GRANT_ID" --reason local_withdrawal
-docker compose exec worker python backend/manage.py s02_dispose_due
-```
-
-限期后可恢复处置的依据以 `expiry_mode=recoverable` 登记，使用资格在数据库截止时刻终止。`DispositionJob.completed_at` 标记数据库与文件已实际核对。漏投和清理失败保留 PG 待办，由 Worker 启动核查、Beat 补偿或上述命令重试。要求在整机停机期间物理删除的硬期限无法由本地部署保证，系统在写入时拒绝该项保存依据。平台内控撤回不改变 UCI 已发布的 CC BY 4.0 许可。详见 S02 实施计划（`docs/plans/S02_IMPLEMENTATION_PLAN.md`） 和 S02 开发验证报告（`docs/verification/S02.md`）。
+Worker 的 `/run/s02-history` 是受限的暂存目录，文件不是长期档案。V4 已退役旧的来源撤权及全库清扫命令；勿按历史 S02 验证报告清理已有库。保留和恢复边界见 [V4.0](docs/backend-remediation/08.10/02_SYSTEM_DESIGN_V4.md) 和 [隔离验证](docs/backend-remediation/08.10/VERIFICATION.md)。
 
 ## S03 离线采集与窗口对账
 
-在仓库根目录运行下面的验证器，可从一次管理员 HTTP 请求追到 Worker、模拟来源、PG 批次和窗口对账。验证器创建独占的 Compose 项目和 PG 卷，给测试 Worker 接入只在内部网络可见的 `s03-origin`。测试完毕后释放自有资源，JSON 收据留在 `tmp/s03-evidence/<项目名>/`。首次构建所需的镜像及锁定包须在本机可用。
+从仓库根目录运行隔离验证器，可从管理员 HTTP 请求追到 Worker、模拟来源、PG 批次和窗口。运行器使用任务专用 PostgreSQL、Redis 和回环来源；结束后清理自有服务，收据保留在 `tmp/s06-evidence/<run>/runtime.json`。
 
 ```bash
-python3.13 scripts/verify_s03.py                  # V01～V19，F / 注入故障
-python3.13 scripts/verify_s03.py --case V08       # Redis 投递和同 UUID 恢复
-python3.13 scripts/verify_s03.py --case V10       # 分块回滚、重新取得响应、ACK 前退出
+.venv/bin/python -B scripts/verify_s06.py collection
 ```
 
 默认 Compose 的 Worker 监听 `s01.fixture,s02.history,s03.collection`。排期、运行预算及完成事实在 PostgreSQL 中。空库的在线 Job 数为 0。原 S03 的四种 F 契约使用 `s03.fixture` 命名空间。`f-exact-v1` 的模拟来源能按原标签取数，`f-latest-v1` 仅能取当前包。真实来源的许可、回溯能力与联网验收单列在验证报告（`docs/verification/S03.md`）。
 
-CNEMC 接入复用采集 Worker 实现和 PostgreSQL 账本。首次实源 A03 使用独立验收项目和专用 TLS 出口。运行 `python3.13 scripts/verify_cnemc.py`，可用内网合成来源验证 L、C、按城 S、全国 S 和 T。正式访问默认关闭，实源登记、限定验证与 S04 精确读取参数见操作说明（`docs/operations/CNEMC.md`）。
+CNEMC 接入复用采集 Worker 和 PostgreSQL 账本。用 `.venv/bin/python -B scripts/r08_l_chain.py` 与 `.venv/bin/python -B scripts/r0810_station_chain.py` 复验 L、C、按城 S、全国 S 和 T 的 F 链。正式访问默认关闭，[操作说明](docs/operations/CNEMC.md)列出来源版本、实源范围和精确读取参数。
 
 ### 产品及时间
 
@@ -225,7 +213,7 @@ CNEMC 接入复用采集 Worker 实现和 PostgreSQL 账本。首次实源 A03 �
 
 ### 操作及恢复
 
-以下请求在已经登记了合成目录、完整来源许可和配额的隔离项目中使用。可从 `s03_register_job --help` 查看建立初始停用 Job 的参数。登记及管理需要 `observations.manage_collection`，实际执行主体和发起者需要 `observations.run_collection`。来源准入分别核整包获取、指定范围处理与留存。治理读和独立复核另需 `observations.review_observation`。POST 使用登录 Session 与当前 CSRF 令牌。
+以下请求在已经登记合成目录及来源预算的隔离项目中使用。可从 `s03_register_job --help` 查看建立初始停用 Job 的参数。登记及管理需要 `observations.manage_collection`，实际执行主体和发起者需要 `observations.run_collection`，审阅另需 `observations.review_observation`。POST 使用登录 Session 与当前 CSRF 令牌。
 
 | 入口 | 请求与操作结果 |
 |---|---|
@@ -236,7 +224,7 @@ CNEMC 接入复用采集 Worker 实现和 PostgreSQL 账本。首次实源 A03 �
 
 收到 503 且带 `run_id` 时先按该 UUID 查 PG。`unsent` 表示还未预留访问，`possible` 表示已预留且可能送达来源，`responded` 表示已有响应证据。Redis 恢复后可运行 `docker compose exec worker python backend/manage.py s03_reconcile_due`，Worker 启动及已登记的 Beat 扫描也会恢复待办。真正重新获取使用新的 Run、前驱关联和独立预算。进程崩溃后保留已经提交的块，后继重新取得来源响应。
 
-来源配额不足时，原 Run 显示 `pending / unsent / budget_exhausted`。`next_retry_at` 是依据 PG 预留及当前许可算出的下一次检查时间。Beat 到期后复核权限、暂停和窗口，再投递同一 UUID。等待本身保持原 `attempt`，已预留且可能发出的访问仍计入尝试。响应为 `quality_only` 时，可按 Batch 核对获准的质量问题。`partial` 可能同时包含可用格和无法归属的子项。
+来源预算不足时，原 Run 显示 `pending / unsent / budget_exhausted`。`next_retry_at` 根据 PG 预留、间隔和滚动周期计算。Beat 到期后复核权限、暂停和窗口，再投递同一 UUID。等待本身保持原 `attempt`，已预留且可能发出的访问仍计入尝试。响应为 `quality_only` 时，可按 Batch 核对质量问题。`partial` 可能同时包含可用格和无法归属的子项。
 
 升级已有 S03 验证库时，先停止该项目的 Beat 和 Worker 并暂停新触发，再运行 `python backend/manage.py migrate`，然后启动新版本。`collection.0006` 按旧账本中明确 `unsent` 且无预留的配额拒绝校正重试序号，为可恢复的链尾登记到期复查。降级迁移保留已校正的数据。
 

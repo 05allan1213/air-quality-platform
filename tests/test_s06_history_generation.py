@@ -1,18 +1,28 @@
 """Exercise the UCI input lifecycle with synthetic bytes in a private directory."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from io import BytesIO
 from queue import Queue
 from threading import Event
 
 import pytest
 from django.db import transaction
+from legacy_receipts import grant_count
 from observations import history, import_uci, revisions
-from observations.disposition import dispose_due
-from observations.models import Batch, DispositionJob, ImportAttempt, Receipt, StagedInput
+from observations.models import (
+    Batch,
+    ImportAttempt,
+    Receipt,
+    SiteEpoch,
+    StagedInput,
+    StationObservation,
+    StationRevision,
+)
 from observations.normalization import BatchContext, normalize
-from observations.policy import Denied, clock, register_grant, revoke_grant
+from observations.policy import Denied, clock
 from observations.uci_catalog import register_uci
+from observations.uci_source import is_uci_import_batch, uci_receipt_lineage
 from s02_support import in_db_session, observe_db
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -67,50 +77,17 @@ def submit(user, stage_id):
     return ImportAttempt.objects.get(pk=attempt_id)
 
 
-def restore_grant(user, product, grant):
-    return register_grant(
-        user.pk,
-        product.pk,
-        **{
-            field: getattr(grant, field)
-            for field in (
-                "operation",
-                "audience",
-                "geography",
-                "object_code",
-                "indicator",
-                "data_from",
-                "data_until",
-                "fields",
-                "terms",
-                "terms_version",
-                "attribution",
-            )
-        },
-    )
+def expire(*stage_ids):
+    StagedInput.objects.filter(pk__in=stage_ids).update(expires_at=clock())
 
 
-@pytest.mark.parametrize(
-    "fields", [["archive"], ["batch_identity"], ["normalized", "provenance", "raw_field"]]
-)
-def test_old_stages_cannot_be_submitted_retried_or_deduplicated_after_loss(source, fields):
+def test_expired_stages_cannot_be_submitted_or_retried_and_fresh_archive_deduplicates(source):
     user, product, _ = source
-    grants = product.usegrant_set.filter(fields=fields)
-    if "normalized" in fields:
-        grants = grants.filter(
-            operation="retain_normalized", object_code="Changping", data_from="2013-03-01"
-        )
-    elif "archive" in fields:
-        grants = grants.filter(operation="retain_raw")
-    grant = grants.get()
     ready = stage(user)
     claimed = stage(user)
     attempt = submit(user, claimed)
 
-    revoke_grant(user.pk, grant.pk, "synthetic lifetime test")
-    replacement = restore_grant(user, product, grant)
-    boundary = DispositionJob.objects.get(boundary_grant=grant, reason="revocation")
-    assert boundary.completed_at is None and replacement.pk not in boundary.boundary_basis
+    expire(ready, claimed)
     with pytest.raises(Denied):
         submit(user, ready)
     with pytest.raises(Denied):
@@ -126,12 +103,9 @@ def test_old_stages_cannot_be_submitted_retried_or_deduplicated_after_loss(sourc
         )
     assert not Batch.objects.filter(product=product).exists()
 
-    dispose_due(product.pk)
-    boundary.refresh_from_db()
-    assert boundary.completed_at is not None
+    history.expire_stages()
     with pytest.raises(Denied):
         submit(user, ready)
-    # Opening a fresh stage under the replacement grant can ingest and deduplicate.
     fresh = submit(user, stage(user))
     assert history.consume(fresh.pk) == "succeeded"
     duplicate = submit(user, stage(user))
@@ -140,27 +114,103 @@ def test_old_stages_cannot_be_submitted_retried_or_deduplicated_after_loss(sourc
     duplicate.refresh_from_db()
     assert fresh.batch_id == duplicate.batch_id
     assert Receipt.objects.filter(batch=fresh.batch).count() == 1
+    assert grant_count() == 0
 
 
-def test_overlapping_retention_preserves_stage_and_its_input(source):
-    user, product, root = source
-    grant = product.usegrant_set.get(fields=["batch_identity"])
-    replacement = restore_grant(user, product, grant)
+def test_stage_reaper_leaves_an_unexpired_stage_and_its_input(source):
+    user, _, root = source
     stage_id = stage(user)
-    revoke_grant(user.pk, grant.pk, "overlapping synthetic lifetime test")
-    dispose_due(product.pk)
-    boundary = DispositionJob.objects.get(boundary_grant=grant)
-    assert boundary.completed_at is not None and replacement.pk in boundary.boundary_basis
+    history.expire_stages()
     assert (root / str(stage_id)).is_file()
     attempt = submit(user, stage_id)
     assert history.consume(attempt.pk) == "succeeded"
 
 
-def test_old_stage_registration_cannot_read_stream_after_disposition_and_regrant(
-    source, monkeypatch
-):
+def test_unreferenced_legacy_stage_cannot_be_submitted(source):
     user, product, root = source
-    grant = product.usegrant_set.get(fields=["batch_identity"])
+    stage_id = stage(user)
+    StagedInput.objects.filter(pk=stage_id).update(source_reference=None)
+    with pytest.raises(Denied, match="invalid_stage"):
+        submit(user, stage_id)
+    assert not ImportAttempt.objects.exists()
+    stage_row = StagedInput.objects.get(pk=stage_id, product=product)
+    assert stage_row.state == "ready" and (root / str(stage_id)).is_file()
+    expire(stage_id)
+    history.expire_stages()
+    assert not (root / str(stage_id)).exists()
+
+
+def test_replayed_legacy_archive_keeps_its_original_batch_scope(source):
+    user, product, _ = source
+    legacy = Batch.objects.create(
+        product=product, profile=import_uci.PROFILE, identity=import_uci.SHA256
+    )
+    attempt = submit(user, stage(user))
+    assert history.consume(attempt.pk) == "rejected"
+    attempt.refresh_from_db()
+    legacy.refresh_from_db()
+    assert attempt.error_code == "unverified_historical_batch"
+    assert attempt.batch_id is None and Batch.objects.count() == 1
+    assert legacy.source_reference_id is None and not legacy.receipts.exists()
+    assert attempt.stage.source_reference_id == product.source_reference_id
+
+
+def test_uci_receipt_lineage_checks_archive_dataset_and_projection(source):
+    user, product, _ = source
+    epoch = SiteEpoch.objects.get(station__source=product.source, name="Changping")
+    datum = sample(clock())
+    key = StationObservation.objects.create(
+        product=product,
+        site_epoch=epoch,
+        object_code=datum.object_code,
+        indicator=datum.indicator,
+        report_kind=datum.time.report_kind,
+        window_definition=datum.time.window_definition,
+        standard_series=datum.standard_series,
+        observed_at_utc=datum.time.observed_at_utc,
+        source_local_date=datum.time.source_local_date,
+    )
+    revision = StationRevision.objects.create(
+        key=key,
+        revision_no=1,
+        value=datum.value,
+        unit=datum.unit,
+        quality="valid",
+        actor=user,
+        kind="initial",
+        is_current=True,
+    )
+    batch = Batch.objects.create(
+        product=product,
+        profile=import_uci.PROFILE,
+        identity=import_uci.SHA256,
+        source_reference_id=product.source_reference_id,
+    )
+    receipt = Receipt.objects.create(
+        batch=batch, station_revision=revision, rule_version=1, ordinal=1, outcome="first"
+    )
+    matched = Receipt.objects.filter(uci_receipt_lineage(product))
+    assert is_uci_import_batch(product, batch) and matched.get() == receipt
+    StationObservation.objects.filter(pk=key.pk).update(
+        observed_at_utc=datum.time.observed_at_utc + timedelta(days=2),
+        source_local_date=datum.time.source_local_date + timedelta(days=2),
+    )
+    assert not matched.exists()
+    StationObservation.objects.filter(pk=key.pk).update(
+        observed_at_utc=datum.time.observed_at_utc, source_local_date=datum.time.source_local_date
+    )
+    Batch.objects.filter(pk=batch.pk).update(identity="not-the-official-archive")
+    batch.refresh_from_db()
+    assert not is_uci_import_batch(product, batch) and not matched.exists()
+    legacy = Batch.objects.create(
+        product=product, profile=import_uci.PROFILE, identity=import_uci.SHA256
+    )
+    Receipt.objects.filter(pk=receipt.pk).update(batch=legacy)
+    assert not is_uci_import_batch(product, legacy) and not matched.exists()
+
+
+def test_stage_registration_cannot_read_stream_after_expiry_cleanup(source, monkeypatch):
+    user, product, root = source
     registered = Event()
     proceed = Event()
     read = Event()
@@ -191,9 +241,8 @@ def test_old_stage_registration_cannot_read_stream_after_disposition_and_regrant
             pid_queue.get(timeout=5)
             assert registered.wait(10)
             staged = StagedInput.objects.get(product=product, state="preparing")
-            revoke_grant(user.pk, grant.pk, "synthetic upload lifetime test")
-            dispose_due(product.pk)
-            restore_grant(user, product, grant)
+            expire(staged.pk)
+            history.expire_stages()
         finally:
             proceed.set()
         with pytest.raises(Denied):
@@ -204,9 +253,8 @@ def test_old_stage_registration_cannot_read_stream_after_disposition_and_regrant
     assert staged.state == "cleared" and not (root / str(staged.pk)).exists()
 
 
-def test_parsed_rows_cannot_commit_after_disposition_and_regrant(source, monkeypatch):
-    user, product, root = source
-    grant = product.usegrant_set.get(fields=["batch_identity"])
+def test_parsed_rows_cannot_commit_after_expiry_cleanup(source, monkeypatch):
+    user, _, root = source
     stage_id = stage(user)
     attempt = submit(user, stage_id)
     parsed = Event()
@@ -237,10 +285,8 @@ def test_parsed_rows_cannot_commit_after_disposition_and_regrant(source, monkeyp
                     (attempt.pk,),
                 ).fetchone()
                 assert record[:2] == ("pending", 1) and record[2] != worker_pid
-            revoke_grant(user.pk, grant.pk, "synthetic parsed-stage lifetime test")
-            dispose_due(product.pk)
-            restore_grant(user, product, grant)
-            assert DispositionJob.objects.get(boundary_grant=grant).completed_at is not None
+            expire(stage_id)
+            history.expire_stages()
         finally:
             proceed.set()
         assert future.result(timeout=15) in {"rejected", "redelivery"}
@@ -260,9 +306,9 @@ def test_history_lookup_recovers_only_original_actor_stage_command(
     source, django_user_model, monkeypatch
 ):
     from django.test import Client
-    from observations.disposition import clear_stage
+    from observations.stage_storage import clear_stage
 
-    user, product, _ = source
+    user, _, _ = source
     other = django_user_model.objects.create_superuser("other-history-reader")
     submissions = []
 
@@ -298,36 +344,33 @@ def test_history_lookup_recovers_only_original_actor_stage_command(
     web.force_login(other)
     assert lookup(stages[1]).json() == {"code": "not_found"}
     web.force_login(user)
-    grant = product.usegrant_set.get(operation="retain_normalized", fields=["batch_identity"])
-    revoke_grant(user.pk, grant.pk, "fixture withdrawal")
-    assert lookup(stages[0]).status_code == 404
+    assert lookup(stages[0]).status_code == 200
     assert ImportAttempt.objects.count() == len(submissions) == 2
 
 
-def test_raw_loss_clears_only_the_unexpired_upload(source):
-    user, product, root = source
+def test_expiry_clears_only_the_expired_upload(source):
+    user, _, root = source
     stage_id = stage(user)
+    other = stage(user)
     attempt = submit(user, stage_id)
-    grant = product.usegrant_set.get(operation="retain_raw", fields=["archive"])
-    revoke_grant(user.pk, grant.pk, "synthetic raw loss")
-    assert StagedInput.objects.get(pk=stage_id).expires_at > clock()
+    expire(stage_id)
     history.expire_stages()
     attempt.refresh_from_db()
     assert not (root / str(stage_id)).exists()
     assert (attempt.state, attempt.error_code) == ("rejected", "invalid_stage")
-    assert DispositionJob.objects.get(boundary_grant=grant).completed_at is None
+    assert (root / str(other)).is_file()
 
 
 def test_import_keeps_source_version_attached_at_upload(source):
     from tests.test_v4_sources import reference
 
     user, product, _ = source
-    before = reference(product.source, "v1")
-    product.source_reference = before
-    product.save(update_fields=["source_reference"])
+    before = product.source_reference
     stage_id = stage(user)
     product.source_reference = reference(product.source, "v2")
     product.save(update_fields=["source_reference"])
+    with pytest.raises(Denied, match="source_reference_required"):
+        stage(user)
     attempt = submit(user, stage_id)
     assert history.consume(attempt.pk) == "succeeded"
     attempt.refresh_from_db()

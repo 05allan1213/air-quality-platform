@@ -1,20 +1,20 @@
-"""Catalogue identity, complete-request rights and PG-serialized request budgets."""
+"""Catalogue identity, source boundaries and PG-serialized request budgets."""
 
-from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
+from django.db.models import F, Q, TextField, Value
+from django.db.models.functions import Concat
 from observations.catalog import resolve
 from observations.models import CityIdentifier, Source
 from observations.normalization import INDICATORS
-from observations.policy import REQUIRED, Denied, Scope, actor, applicable, clock, locked_product
+from observations.policy import Denied, Scope, actor, locked_product
 
 from . import cnemc_jobs
 from .models import Job, Run
 
 HOUR = timedelta(hours=1)
-LEDGER = REQUIRED | {"collection_ledger"}
 PROFILES = {"f-exact-v1", "f-latest-v1"}
 
 
@@ -49,21 +49,64 @@ def lock_job(job_id):
     return job
 
 
-def is_fixture_profile(job):
-    p = job.product
+def is_fixture_product(p):
     return (
         p.source.namespace == "s03.fixture"
         and p.synthetic
         and p.family == "F"
         and p.shape in {"L", "C", "S", "T"}
+        and p.level == ("station" if p.shape == "S" else "city")
         and p.code == p.shape
         and p.contract_version == "s03.f.v1"
+    )
+
+
+def is_fixture_profile(job):
+    p = job.product
+    return (
+        is_fixture_product(p)
         and job.profile in PROFILES
         and (
             (p.shape == "L" and job.city_id is None)
             or (p.shape != "L" and job.city_id and job.city.source_id == p.source_id)
         )
     )
+
+
+def fixture_runs(product, *, include_disposed=False):
+    """S03's local test ledger is distinct from verified CNEMC publications."""
+    if not is_fixture_product(product):
+        return Run.objects.none()
+    scope = (
+        Q(job__city__isnull=True, window__scope_key="national")
+        if product.shape == "L"
+        else Q(
+            job__city__source_id=product.source_id,
+            window__scope_key=Concat(Value("city:"), F("job__city_id"), output_field=TextField()),
+        )
+    )
+    runs = Run.objects.filter(
+        scope,
+        Q(batch__isnull=True)
+        | Q(batch__source_reference_id=F("source_reference_id"))
+        | Q(batch__source_reference_id=None, source_reference_id=None),
+        endpoint="",
+        job__product=product,
+        window__product=product,
+        job__profile__in=PROFILES,
+        window__profile=F("job__profile"),
+        executor_id=F("job__executor_id"),
+        validation_grant_id=None,
+        job__validation_grant_id=None,
+    )
+    if include_disposed:
+        return runs
+    return runs.filter(
+        Q(batch__isnull=True)
+        | Q(batch__product=product, batch__redacted=False, batch__profile=F("job__profile")),
+        job__disposed=False,
+        window__disposed=False,
+    ).exclude(request_state="disposed")
 
 
 def registry(job, endpoint="", *, registration=False):
@@ -127,6 +170,15 @@ def admission(job, actor_id, start, end, *, allow_paused=False, endpoint="", reg
     return _authorized_caps(job, actor_id, start, end, allow_paused, endpoint)
 
 
+def check_sample_trigger(endpoint, reference, reason, scheduled_for=None):
+    if endpoint != "A01":
+        return
+    from observations.national_source import local_sample
+
+    if local_sample(reference) and (reason != "scheduled" or scheduled_for is None):
+        raise Denied("outside_source_sample")
+
+
 def schedule_fixture_caps(job, start, end):
     """Preview an isolated host template without opening the execution registry."""
     if not settings.S08_FIXTURE_SCHEDULE or not is_fixture_profile(job):
@@ -137,6 +189,10 @@ def schedule_fixture_caps(job, start, end):
 def _authorized_caps(job, actor_id, start, end, allow_paused, endpoint):
     actor(actor_id, "run_collection")
     actor(job.executor_id, "run_collection")
+    if job.disposed:
+        raise Denied("job_disposed")
+    if job.validation_grant_id:
+        raise Denied("obsolete_validation_allocation")
     if not allow_paused and (
         not job.enabled
         or job.pause_reason
@@ -145,46 +201,32 @@ def _authorized_caps(job, actor_id, start, end, allow_paused, endpoint):
     ):
         raise Denied("collection_paused")
     p = job.product
-    processing = data_scope(job, start, end)
-    acquisition = processing
-    if job.profile == "f-latest-v1" or endpoint and endpoint != "A10":
-        # The latest endpoint has no verified lower bound on publication dates.
-        acquisition = Scope(processing.geography, processing.object_code, "*", date.min, date.max)
-    now = clock()
-    rows = list(p.usegrant_set.filter(revoked_at=None))
+    if endpoint == "A01":
+        if not p.national_publication or not p.source_reference_id:
+            raise Denied("source_reference_missing")
+        from observations.national_source import (
+            SAMPLE_DEADLINE,
+            check_sample_window,
+            local_sample,
+            publication_sources,
+        )
+
+        if not publication_sources(p.source).filter(pk=p.source_reference_id).exists():
+            raise Denied("source_scope_unverified")
+        check_sample_window(p.source_reference, start, end)
+        boundary = SAMPLE_DEADLINE if local_sample(p.source_reference) else None
+        return validate_limits(p.source.collection_limits), boundary
     if endpoint:
-        basis = cnemc_jobs.endpoint_grants(job, endpoint, acquisition, now, rows)
-        selected_use(job, start, end, "retain_normalized", cnemc_jobs.CATALOG, now, rows)
-    else:
-        basis = applicable(p, "acquire_online", acquisition, {"*"}, now, rows)
-    selected_use(job, start, end, "process_local", {"normalized"}, now, rows)
-    selected_use(job, start, end, "retain_normalized", LEDGER, now, rows)
-    source_limits = validate_limits(p.source.collection_limits)
-    # Each quota belongs to a complete applicable grant. An unconfigured grant cannot authorize a fetch.
-    caps = [
-        validate_limits(g.collection_limits)
-        for g in rows
-        if g.pk in basis.ids and g.collection_limits is not None
-    ]
-    if not caps:
-        raise Denied("unconfirmed_limits")
-    # Protect the final SQL write if a permission boundary falls between checks.
-    boundary = min(
-        (
-            t
-            for g in rows
-            if g.operation in {"acquire_online", "process_local", "retain_normalized"}
-            for t in (g.valid_from, g.valid_until, g.retain_until)
-            if t and t > now
-        ),
-        default=None,
-    )
-    return source_limits, caps, boundary
+        from observations.cnemc_sources import reference_matches
+
+        if not reference_matches(p, endpoint, p.source_reference):
+            raise Denied("source_scope_unverified")
+    if job.city_id:
+        target_code(job, end - HOUR)
+    return validate_limits(p.source.collection_limits), None
 
 
-def can_fetch(job, end, now, endpoint=""):
-    if endpoint == "A10":
-        return cnemc_jobs.exact_available(job, end - HOUR, now)
+def can_fetch(job, end, now):
     if end - HOUR > now:
         return False
     if job.profile == "f-exact-v1":
@@ -218,15 +260,11 @@ def check_budget(runs, limits, now):
 
 
 def budget(job, caps, now):
-    source_limits, grant_limits, boundary = caps
+    source_limits, boundary = caps
     all_runs = Run.objects.filter(
         job__product__source_id=job.product.source_id, reserved_at__isnull=False
     )
-    product_runs = all_runs.filter(job__product=job.product)
-    check_at = max(
-        check_budget(all_runs, source_limits, now),
-        *(check_budget(product_runs, limits, now) for limits in grant_limits),
-    )
+    check_at = check_budget(all_runs, source_limits, now)
     if check_at > now:
         raise BudgetExhausted(min(check_at, boundary) if boundary else check_at)
 
@@ -265,43 +303,3 @@ def expected(job, start, end):
                 cells[cell_key(entity.pk, start, indicator)] = [code, start.isoformat(), indicator]
         start += HOUR
     return cells
-
-
-def selected_scopes(job, start, end):
-    """Explicit processing selection. Acquisition still covers the whole returned package."""
-    if cnemc_jobs.managed(job):
-        return cnemc_jobs.scopes(job, start, end)
-    scope = data_scope(job, start, end)
-    if job.expected_codes is None:
-        return [replace(scope, indicator=ind) for ind in INDICATORS[job.product.shape]]
-    codes = job.expected_codes
-    if (
-        not isinstance(codes, list)
-        or len(codes) > 512
-        or not all(type(c) is str and 0 < len(c) <= 100 for c in codes)
-    ):
-        raise Denied("invalid_roster")
-    result = set()
-    while start < end:
-        local = start.astimezone(ZoneInfo(job.product.source_timezone)).date()
-        for code in codes:
-            try:
-                entity, geo = resolve(job.product, code, start)
-            except Denied:
-                continue
-            if job.city_id and job.city_id != (
-                entity.city_id if job.product.level == "station" else entity.pk
-            ):
-                raise Denied("invalid_roster")
-            for ind in INDICATORS[job.product.shape]:
-                result.add(Scope(geo, code, ind, local, local + timedelta(days=1)))
-        start += HOUR
-    return result or [scope]
-
-
-def selected_use(job, start, end, op, fields, now, rows):
-    try:
-        applicable(job.product, op, data_scope(job, start, end), fields, now, rows)
-    except Denied:
-        for scope in selected_scopes(job, start, end):
-            applicable(job.product, op, scope, fields, now, rows)

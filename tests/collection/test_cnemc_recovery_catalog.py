@@ -1,18 +1,17 @@
-"""F station relocation and cross-day recovery on disposable PostgreSQL."""
+"""F station relocation and historical A10 isolation on disposable PostgreSQL."""
 
 import json
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
-from collection import recovery, services
+from collection import services
 from collection.adapters import cnemc
 from collection.models import Job, Run
 from collection.registration import install
 from observations.catalog import relocate
-from observations.disposition import dispose_due
 from observations.models import SiteEpoch, StationIdentifier, StationObservation
-from observations.policy import Denied, clock, revoke_grant
+from observations.policy import Denied, clock
 from observations.queries import read_current
 
 from tests.collection.test_cnemc_jobs import manifest, submit
@@ -42,12 +41,9 @@ def start_job(operator, config):
 
 
 def publication(monkeypatch, at, samples):
-    # Shift the source publication clock only. PG grants, reservations and leases use real time.
+    # Shift the source publication clock only. Reservations and leases use real time.
     live = services.can_fetch
-    monkeypatch.setattr(
-        services, "can_fetch", lambda job, end, now, endpoint: live(job, end, at[0], endpoint)
-    )
-    monkeypatch.setattr(recovery, "clock", lambda: at[0])
+    monkeypatch.setattr(services, "can_fetch", lambda job, end, now: live(job, end, at[0]))
     calls = []
 
     def fetch(endpoint, code, name, target, *, synthetic):
@@ -69,7 +65,7 @@ def publication(monkeypatch, at, samples):
     return calls
 
 
-def test_disposition_retains_authorized_observations_across_relocation(station_setup, monkeypatch):
+def test_observations_preserve_station_identity_across_relocation(station_setup, monkeypatch):
     operator, config = station_setup
     job = start_job(operator, config)
     original = SiteEpoch.objects.get()
@@ -85,11 +81,15 @@ def test_disposition_retains_authorized_observations_across_relocation(station_s
         name="F relocated",
         location_evidence="F relocation",
         certainty="documented",
+        source_reference=job.product.source_reference,
     )
     at[0] = after
     services.execute(submit(job, operator, at=after).pk)
     rows = list(StationObservation.objects.order_by("observed_at_utc"))
     assert [row.site_epoch_id for row in rows] == [original.pk, moved.pk]
+    assert (
+        moved.source_reference_id == original.source_reference_id == job.product.source_reference_id
+    )
     queries = [
         dict(
             product=str(job.product_id),
@@ -103,64 +103,37 @@ def test_disposition_retains_authorized_observations_across_relocation(station_s
         )
         for row in rows
     ]
-    acquisition = job.product.usegrant_set.get(operation="acquire_online")
-    revoke_grant(operator.pk, acquisition.pk, "F stop acquisition")
-    dispose_due(job.product_id)
+    services.change_job(operator.pk, job.pk, "pause")
     assert StationIdentifier.objects.filter(code="F-01").count() == 1
     assert [read_current(operator.pk, q)["results"][0]["value"] for q in queries] == [
         "21.000000",
         "34.000000",
     ]
 
-    retention = job.product.usegrant_set.get(operation="retain_normalized")
-    revoke_grant(operator.pk, retention.pk, "F withdraw retention")
-    dispose_due(job.product_id)
-    assert not StationIdentifier.objects.exists() and not SiteEpoch.objects.exists()
-    assert not StationObservation.objects.exists()
-    for q in queries:
-        with pytest.raises(Denied):
-            read_current(operator.pk, q)
+    with pytest.raises(Denied, match="collection_paused"):
+        submit(job, operator, at=after)
 
 
-@pytest.mark.parametrize("scan_limit", [1, 2])
-def test_a10_scan_counts_registered_windows_across_local_midnight(
-    station_setup, monkeypatch, scan_limit
-):
+def test_existing_a10_run_does_not_create_retry_or_fetch(station_setup, monkeypatch):
     operator, config = station_setup
     midnight = datetime(2025, 1, 2, tzinfo=LOCAL)
-    oldest = midnight - HOUR
-    latest = midnight + HOUR
-    spec = config["jobs"][0]
-    spec.update(
-        first_due=(latest + HOUR).isoformat(),
-        backfill_policy=dict(
-            operating_from=oldest.isoformat(),
-            equivalence_basis="F equivalent hourly schemas",
-            lookback_hours=2,
-            max_windows_per_scan=scan_limit,
-            max_requests_per_scan=1,
-        ),
-    )
-    grants = config["products"][0]["grants"]
-    grants.append({**grants[0], "endpoints": ["A10"], "data_from": midnight.date().isoformat()})
     job = start_job(operator, config)
-    calls = publication(monkeypatch, [latest], {midnight: ("F-01", 23), latest: ("F-01", 24)})
-    services.execute(submit(job, operator, at=latest).pk)
-    assert StationObservation.objects.filter(observed_at_utc=latest).exists()
-    with pytest.raises(Denied):
-        submit(job, operator, at=oldest, reason="backfill")
-
-    if scan_limit == 1:
-        assert recovery.scan_gaps(job.pk) == 0
-        assert not Run.objects.filter(endpoint="A10").exists()
-        assert calls == [("A07", latest)]
-        job.refresh_from_db()
-        assert job.backfill_cursor == midnight
-    assert recovery.scan_gaps(job.pk) == 1
-    gap = Run.objects.get(endpoint="A10")
-    assert gap.window.target_start == midnight
-    services.execute(gap.pk)
-    assert gap.items.filter(accepted=True, observed_at=midnight).count() == 1
-    for _ in range(3):
-        assert recovery.scan_gaps(job.pk) == 0
-    assert calls == [("A07", latest), ("A10", midnight)]
+    calls = publication(monkeypatch, [midnight], {midnight: ("F-01", 23)})
+    latest = submit(job, operator, at=midnight)
+    for status in ("pending", "failed"):
+        historical = Run.objects.create(
+            endpoint="A10",
+            window=latest.window,
+            job=job,
+            actor=operator,
+            executor=operator,
+            reason="backfill",
+            status=status,
+            next_retry_at=clock() if status == "failed" else None,
+            source_reference=job.product.source_reference,
+        )
+        services.execute(historical.pk)
+    services.reconcile_due()
+    assert Run.objects.filter(endpoint="A10").count() == 2
+    assert not Run.objects.filter(endpoint="A10", reserved_at__isnull=False).exists()
+    assert not calls and not StationObservation.objects.exists()

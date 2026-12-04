@@ -1,19 +1,17 @@
-"""C and T city views with distinct products, source rights, and original receipts."""
+"""C and T city views with distinct products, verified dataset provenance, and original receipts."""
 
 from datetime import timedelta, timezone
 
 import pytest
 from observations.models import CityIdentifier, Receipt
 from observations.normalization import CONCENTRATIONS, STANDARD_2012, STANDARD_2026
-from observations.policy import revoke_grant
 from psycopg.types.range import TimestamptzRange
-from s02_support import END, START, allow, candidate, create_product, create_site, ingest_fixture
+from s02_support import END, START, candidate, create_product, create_site, ingest_fixture
 
 pytestmark = pytest.mark.django_db(transaction=True)
 HOUR = timedelta(hours=1)
 NS = {"scope": "synthetic"}
 BASE = "/api/v1/"
-BASE_FIELDS = ["normalized", "provenance"]
 
 
 def aqi(product, value, at, token=2, standard=STANDARD_2012):
@@ -56,21 +54,6 @@ def city_lab(django_user_model, client):
         active_period=TimestamptzRange(START, END),
         evidence="F",
     )
-    for product in (c, list_product, t, s, hidden_t):
-        allow(operator, product, "process_local", fields=["normalized"])
-        allow(operator, product, fields=BASE_FIELDS)
-        if product != hidden_t:
-            allow(operator, product, "display", fields=BASE_FIELDS)
-    for operation in ("retain_normalized", "display"):
-        allow(operator, s, operation, fields=BASE_FIELDS + ["catalog"])
-    fields = BASE_FIELDS + [
-        "primary_pollutant",
-        "source_grade",
-        "source_description",
-        "source_time",
-    ]
-    allow(operator, c, fields=fields, indicator="AQI")
-    metadata_grant = allow(operator, c, "display", fields=fields, indicator="AQI")
     return (
         operator,
         client,
@@ -78,12 +61,11 @@ def city_lab(django_user_model, client):
         epoch,
         {p.shape: p for p in (c, list_product, t, s)},
         hidden_t,
-        metadata_grant,
     )
 
 
 def test_city_and_trend_records_are_separate_with_receipt_lineage(city_lab):
-    actor, reader, city, epoch, products, denied_t, metadata_grant = city_lab
+    actor, reader, city, epoch, products, denied_t = city_lab
     c, list_product, t, s = (products[k] for k in "CLTS")
     initial = write(
         actor,
@@ -108,6 +90,8 @@ def test_city_and_trend_records_are_separate_with_receipt_lineage(city_lab):
     write(actor, t, "t-initial", aqi(t, "90", START), aqi(t, "91", START + 2 * HOUR))
     write(actor, t, "t-overlap", aqi(t, "91", START + 2 * HOUR), aqi(t, "92", START + 3 * HOUR))
     write(actor, denied_t, "t-hidden", aqi(denied_t, "400", START + 5 * HOUR))
+    denied_t.source_reference = None
+    denied_t.save(update_fields=["source_reference"])
     city_path = BASE + f"cities/{city.pk}/"
     params = NS | {"product": c.pk, "at": START.isoformat()}
     initial_card = reader.get(city_path, params)
@@ -122,7 +106,7 @@ def test_city_and_trend_records_are_separate_with_receipt_lineage(city_lab):
     assert aqi_row["primary_pollutant"] == "PM2.5"
     assert aqi_row["source_description"] == "F initial"
     assert aqi_row["fetched_at"] == initial.fetched_at.isoformat().replace("+00:00", "Z")
-    assert initial_panel["city_name"] is None
+    assert initial_panel["city_name"] == city.name
 
     late_batch = write(actor, c, "c-late", aqi(c, "67", START, token=1))
     late = late_batch.receipts.get()
@@ -168,18 +152,17 @@ def test_city_and_trend_records_are_separate_with_receipt_lineage(city_lab):
     assert {r["product"] for r in history} == {c.pk}
     assert aqi_row["revision"] in {r["revision"] for r in history}
 
-    revoke_grant(actor.pk, metadata_grant.pk, "optional display fields withdrawn")
-    restricted = slot_rows(reader.get(city_path, params).json(), "AQI")[0]
-    assert restricted["primary_pollutant"] is None and restricted["source_description"] is None
-    assert restricted["source_grade"] is None and restricted["source_time"] is None
-    assert restricted["grade"] == 2 and restricted["fetched_at"] == aqi_row["fetched_at"]
+    initial.redacted = True
+    initial.save(update_fields=["redacted"])
+    hidden = reader.get(city_path, params).json()
+    assert hidden["state"] == "no_data" and not slot_rows(hidden, "AQI")
     assert Receipt.objects.filter(
         pk=contribution.pk, collection_metadata__primary_pollutant="PM2.5"
     ).exists()
 
 
 def test_city_standard_filters_only_aqi_and_does_not_duplicate_concentrations(city_lab):
-    actor, reader, city, _, products, _, _ = city_lab
+    actor, reader, city, _, products, _ = city_lab
     product = products["C"]
     write(
         actor,

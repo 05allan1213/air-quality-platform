@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 from contextlib import contextmanager
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from secrets import token_urlsafe
 from threading import Thread
@@ -173,9 +173,8 @@ def seed():
     from django.contrib.auth import get_user_model
     from django.contrib.auth.models import Permission
     from observations.models import City, CityIdentifier, Source
-    from observations.policy import clock
     from psycopg.types.range import TimestamptzRange
-    from s02_support import START, allow, create_product
+    from s02_support import START, create_product
     from s03_runtime import LIMITS
 
     password = token_urlsafe(24)
@@ -183,7 +182,6 @@ def seed():
     permissions = (
         "configure_collection_schedule",
         "manage_collection",
-        "manage_grants",
         "run_collection",
     )
     authorized = list(
@@ -205,18 +203,6 @@ def seed():
         active_period=TimestamptzRange(START, None),
         evidence="F",
     )
-    for use in ("acquire_online", "retain_normalized", "process_local", "review"):
-        terms = {"collection_limits": LIMITS} if use == "acquire_online" else {}
-        allow(
-            account,
-            product,
-            use,
-            data_from=date.min,
-            data_until=date.max,
-            fields=["*"],
-            valid_from=clock() - 8 * HOUR,
-            **terms,
-        )
     basis = register_job(
         account.pk, account.pk, product.pk, city.pk, "f-exact-v1", 3600, None, ["123"], "S08 F city"
     )

@@ -9,13 +9,12 @@ from uuid import uuid4
 import httpx
 import pytest
 from accounts.models import ExportTicket
-from accounts.research_exports import export_fields
 from django.core.cache import cache
 from django.db import OperationalError
 from django.db.models import F
-from observations.policy import revoke_grant
+from observations.models import Batch
 from s05_http import loopback
-from s05_support import DISPLAY, START, authorize, candidate, city, grant, ingest, product, site
+from s05_support import START, candidate, city, ingest, product, site
 from s07_contract import PREFIX, RELIEF_ASSET, Witness, check_response, specification
 from test_s07_contract import exact_shape
 
@@ -48,7 +47,6 @@ def seed_products(users):
     stations = product("contract-s", "S", source=nationally.source)
     site(stations, parent=target)
     for item in (nationally, readings, trend, stations):
-        authorize(curator, item, detail_fields=export_fields("detail") if item == readings else ())
         samples = (
             [
                 candidate(item, at=AT + pos * HOUR, indicator="CO", value=str(10 + pos), token=1)
@@ -305,7 +303,6 @@ def test_compare_f_sample(django_user_model, http_witness):
     series = product("contract-compare", "C")
     a = city(series)
     b = city(series, code="002", geography="F-other", name="Other F city")
-    authorize(curator, series)
     ingest(
         curator,
         series,
@@ -345,7 +342,6 @@ def test_research_request_method_constraints_match_http(django_user_model):
     curator = django_user_model.objects.create_superuser("method-curator")
     p = product("method-constraint", "C")
     a, b = city(p), city(p, "002")
-    authorize(curator, p)
     ingest(curator, p, [candidate(p), candidate(p, "002")])
     detail_schema = {"$ref": "#/components/schemas/DetailIntent"}
     export_schema = {"$ref": "#/components/schemas/ExportIntent"}
@@ -370,14 +366,13 @@ def test_research_request_method_constraints_match_http(django_user_model):
             assert schema_errors(body, schema)
 
 
-def test_research_projection_contract_with_and_without_detail_rights(django_user_model):
+def test_research_projection_contract_rechecks_contributing_batch(django_user_model):
     from test_s05_selection import parent
 
     curator = django_user_model.objects.create_superuser("wire-projection-curator")
     reader = user_model(django_user_model, "wire-projection-reader")
     observations = product("wire-projection", "C")
     target = city(observations)
-    grants = authorize(curator, observations)
     ingest(curator, observations, [candidate(observations, at=START, value=9)])
     body = parent(observations, [target], method="statistics", grain="month", hours=1)
     with loopback(reader) as (web, _):
@@ -389,17 +384,11 @@ def test_research_projection_contract_with_and_without_detail_rights(django_user
         details = body | before["whole_drilldown"] | {"input_version": before["input_version"]}
         assert len(check_response(web.post(DETAILS, json=details), DETAILS, 200)["results"]) == 1
 
-        revoke_grant(curator.pk, grants["display"].pk, "wire projection retains aggregate rights")
-        grant(curator, observations, "display", fields=DISPLAY - {"normalized", "provenance"})
+        Batch.objects.filter(product=observations).update(redacted=True)
         after = check_response(web.post(STATISTICS, json=body), STATISTICS, 200)
-        assert "whole_drilldown" not in after and "chart" not in after
-        assert after["columns"] == before["columns"]
-        for field in ("buckets", "months", "heatmap"):
-            assert after[field] == [
-                {key: value for key, value in row.items() if not key.endswith("drilldown")}
-                for row in before[field]
-            ]
-        check_response(web.post(DETAILS, json=details), DETAILS, 403, code="use_denied")
+        assert after["columns"][0]["V"] == 0
+        assert after["input_version"] != before["input_version"]
+        check_response(web.post(DETAILS, json=details), DETAILS, 409, code="input_changed")
 
 
 def test_actual_cookie_errors_and_framework_boundaries(django_user_model, http_witness):
@@ -438,7 +427,6 @@ def test_actual_cookie_errors_and_framework_boundaries(django_user_model, http_w
                 "city",
                 "station",
                 "product_id",
-                "grant_id",
                 "station_id",
                 "event_id",
             ):
@@ -544,7 +532,6 @@ def test_pair_method_responses_decode_only_their_own_projection(django_user_mode
     reader = user_model(django_user_model, "schema-pairs-reader")
     observations = product("schema-pairs", "C")
     a, b = city(observations, "101"), city(observations, "102")
-    authorize(curator, observations)
     ingest(
         curator,
         observations,
@@ -588,23 +575,22 @@ def test_quality_evidence_urls_match_declared_scope_and_return_original_key(
 ):
     from urllib.parse import parse_qs, urlsplit
 
-    from observations.models import Product, QualityIssue
-    from s05_support import grant
+    from observations.models import QualityIssue
     from s07_contract import dereference, operation, validate_schema
+    from test_r08_quality_governance import formal_daily_dispute
 
     reviewer = django_user_model.objects.create_superuser(
         "schema-evidence-reviewer", password="s05-test-only"
     )
-    source = product("schema-evidence", "C")
-    city(source)
-    authorize(reviewer, source)
-    grant(reviewer, source, "review")
-    for value in [1, 2]:
-        ingest(reviewer, source, [candidate(source, value=value, token=1)])
-    issue = QualityIssue.objects.get(product=source, code="same_version_conflict")
     if scope == "formal":
-        # Exercise the formal HTTP branch on a disposable product of local F origin.
-        Product.objects.filter(pk=source.pk).update(synthetic=False, family="C")
+        issue, _ = formal_daily_dispute(reviewer)
+        source = issue.product
+    else:
+        source = product("schema-evidence", "C")
+        city(source)
+        for value in (1, 2):
+            ingest(reviewer, source, [candidate(source, value=value, token=1)])
+        issue = QualityIssue.objects.get(product=source, code="same_version_conflict")
 
     evidence = PREFIX + "admin/observation-evidence/"
     detail = PREFIX + "admin/quality-issues/{event_id}/"
@@ -632,6 +618,6 @@ def test_quality_evidence_urls_match_declared_scope_and_return_original_key(
             body = check_response(web.get(href), evidence, 200)
             assert body["synthetic"] is (scope == "synthetic")
             if kind == "key":
-                assert body["disputed"] and "same_version_conflict" in body["issues"]
+                assert body["disputed"] and issue.code in body["issues"]
             else:
                 assert any(row["key_id"] == issue.city_key_id for row in body["receipts"])

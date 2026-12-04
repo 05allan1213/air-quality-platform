@@ -13,9 +13,10 @@ from django.contrib.auth.models import Group
 from django.db.models import Max, Q
 from django.utils.crypto import salted_hmac
 
-from .catalog import directory_span
+from .authored_fixture import is_authored_fixture
 from .models import City, CityIdentifier, CitySearchAlias, Product, Source
-from .policy import Denied, applicable, locked_catalog_product
+from .national_source import publication_sources
+from .policy import Denied, locked_catalog_product
 
 KIND = "city_search_alias"
 
@@ -67,24 +68,17 @@ def _finish(auth):
     return now
 
 
-def _scopes(product, city, identifiers):
-    return [
-        directory_span(product, identifier.code, city.geography, identifier.active_period)
-        for identifier in identifiers
-    ]
-
-
-def _allowed(product, scopes, now, grants=None):
-    return bool(scopes) and all(
-        _can_use(product, operation, scope, now, grants)
-        for scope in scopes
-        for operation in ("review", "retain_normalized")
+def _source_identifiers(product):
+    identifiers = CityIdentifier.objects.filter(
+        source_id=product.source_id, city__source_id=product.source_id, kind="code"
     )
-
-
-def _require_scope(product, scopes, now):
-    if not _allowed(product, scopes, now):
-        raise Denied("not_found")
+    if is_authored_fixture(product):
+        return identifiers.filter(
+            Q(source_reference_id=product.source_reference_id) | Q(source_reference=None)
+        )
+    if product.national_publication:
+        return identifiers.filter(source_reference__in=publication_sources(product.source))
+    return identifiers.none()
 
 
 def _authorized_target(request, product_id, city_id):
@@ -99,15 +93,17 @@ def _authorized_target(request, product_id, city_id):
     city = City.objects.select_for_update().filter(pk=city_id, source_id=product.source_id).first()
     if city is None:
         raise Denied("not_found")
-    identifiers = list(
-        CityIdentifier.objects.select_for_update()
-        .filter(source_id=product.source_id, city=city, kind="code")
-        .order_by("pk")
-    )
     auth = _principal(request)
-    scopes = _scopes(product, city, identifiers)
-    _require_scope(product, scopes, auth.now)
-    return product, city, scopes, auth
+    identifiers = _source_identifiers(product).filter(city=city)
+    if not identifiers.select_for_update().exists():
+        raise Denied("not_found")
+    return product, city, identifiers, auth
+
+
+def _finish_target(auth, identifiers):
+    _finish(auth)
+    if not identifiers.exists():
+        raise Denied("not_found")
 
 
 def _target_projection(product, city):
@@ -151,24 +147,8 @@ def list_targets(request, after_product, after_city, limit):
             product = products.get(product_id)
             if product is None:
                 continue
-            grants = list(
-                product.usegrant_set.filter(
-                    operation__in=("review", "retain_normalized"), revoked_at__isnull=True
-                ).order_by("pk")
-            )
-            if {grant.operation for grant in grants if grant.effect == "allow"} != {
-                "review",
-                "retain_normalized",
-            }:
-                continue
             identifiers = (
-                CityIdentifier.objects.filter(
-                    source_id=product.source_id,
-                    city__source_id=product.source_id,
-                    kind="code",
-                )
-                .select_related("city")
-                .order_by("city_id", "pk")
+                _source_identifiers(product).select_related("city").order_by("city_id", "pk")
             )
             if product.pk == after_product:
                 identifiers = identifiers.filter(city_id__gt=after_city)
@@ -176,20 +156,26 @@ def list_targets(request, after_product, after_city, limit):
                 budget.remaining_ms()
                 codes = list(group)
                 city = codes[0].city
-                scopes = _scopes(product, city, codes)
-                if _allowed(product, scopes, auth.now, grants):
-                    candidates.append((product, city, scopes, grants))
-                    if len(candidates) == limit + 1:
-                        break
+                candidates.append((product, city))
+                if len(candidates) == limit + 1:
+                    break
             if len(candidates) > limit:
                 break
 
-        now = _finish(auth)
-        if not all(
-            _allowed(product, scopes, now, grants) for product, _, scopes, grants in candidates
-        ):
-            raise Denied("page_changed")
-        return [_target_projection(product, city) for product, city, _, _ in candidates]
+        _finish(auth)
+        for product in products.values():
+            selected = {city.pk for source, city in candidates if source.pk == product.pk}
+            if (
+                selected
+                and set(
+                    _source_identifiers(product)
+                    .filter(city_id__in=selected)
+                    .values_list("city_id", flat=True)
+                )
+                != selected
+            ):
+                raise Denied("page_changed")
+        return [_target_projection(product, city) for product, city in candidates]
 
 
 def _version(alias, target):
@@ -206,11 +192,11 @@ def _version(alias, target):
 
 def read_alias(request, product_id, city_id):
     with request_transaction():
-        product, city, scopes, auth = _authorized_target(request, product_id, city_id)
+        product, city, identifiers, auth = _authorized_target(request, product_id, city_id)
         alias = CitySearchAlias.objects.filter(product=product, city=city).first()
         version = _version(alias, f"{product_id}:{city_id}")
         value = alias.search_alias if alias else ""
-        _require_scope(product, scopes, _finish(auth))
+        _finish_target(auth, identifiers)
         return {
             **_target_projection(product, city),
             "search_alias": value,
@@ -221,7 +207,7 @@ def read_alias(request, product_id, city_id):
 def write_alias(request, product_id, city_id, data):
     data = _command(data)
     with request_transaction():
-        product, city, scopes, auth = _authorized_target(request, product_id, city_id)
+        product, city, identifiers, auth = _authorized_target(request, product_id, city_id)
         alias = (
             CitySearchAlias.objects.select_for_update().filter(product=product, city=city).first()
         )
@@ -237,7 +223,7 @@ def write_alias(request, product_id, city_id, data):
             parameter=parameter,
         )
         if previous:
-            _require_scope(product, scopes, _finish(auth))
+            _finish_target(auth, identifiers)
             return {
                 "action_id": str(previous.pk),
                 "status": previous.after_state,
@@ -267,7 +253,7 @@ def write_alias(request, product_id, city_id, data):
             alias.version,
             parameter=parameter,
         )
-        _require_scope(product, scopes, _finish(auth))
+        _finish_target(auth, identifiers)
         return {
             "action_id": str(record.pk),
             "status": record.after_state,
@@ -298,36 +284,3 @@ def match_city_names(cities, product, term, catalog):
         .filter(Q(name__icontains=term) | Q(pk__in=alias_ids))
         .distinct()
     )
-
-
-def reconcile_retention(product, grants, now):
-    """Delete aliases with no catalog retention basis for this exact product."""
-    if product.shape != "L" or product.level != "city":
-        return
-    aliases = CitySearchAlias.objects.filter(product=product).select_related("city")
-    for alias in aliases.iterator():
-        identifiers = CityIdentifier.objects.filter(
-            source_id=product.source_id,
-            city=alias.city,
-            kind="code",
-        )
-        scopes = _scopes(product, alias.city, identifiers)
-        if not scopes or not all(
-            _can_use(product, "retain_normalized", scope, now, grants) for scope in scopes
-        ):
-            alias.delete()
-
-
-def _can_use(product, operation, scope, now, grants):
-    try:
-        applicable(
-            product,
-            operation,
-            scope,
-            {"catalog"},
-            now,
-            grants,
-        )
-    except Denied:
-        return False
-    return True

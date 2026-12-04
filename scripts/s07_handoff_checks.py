@@ -95,6 +95,17 @@ class HandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(IsolationError, "handoff_full_commit_required"):
             build(self.root, "HEAD")
 
+    def test_snapshot_uses_worktree_deletions_but_requires_runtime_files(self):
+        path = self.root / "scripts/retired_command.py"
+        path.touch()
+        self.git("add", "--", "scripts/retired_command.py")
+        path.unlink()
+        self.assertNotIn(Path("scripts/retired_command.py"), source_files(self.root))
+        self.assertEqual(source_digest(self.root), self.source)
+        (self.root / "main.py").unlink()
+        with self.assertRaisesRegex(IsolationError, "handoff_missing_runtime_files"):
+            source_files(self.root)
+
     def test_refuse_git_inventory_from_parent_without_manifest(self):
         unsealed = self.root / "tmp/unsealed"
         unsealed.mkdir()

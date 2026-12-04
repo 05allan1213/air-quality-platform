@@ -20,7 +20,7 @@ from .s08_object_audit_scope import authorize, load_target
 
 ROUTE = "object-audit"
 PARAMS = {"kind", "id", "start", "end", "page_size", "cursor"}
-KINDS = {"job", "run", "quality_issue", "station", "grant"}
+KINDS = {"job", "run", "quality_issue", "station"}
 
 
 def uuid_id(value):

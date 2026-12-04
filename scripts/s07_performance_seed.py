@@ -181,14 +181,12 @@ def insert_cells(cursor, product, level, templates, specials, *, hours=HOURS):
                                 ELSE 2+((hour*11+series*13+%s) %% 113) END) END AS value
                         FROM assigned a
                     ), new_batch AS (
-                        INSERT INTO observations_batch(product_id, identity, profile, acquired_at,
+                        INSERT INTO observations_batch(product_id, source_reference_id, identity, profile, acquired_at,
                             fetched_at, redacted)
-                        SELECT %s, 's07-f-hours-' || block, %s,
+                        SELECT %s, %s, gen_random_uuid()::text, %s,
                             %s::timestamptz + block * interval '1 hour',
                             %s::timestamptz + (block+%s) * interval '1 hour', false
                         FROM (SELECT DISTINCT (destination / %s) * %s AS block FROM cell) b
-                        ON CONFLICT (product_id, identity, profile) DO UPDATE
-                        SET fetched_at=excluded.fetched_at
                         RETURNING id, acquired_at
                     ), new_key AS (
                         INSERT INTO {table} ({key_columns})
@@ -217,6 +215,7 @@ def insert_cells(cursor, product, level, templates, specials, *, hours=HOURS):
                         SEED,
                         SEED,
                         product.pk,
+                        product.source_reference_id,
                         product.contract_version,
                         START,
                         START,
@@ -239,25 +238,13 @@ def insert_cells(cursor, product, level, templates, specials, *, hours=HOURS):
 
 
 def setup_product(operator, source, shape, cities, *, hours):
-    from accounts.research_exports import export_fields
     from django.db import connection
     from observations.models import Batch, Receipt
-    from observations.policy import REQUIRED
     from observations.revisions import tables
-    from s05_support import ANALYZE, DISPLAY, RETAIN, candidate, grant, ingest, product, site
+    from s05_support import candidate, ingest, product, site
 
     profile = product(code=f"s07-f-{shape.lower()}", shape=shape, source=source)
     end = hour_at(hours + 24)
-    grants = {
-        operation: grant(operator, profile, operation, fields=fields, start=START, end=end)
-        for operation, fields in {
-            "process_local": REQUIRED,
-            "retain_normalized": RETAIN | {"source_time"},
-            "analyze": ANALYZE,
-            "display": DISPLAY | {"source_time"},
-            "export": export_fields("detail"),
-        }.items()
-    }
     code_to_entity = cities
     if shape == "S":
         code_to_entity = {
@@ -312,21 +299,7 @@ def setup_product(operator, source, shape, cities, *, hours):
         "calendar_evidence": profile.evidence,
         "calendar_period": ["2023-12-01T00:00:00Z", "2025-01-01T00:00:00Z"],
         "source_timezone": profile.source_timezone,
-        "source_use": {
-            op: {
-                field: getattr(row, field)
-                for field in (
-                    "audience",
-                    "geography",
-                    "data_from",
-                    "data_until",
-                    "fields",
-                    "terms_version",
-                    "attribution",
-                )
-            }
-            for op, row in grants.items()
-        },
+        "source_edition": profile.source_reference.version,
         "valid_period": [START.isoformat(), end.isoformat()],
         "series": [
             {"pos": pos, "code": code, "id": code_to_entity[code].pk, "indicator": indicator}
@@ -370,11 +343,13 @@ def table_evidence(cursor, config, hours):
         f"""SELECT count(*), count(*) FILTER (WHERE r.is_current AND NOT r.candidate),
                    count(DISTINCT r.key_id) FILTER (WHERE r.is_current),
                    count(c.id) FILTER (WHERE b.product_id=k.product_id AND c.outcome='first'
+                       AND b.source_reference_id=p.source_reference_id
                        AND k.observed_at_utc>=b.acquired_at AND k.observed_at_utc<b.fetched_at),
                    count(DISTINCT b.id)
             FROM {k} k JOIN {r} r ON r.key_id=k.id
             JOIN observations_receipt c ON c.{fk}_id = r.id
-            JOIN observations_batch b ON b.id=c.batch_id WHERE k.product_id=%s""",
+            JOIN observations_batch b ON b.id=c.batch_id JOIN observations_product p ON p.id=k.product_id
+            WHERE k.product_id=%s""",
         (pk,),
     )
     joined, currents, represented, receipts, batches = cursor.fetchone()

@@ -5,7 +5,8 @@ from accounts.research_session import SessionCheck, lock_users_and_groups
 from django.db import transaction
 from observations.policy import Denied, actor, clock
 
-from .admission import LEDGER, bounds, lock_job, selected_use
+from . import cnemc_jobs
+from .admission import is_fixture_profile, lock_job
 from .models import CollectionControl, ControlEvent, Job
 from .schedule_segments import handoff_pause_pending
 
@@ -151,11 +152,29 @@ def review_job(job, now, *, target=None):
     if job.disposed:
         # Retain an operable identifier and a generic control disposition.
         raise Denied("job_disposed")
-    at = target or now.replace(minute=0, second=0, microsecond=0)
-    start, end = bounds(job, at)
-    rows = list(job.product.usegrant_set.filter(revoked_at=None))
-    for operation in ("retain_normalized", "review"):
-        selected_use(job, start, end, operation, LEDGER, now, rows)
+    if job.validation_grant_id:
+        raise Denied("obsolete_validation_allocation")
+    if is_fixture_profile(job):
+        return
+    from observations.cnemc_sources import endpoint_for
+
+    if job.product.national_publication:
+        from observations.national_source import publication_sources
+
+        if (
+            not publication_sources(job.product.source)
+            .filter(pk=job.product.source_reference_id)
+            .exists()
+        ):
+            raise Denied("source_scope_unverified")
+        cnemc_jobs.registry(job, "A01", registration=True)
+        return
+    if endpoint_for(job.product):
+        if not job.product.current_publication:
+            raise Denied("source_scope_unverified")
+        cnemc_jobs.registry(job, endpoint_for(job.product), registration=True)
+        return
+    raise Denied("unregistered_profile")
 
 
 def manager(user_id):

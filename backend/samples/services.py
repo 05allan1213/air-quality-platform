@@ -6,7 +6,7 @@ from kombu.exceptions import OperationalError
 
 from .models import FixtureObservation, FixtureRun
 from .normalization import KEY, Rejected, load_fixture, normalize
-from .policy import require_operator, require_uses
+from .policy import require_operator
 
 REASON = "local_verification"
 
@@ -20,7 +20,6 @@ def submit(actor_id, payload):
         require_operator(actor_id)
         if not isinstance(payload, dict) or payload != {"fixture_key": KEY, "reason": REASON}:
             raise Rejected("invalid_request")
-        require_uses("F", "process_local", "retain")
         run = FixtureRun.objects.create(actor_id=actor_id, fixture_key=KEY, reason=REASON)
     run_id = str(run.pk)
     try:
@@ -53,7 +52,6 @@ def consume(run_id):
                 return "duplicate"
             run.started_at = started_at
             try:
-                require_uses("F", "process_local", "retain")
                 require_operator(run.actor_id)
                 if run.fixture_key != KEY:
                     raise Rejected("invalid_fixture_key")

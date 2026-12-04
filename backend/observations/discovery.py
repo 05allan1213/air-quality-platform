@@ -1,15 +1,19 @@
-"""Discovery starts with rows the user can read; a source directory is a separate grant."""
+"""Discover objects from attributable stored observations, not missing sibling products."""
 
-from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 from django.db import transaction
 from django.db.models import Case, Q, When
 from django.urls import path
 
-from .models import City, Product, UseGrant
+from . import import_uci as uci
+from .authored_fixture import MATERIAL as AUTHORED
+from .cnemc_sources import PROFILES as CURRENT_PRODUCTS
+from .dataset_reads import receipt_credit, uses_batch_source
+from .models import City, Product
 from .normalization import INDICATORS, STANDARD_2012, STANDARD_2026, WINDOWS
-from .policy import Denied, Scope
+from .policy import Denied
+from .projection import originals, publication_receipts
 from .queries import pk
 from .revisions import tables
 from .s04_http import (
@@ -31,6 +35,8 @@ from .s04_station import (
     synthetic_scope,
 )
 from .selection import TICK, ReadContext
+from .shenzhen_daily import PRODUCT as SHENZHEN_PRODUCT
+from .shenzhen_daily import SOURCE as SHENZHEN_SOURCE
 
 ROUTE = "catalog-objects"
 
@@ -74,6 +80,9 @@ def candidates(ctx, product, at, lower, limit):
                 quality="valid",
                 value__isnull=False,
             )
+            revisions = revisions.filter(
+                pk__in=publication_receipts(product).values("city_revision_id")
+            )
             stamp_field = "key__local_report_date"
         else:
             revisions = visibility.revisions().filter(key__observed_at_utc__lte=at)
@@ -96,18 +105,15 @@ def candidates(ctx, product, at, lower, limit):
                 key.pk,
             )
             if identity not in selected or order > selected[identity][0]:
-                selected[identity] = order, key
+                selected[identity] = order, revision
     return [selected[i][1] for i in sorted(selected)[:limit]]
 
 
-def entry(ctx, product, key):
+def entry(ctx, product, key, receipt=None):
     _, _, field, _, _ = tables(product.level)
     obj = getattr(key, field)
-    day = key.source_local_date
     site = field == "site_epoch"
-    geo = ctx._geographies[product.source_id, product.level, obj.pk]
-    cell = Scope(geo, key.object_code, key.indicator, day, day + timedelta(days=1))
-    has_catalog = ctx.basis(product, cell, CATALOG)
+    attribution = receipt_credit(product, receipt)
     stamp = key.observed_at_utc
     if product.shape == "D":
         href = observation_link(
@@ -162,9 +168,9 @@ def entry(ctx, product, key):
         "source": product.source.namespace,
         "synthetic": product.synthetic,
         field: obj.pk,
-        "name": obj.name if has_catalog else None,
-        "attribution": product.attribution,
-        "rights_attributions": ctx.basis(product, cell).attributions,
+        "name": obj.name,
+        "attribution": attribution,
+        "rights_attributions": [attribution],
         "observed_at": stamp,
         "local_report_date": key.local_report_date,
         "indicator": key.indicator,
@@ -234,12 +240,30 @@ def discover(user_id, query):
     if city is not None:
         conditions.append(city)
     after = decode_cursor(values.get("cursor"), ROUTE, user_id, conditions)
-    products = Product.objects.filter(
-        synthetic=synthetic,
-        pk__in=UseGrant.objects.filter(
-            operation="display", revoked_at__isnull=True, effect="allow"
-        ).values("product_id"),
+    datasets = (
+        Q(
+            code="city-list-hour",
+            shape="L",
+            source__namespace__in=("cnemc", "cnemc.fixture"),
+        )
+        | Q(
+            code__in=CURRENT_PRODUCTS,
+            source__namespace__in=("cnemc", "cnemc.fixture"),
+        )
+        | Q(source__namespace=SHENZHEN_SOURCE, code=SHENZHEN_PRODUCT, shape="D", synthetic=False)
+        | Q(
+            source__namespace=uci.SOURCE,
+            code=uci.PRODUCT,
+            shape="H",
+            synthetic=False,
+        )
     )
+    if synthetic:
+        datasets |= Q(
+            source_reference__dataset=AUTHORED["dataset"],
+            source_reference__version=AUTHORED["version"],
+        ) | Q(source__namespace="s03.fixture", contract_version="s03.f.v1")
+    products = Product.objects.filter(datasets, synthetic=synthetic)
     if city is not None:
         products = products.filter(shape="S", level="station")
     if selection:
@@ -256,8 +280,10 @@ def discover(user_id, query):
     seen_anchor = not after
     for product in ctx.products.values():
         lower = after["object"] if after and after["product"] == product.pk else 0
-        for key in candidates(ctx, product, at, lower, size + 2):
-            row = entry(ctx, product, key)
+        found = candidates(ctx, product, at, lower, size + 2)
+        receipts = originals(product, found) if uses_batch_source(product) else {}
+        for revision in found:
+            row = entry(ctx, product, revision.key, receipts.get(revision.pk))
             identity = (row["product"], row.get("city", row.get("site_epoch")))
             if not seen_anchor:
                 if (

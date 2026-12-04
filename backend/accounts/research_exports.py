@@ -369,6 +369,14 @@ def frozen_specs(ticket):
     return [parse_spec(group, export=True) for group in ticket.groups]
 
 
+def uses_retired_signature(ticket):
+    # V3 v2 signatures always included a grant basis. The V4 basis is empty;
+    # v2 still describes the same CSV columns, not the authorization scheme.
+    return ticket.format_version == "s05.csv.v1" or (
+        ticket.format_version == "s05.csv.v2" and ticket.basis != []
+    )
+
+
 @never_cache
 @api_view(["GET", "POST"])
 def exports(request):
@@ -407,6 +415,12 @@ def download_export(request, item_id):
         user_id = request.user.pk
         with request_transaction() as budget:
             snapshot = owned(ExportTicket, user_id, synthetic, item_id)
+            if uses_retired_signature(snapshot):
+                ticket = owned(ExportTicket, user_id, synthetic, item_id, lock=True)
+                auth = SessionCheck(request)
+                if not uses_retired_signature(ticket):
+                    raise Denied("input_changed")
+                raise Denied("expired" if auth.now >= ticket.expires_at else "method_changed")
             specs = frozen_specs(snapshot)
             export_accesses(user_id, snapshot.kind, specs, snapshot.fields)
             lock_dependencies(specs)

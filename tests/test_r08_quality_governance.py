@@ -1,9 +1,11 @@
-"""BG-029 quality actions in the formal HTTP domain with project-authored input."""
+"""Formal HTTP governance with isolated project-authored verification input."""
 
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 from accounts.models import GovernanceAction
+from observations import shenzhen_daily
 from observations.models import (
     CandidateClearance,
     CatalogChange,
@@ -14,8 +16,8 @@ from observations.models import (
     SiteEpoch,
     StationIdentifier,
 )
-from observations.policy import RAW, clock, revoke_grant
-from s05_support import HOUR, START, authorize, candidate, city, grant, ingest, product, site
+from observations.policy import clock
+from s05_support import HOUR, START, candidate, city, ingest, product, site
 from s06_witness import witness
 from test_s05_selection import parent
 from test_s06_accounts import permission, sign_in
@@ -25,6 +27,22 @@ from test_s06_quality import QUALITY, STATISTICS, action, ask, check, command
 
 pytestmark = pytest.mark.django_db(transaction=True)
 PASSWORD = "r08-governance disposable local fixture"
+
+
+def formal_daily_dispute(actor):
+    """Use normalized Shenzhen fixture captures with distinct fetch times."""
+    captured = datetime(2026, 8, 1, tzinfo=UTC)
+    day = date(2026, 7, 31)
+    for i, value in enumerate((30, 40)):
+        batch, created = shenzhen_daily.import_rows(
+            actor.pk,
+            captured + timedelta(hours=i),
+            {day: {"aqi": value, "source_quality_text": "F status"}},
+            reason="fixture-verification",
+        )
+        assert created
+    event = QualityIssue.objects.get(product=batch.product, code="unordered_conflict")
+    return event, day
 
 
 def test_formal_review_retains_dispute_and_rejects_fixture_signatures(
@@ -45,9 +63,6 @@ def test_formal_review_retains_dispute_and_rejects_fixture_signatures(
 
     source = product("r08-formal-review-fixture", "C")
     first_city = city(source, "001")
-    authorize(owner, source)
-    review_grant = grant(owner, source, "review", fields=RAW)
-    grant(owner, source, "retain_normalized", fields=RAW)
     for value, token in ((10, 1), (20, 1), (30, 3)):
         ingest(owner, source, [candidate(source, value=value, token=token)])
 
@@ -58,11 +73,21 @@ def test_formal_review_retains_dispute_and_rejects_fixture_signatures(
     key = CityObservation.objects.get(product=source)
     versions = (key.watermark, key.qualification_version, key.revisions.count())
     assert key.disputed and versions == (3, 2, 3)
+    statistics = check(
+        observer_web.post(
+            STATISTICS, json=parent(source, [first_city], hours=1, method="statistics")
+        ),
+        200,
+    )
+    assert (statistics["columns"][0]["O"], statistics["columns"][0]["V"]) == (1, 0)
 
-    # Reclassify the disposable fixture to exercise the formal HTTP domain.
+    # Changing the label never promotes the unsigned fixture batch into formal evidence.
     Product.objects.filter(pk=source.pk).update(synthetic=False, family="C")
+    assert check(claimant_web.get(f"{QUALITY}{event.pk}/"), 404) == {"code": "not_found"}
+    event, day = formal_daily_dispute(owner)
+    key = event.city_key
+    versions = (key.watermark, key.qualification_version, key.revisions.count())
     formal = ask(claimant_web, event)
-    assert formal["event_version"] == fixture_review["event_version"]
     assert formal["evidence"] == {}
     assert set(x["action"] for x in formal["allowed_actions"]) == {"claim", "hold", "close"}
     assert ask(observer_web, event)["allowed_actions"] == []
@@ -72,7 +97,7 @@ def test_formal_review_retains_dispute_and_rejects_fixture_signatures(
     for correction in fixture_corrections:
         response = action(claimant_web, event, correction, 403)
         assert response == {"code": "mapping_evidence_mismatch"}
-    assert GovernanceAction.objects.count() == 0
+    assert GovernanceAction.objects.filter(target_kind="quality").count() == 0
 
     claim_command = command(formal, "claim")
     assert action(observer_web, event, claim_command, 403) == {"code": "permission_denied"}
@@ -116,22 +141,35 @@ def test_formal_review_retains_dispute_and_rejects_fixture_signatures(
     assert (key.watermark, key.qualification_version, key.revisions.count()) == versions
     assert key.revisions.get(is_current=True).value == 30
     assert key.revisions.filter(candidate=True).count() == 1
-    assert GovernanceAction.objects.count() == 3
+    assert GovernanceAction.objects.filter(target_kind="quality").count() == 3
     assert not CandidateClearance.objects.exists()
     assert not QualityDecision.objects.exists()
 
-    query = parent(source, [first_city], hours=1, method="statistics")
-    query["selection"]["scope"] = "formal"
-    statistics = check(observer_web.post(STATISTICS, json=query), 200)
-    assert (statistics["columns"][0]["O"], statistics["columns"][0]["V"]) == (1, 0)
+    current = check(
+        observer_web.get(
+            "/api/v1/observations/current/",
+            params={
+                "product": event.product_id,
+                "city": key.city_id,
+                "indicator": "AQI",
+                "local_report_date": day.isoformat(),
+                "report_kind": "daily",
+                "window_definition": "local_daily",
+                "standard_series": "unknown",
+            },
+        ),
+        200,
+    )
+    assert current["count"] == 0 and current["reason"] == "unresolved_dispute"
 
-    revoke_grant(owner.pk, review_grant.pk, "BG-029 authored fixture withdrawal")
+    event.batch.redacted = True
+    event.batch.save(update_fields=["redacted"])
     assert check(claimant_web.get(f"{QUALITY}{event.pk}/"), 404) == {"code": "not_found"}
     assert action(claimant_web, event, claim_command, 404) == {"code": "not_found"}
     witness(
         record_property,
         pg_at=clock(),
-        condition="BG-029-formal-governance-F/I",
+        condition="V4-normalized-Shenzhen-fixture-governance",
         correction_refs_refused=len(fixture_corrections),
         claimed_version=claimed["event_version"],
         held_version=held["event_version"],
@@ -143,7 +181,6 @@ def test_formal_review_retains_dispute_and_rejects_fixture_signatures(
 
 
 def test_formal_directory_declines_fixture_relocation(django_user_model, web_clients):
-    owner = django_user_model.objects.create_superuser("r08-catalog-author", password=PASSWORD)
     manager = django_user_model.objects.create_user("r08-catalog-manager", password=PASSWORD)
     manager.user_permissions.add(
         permission("observations.review_observation"), permission("accounts.manage_catalog")
@@ -153,8 +190,6 @@ def test_formal_directory_declines_fixture_relocation(django_user_model, web_cli
     old = site(source, "001")
     new = city(source, "002", geography="F-destination")
     identifier = StationIdentifier.objects.get(station=old.station)
-    for use in ("retain_normalized", "review"):
-        grant(owner, source, use, fields={"catalog"})
     path = f"/api/v1/admin/stations/{old.station_id}/changes/"
     request = {
         "product": source.pk,
@@ -187,4 +222,4 @@ def test_formal_directory_declines_fixture_relocation(django_user_model, web_cli
     assert list(SiteEpoch.objects.filter(station=old.station)) == [old]
     assert SiteEpoch.objects.get(pk=old.pk).active_period == old.active_period
     assert not CatalogChange.objects.exists()
-    assert not GovernanceAction.objects.exists()
+    assert not GovernanceAction.objects.filter(target_kind="station").exists()

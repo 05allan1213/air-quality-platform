@@ -268,23 +268,13 @@ def async_regression(evidence):
     from django.contrib.auth.models import Permission, User
     from django.utils import timezone
     from django_celery_beat.models import IntervalSchedule, PeriodicTask
-    from samples.models import FixtureGrant, FixtureRun
-    from samples.normalization import SOURCE
+    from samples.models import FixtureRun
 
     django_check("migrate", interactive=False)
     password = secrets.token_urlsafe(24)
     ids = seed(password)
     operator = User.objects.get(pk=ids["operator"])
     operator.user_permissions.add(Permission.objects.get(codename="run_fixture"))
-    for op in ("process_local", "retain"):
-        FixtureGrant.objects.get_or_create(
-            source=SOURCE,
-            product="F",
-            operation=op,
-            geography="synthetic",
-            audience="local_authenticated",
-            defaults={"valid_from": timezone.now(), "basis": "S05 F-only regression"},
-        )
     now = timezone.now()
     window = WorkWindow.objects.get(pk=ids["window"])
     run = window.runs.get()
@@ -443,11 +433,10 @@ with web() as (base, _):
 
 def private_restart():
     from accounts.models import ExportTicket, SavedQuery
-    from accounts.research_exports import export_fields
     from django.contrib.auth.models import User
     from observations.policy import clock
     from observations.tasks import expire_research
-    from s05_support import HOUR, START, authorize, candidate, city, ingest, product
+    from s05_support import HOUR, START, candidate, city, ingest, product
 
     django_check("migrate", interactive=False)
     password = secrets.token_urlsafe(24)
@@ -455,7 +444,6 @@ def private_restart():
     User.objects.create_user("s05-restart-reader", password=password)
     source_product = product("s05-restart", "C")
     target = city(source_product)
-    authorize(operator, source_product, detail_fields=export_fields("detail"))
     ingest(operator, source_product, [candidate(source_product, "001")])
     query = {
         "selection": {

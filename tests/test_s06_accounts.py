@@ -15,7 +15,6 @@ import httpx
 import pytest
 from accounts.assigned_permissions import CONFIGURE_SCHEDULE, MAINTAIN_CITY_ALIAS
 from accounts.models import Favorite, GovernanceAction
-from accounts.research_exports import export_fields
 from accounts.session_generation import SESSION_GENERATION
 from django.contrib.auth.models import Permission
 from django.contrib.sessions.backends.db import SessionStore
@@ -26,7 +25,7 @@ from django.db import OperationalError, connection, connections
 from observations.models import StationRevision
 from s02_support import observe_db
 from s05_http import QuietRequestHandler
-from s05_support import authorize, candidate, ingest, product, site
+from s05_support import candidate, ingest, product, site
 from test_s04_accounts import AUTH, ME, login
 from test_s05_selection import DETAIL, parent
 
@@ -217,7 +216,7 @@ def test_v02_current_direct_and_group_permissions(web_clients, identities):
     denied(
         operator.post(
             route,
-            json=request_for("grant", state, permission="observations.manage_grants"),
+            json=request_for("grant", state, permission="accounts.manage_catalog"),
         ),
         "permission_denied",
     )
@@ -317,7 +316,6 @@ def test_v02_admin_and_owner_boundaries(web_clients, identities):
     staff_web = sign_in(web_clients(), staff, password)
     p = product("s06-private")
     epoch = site(p)
-    authorize(root, p, detail_fields=export_fields("detail"))
     ingest(root, p, [candidate(p)])
     favorite = Favorite.objects.create(
         owner=owner,

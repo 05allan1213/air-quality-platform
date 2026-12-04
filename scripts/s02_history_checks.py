@@ -9,7 +9,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from decimal import Decimal
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import urlencode
 
 from s01_runtime import Client, wait_for
 from s02_runtime import VerificationError
@@ -38,7 +38,7 @@ from django.contrib.auth.models import Permission, User
 for name in ('reader', 'operator', 'supervisor'):
     u = User.objects.create_user(name, password={p.password!r}, is_superuser=name=='supervisor', is_staff=name!='reader')
     if name == 'operator':
-        u.user_permissions.set(Permission.objects.filter(content_type__app_label='observations', codename__in=['import_history','review_observation','manage_grants']))
+        u.user_permissions.set(Permission.objects.filter(content_type__app_label='observations', codename__in=['import_history','review_observation']) | Permission.objects.filter(content_type__app_label='accounts',codename='manage_catalog'))
 """)
     return tuple(
         Client(p.base).login(name, p.password) for name in ("reader", "operator", "supervisor")
@@ -220,12 +220,13 @@ def fail_first_observation(p):
         """)
 
 
-def check_upload_denials(p, archive, reader, operator, product):
+def check_upload_denials(p, archive, reader, operator, supervisor, product):
     before = p.sql("SELECT count(*) FROM observations_importattempt")
     stag = stage(p, archive)
     pending = {"profile": PROFILE, "stage_id": stag, "reason": "historical_verification"}
     for section, label, client, payload, token, status, code in [
         ("V02", "ordinary user", reader, pending, True, 403, "permission_denied"),
+        ("V13", "different stage owner", supervisor, pending, True, 403, "use_denied"),
         ("V12", "submit missing CSRF", operator, pending, False, 403, "csrf_failed"),
         (
             "V10",
@@ -288,9 +289,9 @@ def check_wrong_archive(p, product):
     assert_no_stage_files(p, "V10")
 
 
-def first_import(p, archive, product, reader, operator):
+def first_import(p, archive, product, reader, operator, supervisor):
     check_wrong_archive(p, product)
-    stag = check_upload_denials(p, archive, reader, operator, product)
+    stag = check_upload_denials(p, archive, reader, operator, supervisor, product)
     with fail_first_observation(p):
         attempt = submit(p, operator, stag, "V11", "submit before injected write failure")
         failed = import_done(p, "V11", attempt, "failed")
@@ -411,7 +412,7 @@ def verify_samples(p, reader, product, epochs, batch, attempt):
             "Changping|2017|48|3|1|285",
         ],
     )
-    for name, ordinal, at, raw, value in EXAMPLES:
+    for name, ordinal, at, _, value in EXAMPLES:
         data = json.loads(
             p.sql(f"""
             SELECT jsonb_build_object('raw',r.raw_value,'value',r.value::text,'unit',r.unit,'raw_unit',r.raw_unit,'quality',r.quality,
@@ -438,7 +439,7 @@ def verify_samples(p, reader, product, epochs, batch, attempt):
         )
         p.equal(
             "V08",
-            label + " PG normalized and raw",
+            label + " PG normalized with raw fields omitted",
             [
                 data["station"],
                 data["raw"],
@@ -447,7 +448,7 @@ def verify_samples(p, reader, product, epochs, batch, attempt):
                 data["raw_unit"],
                 data["quality"],
             ],
-            [name, raw, value, "mg/m³", "µg/m³", "valid"],
+            [name, None, value, "mg/m³", None, "valid"],
         )
         result = revision_value(
             http_case(
@@ -475,25 +476,16 @@ def verify_samples(p, reader, product, epochs, batch, attempt):
             label + " authorized provenance and attribution",
             {"pg": data["provenance"], "attribution": result["attribution"]},
         )
-    p.shell(f"""
-from datetime import date
-from django.contrib.auth.models import User
-from observations.policy import OPERATIONS, register_grant
-from observations.uci_catalog import ATTRIBUTION, LICENSE
-u=User.objects.get(username='operator')
-for op in ('retain_normalized','display'):
-    register_grant(u.pk,{product},operation=op,audience=OPERATIONS[op],geography='beijing',object_code='Changping',indicator='CO',data_from=date(2015,3,1),data_until=date(2015,3,2),fields=['normalized','provenance'],terms=LICENSE,terms_version='CC BY 4.0 / exact empty-window verification',attribution=ATTRIBUTION)
-""")
     missing_at = "2013-03-01T19:00:00Z"
     p.equal(
         "V08",
-        "Changping No=28 exists as missing, no value",
+        "Changping No=28 exists as missing, without a value or raw field",
         p.sql(f"""
-        SELECT r.quality,r.value IS NULL,r.raw_value FROM observations_stationrevision r
+        SELECT r.quality,r.value IS NULL,r.raw_value IS NULL FROM observations_stationrevision r
         JOIN observations_stationobservation o ON r.key_id=o.id WHERE o.product_id={product}
         AND o.site_epoch_id={epochs["Changping"]} AND o.indicator='CO' AND o.observed_at_utc='{missing_at}' AND r.is_current
     """),
-        "missing|t|NA",
+        "missing|t|t",
     )
     for label, at in [
         ("source missing", missing_at),
@@ -549,64 +541,23 @@ def read_boundaries(p, reader, operator, product, epochs, batch):
         http_case(p, "V12", label, reader.call(url), 403, "use_denied")
 
 
-def revoke_grant(p, grant):
-    return p.manage(
-        "s02_revoke_grant",
-        "--actor",
-        "operator",
-        "--grant",
-        str(grant),
-        "--reason",
-        "verification",
-        service="worker",
-    )
-
-
-def display_withdrawal(p, clients, product, epochs):
+def source_access(p, clients, product, epochs):
     address = query(product, epochs["Aotizhongxin"], EXAMPLES[0][2])
     for label, client in zip(("reader", "operator", "superuser"), clients, strict=True):
-        http_case(p, "V13", label + " before display withdrawal", client.call(address), 200)
-    before = counts(p, product)
-    version = int(p.sql(f"SELECT rights_version FROM observations_product WHERE id={product}"))
-    p.shell(f"""
-from datetime import date
-from django.contrib.auth.models import User
-from observations.policy import register_grant
-from observations.uci_catalog import ATTRIBUTION, LICENSE
-u=User.objects.get(username='operator')
-register_grant(u.pk,{product},operation='analyze',audience='operator',geography='beijing',object_code='Aotizhongxin',indicator='CO',data_from=date(2013,3,1),data_until=date(2013,3,2),fields=['normalized','provenance'],terms=LICENSE,terms_version='CC BY 4.0 / S02 internal verification',attribution=ATTRIBUTION)
-""")
-    targeted = int(
-        p.sql(
-            f"SELECT id FROM observations_usegrant WHERE product_id={product} AND operation='display' AND object_code='Aotizhongxin' AND data_from='2013-03-01'"
-        )
-    )
-    revoke_grant(p, targeted)
-    for label, client in zip(("reader", "operator", "superuser"), clients, strict=True):
-        http_case(
-            p,
-            "V13",
-            label + " with original Session after withdrawal",
-            client.call(address),
-            403,
-            "use_denied",
-        )
-    p.equal("V13", "display withdrawal preserves retained H ledger", counts(p, product), before)
-    revision = int(p.sql(f"SELECT rights_version FROM observations_product WHERE id={product}"))
-    assert revision > version
-    p.record("V13", "product authorization version before/after", [version, revision])
-
-    selector = {key: values[0] for key, values in parse_qs(urlsplit(address).query).items()}
+        revision_value(http_case(p, "V13", label + " H exact read", client.call(address), 200))
     p.equal(
         "V13",
-        "independent internal analysis stays authorized",
-        p.shell(f"""
-from django.contrib.auth.models import User
-from observations.queries import read_current
-u=User.objects.get(username='operator')
-print(read_current(u.pk,{selector!r},'analyze')['count'])
-"""),
-        "1",
+        "fixed batch source and no raw evidence or archived approvals",
+        p.sql(f"""
+            SELECT count(DISTINCT b.source_reference_id),
+                   count(*) FILTER (WHERE r.locator IS NOT NULL OR v.raw_value IS NOT NULL
+                                                OR v.raw_unit IS NOT NULL),
+                   (SELECT count(*) FROM observations_usegrant WHERE product_id={product})
+            FROM observations_receipt r JOIN observations_batch b ON r.batch_id=b.id
+            JOIN observations_stationrevision v ON r.station_revision_id=v.id
+            WHERE b.product_id={product}
+        """),
+        "1|0|0",
     )
 
 
@@ -707,113 +658,52 @@ def broker_recovery(p, archive, operator, product, batch):
     worker_event(p, "V16", attempt, "duplicate")
 
 
-def revoke_while_queued(p, archive, operator, product, succeeded):
+def check_worker_permission(p, archive, operator, product, succeeded):
     permission = (
         "Permission.objects.get(content_type__app_label='observations',codename='import_history')"
     )
     base = "from django.contrib.auth.models import Permission,User\nu=User.objects.get(username='operator')\n"
 
-    # Pause the existing Worker so the application-owned tmpfs survives. Each
-    # revoked operation is checked independently before the domain consume.
-    def queued(label, denial, code, restore=None, *, redeliver=False):
-        stage_id = stage(p, archive)
-        before = counts(p, product)
+    stage_id = stage(p, archive)
+    before = counts(p, product)
+    removed = False
+    try:
         p.compose("pause", "worker")
         try:
-            attempt = submit(p, operator, stage_id, "V16", "queued before " + label)
+            attempt = submit(p, operator, stage_id, "V16", "queued before role withdrawal")
             p.equal(
                 "V16",
-                label + " pending PG attempt",
+                "pending PG attempt",
                 p.sql(
                     f"SELECT state || '|' || dispatch FROM observations_importattempt WHERE id='{attempt}'"
                 ),
                 "pending|sent",
             )
-            if redeliver:
-                p.equal(
-                    "V16",
-                    "operator republishes the same pending attempt",
-                    p.manage("s02_redeliver", "--actor", "operator", "--attempt", attempt),
-                    f"{attempt} sent",
-                )
-            p.shell(base + denial)
+            p.equal(
+                "V16",
+                "operator republishes the same pending attempt",
+                p.manage("s02_redeliver", "--actor", "operator", "--attempt", attempt),
+                f"{attempt} sent",
+            )
+            p.shell(base + "u.user_permissions.remove(" + permission + ")")
+            removed = True
         finally:
             p.compose("unpause", "worker")
         rejected = import_done(p, "V16", attempt, "rejected")
-        p.equal("V16", label + " fixed Worker rejection code", rejected["error_code"], code)
-        p.equal("V16", label + " created no observations or receipts", counts(p, product), before)
-        worker_event(p, "V16", attempt, "rejected")
-        if redeliver:
-            worker_event(p, "V16", attempt, "redelivery")
-            p.equal(
-                "V16",
-                "original and republished deliveries share the rejected attempt",
-                p.sql(f"SELECT deliveries FROM observations_importattempt WHERE id='{attempt}'"),
-                "2",
-            )
-        if restore:
-            p.shell(base + restore)
-
-    queued(
-        "role withdrawal",
-        "u.user_permissions.remove(" + permission + ")",
-        "permission_denied",
-        "u.user_permissions.add(" + permission + ")",
-        redeliver=True,
-    )
-    source = f"""
-from observations.models import UseGrant
-from observations.policy import register_grant,revoke_grant
-old=UseGrant.objects.get(product_id={product},operation='acquire_file',revoked_at__isnull=True)
-"""
-    queued(
-        "source acquisition withdrawal",
-        source + "revoke_grant(u.pk,old.pk,'verification withdrawal of platform acquisition use')",
-        "use_denied",
-        f"""
-from observations.models import UseGrant
-from observations.policy import register_grant
-old=UseGrant.objects.filter(product_id={product},operation='acquire_file').latest('id')
-register_grant(u.pk,{product},operation=old.operation,audience=old.audience,geography=old.geography,object_code=old.object_code,indicator=old.indicator,data_from=old.data_from,data_until=old.data_until,fields=old.fields,terms=old.terms,terms_version=old.terms_version,attribution=old.attribution)
-""",
-    )
-    stage_id = stage(p, archive)
-    p.compose("pause", "worker")
-    try:
-        attempt = submit(
-            p, operator, stage_id, "V16", "queued before applicable retention grant withdrawal"
+        p.equal("V16", "fixed Worker rejection code", rejected["error_code"], "permission_denied")
+        p.equal(
+            "V16", "rejection preserves observation and lineage counts", counts(p, product), before
         )
+        worker_event(p, "V16", attempt, "rejected")
+        worker_event(p, "V16", attempt, "redelivery")
         p.equal(
             "V16",
-            "retention race starts with a pending attempt",
-            p.sql(f"SELECT state FROM observations_importattempt WHERE id='{attempt}'"),
-            "pending",
-        )
-        grant = int(
-            p.sql(
-                f"SELECT id FROM observations_usegrant WHERE product_id={product} AND operation='retain_normalized' AND object_code='Aotizhongxin' AND data_from='2013-03-01'"
-            )
-        )
-        p.shell(
-            base
-            + f"from observations.policy import revoke_grant\nrevoke_grant(u.pk,{grant},'verification withdrawal of platform window')\n"
+            "original and republished deliveries share the rejected attempt",
+            p.sql(f"SELECT deliveries FROM observations_importattempt WHERE id='{attempt}'"),
+            "2",
         )
     finally:
-        p.compose("unpause", "worker")
-    rejected = import_done(p, "V16", attempt, "rejected")
-    p.equal(
-        "V16",
-        "retention race rejects queued attempt before loss of authorization",
-        [rejected["error_code"], rejected["batch_id"]],
-        ["use_denied", None],
-    )
-    worker_event(p, "V16", attempt, "rejected")
-    p.manage("s02_dispose_due", "--product", str(product), service="worker")
-    p.equal(
-        "V16",
-        "after exact H window withdrawal, three other windows preserve data",
-        counts(p, product)[:5],
-        [1, 864, 864, 864, 864],
-    )
+        if removed:
+            p.shell(base + "u.user_permissions.add(" + permission + ")")
     redelivery(p, product, succeeded, "V16")
     assert_no_stage_files(p, "V16")

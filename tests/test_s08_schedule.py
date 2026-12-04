@@ -10,18 +10,18 @@ import pytest
 import test_s06_accounts
 from accounts.models import GovernanceAction
 from accounts.research_session import SessionCheck
-from collection import admission, s08_schedule, schedule_segments, services
+from collection import s08_schedule, schedule_segments, services
 from collection.models import ControlEvent, Job, Run, ScheduleTemplate, WorkWindow
 from collection.s08_schedule import register_template
 from django.contrib.auth.models import Group
 from django.core.management import CommandError, call_command
-from observations.models import CityIdentifier, Source, UseGrant
+from observations.models import CityIdentifier, Source
 from observations.policy import Denied, clock
 from psycopg.types.range import TimestamptzRange
 from s02_support import START
 from test_s06_accounts import denied, json_status, permission, sign_in
 
-from tests.collection.test_collection_postgres import LIMITS, grant, make_job, request
+from tests.collection.test_collection_postgres import LIMITS, make_job, request
 
 pytestmark = pytest.mark.django_db(transaction=True)
 sql_hook = test_s06_accounts.sql_hook
@@ -39,15 +39,12 @@ def registered(settings, django_user_model, monkeypatch, web_clients):
     host.user_permissions.add(
         permission("observations.run_collection"),
         permission("observations.manage_collection"),
-        permission("observations.manage_grants"),
     )
     source = Source.objects.create(namespace="s03.fixture", publisher="F", collection_limits=LIMITS)
     basis = make_job(host, source)
     CityIdentifier.objects.filter(city=basis.city).update(
         active_period=TimestamptzRange(START, None)
     )
-    for operation in ("acquire_online", "process_local", "retain_normalized", "review"):
-        grant(host, basis.product, operation)
     template = register_template(host.pk, basis.pk, [3600, 7200, 10800], 0)
     operators = []
     for n in range(2):
@@ -290,14 +287,11 @@ def test_unreviewable_takeover_never_checks_future_ledger(registered, monkeypatc
     host, basis, template, [(_, web), _], first, deliveries = registered
     plan = json_status(web.post(JOBS, json=draft(web, template, first)), 201)
     hidden = first + 96 * HOUR
-    grant(
-        host,
-        basis.product,
-        "review",
-        data_from=hidden.date(),
-        data_until=(hidden + 24 * HOUR).date(),
-        effect="deny",
-    )
+
+    def unverified(*_args):
+        raise Denied()
+
+    monkeypatch.setattr(s08_schedule, "review_takeover", unverified)
 
     def unexpected(*args):
         pytest.fail("a future window lookup requires authority for the entire takeover")
@@ -337,17 +331,12 @@ def enroll_schedule(host, basis, first):
     return stdout.getvalue().split()
 
 
-@pytest.mark.parametrize("operation", ["review", "retain_normalized"])
 @pytest.mark.parametrize("with_window", [False, True])
-def test_host_enrollment_checks_open_data_scope_before_future_ledger(
-    registered, monkeypatch, operation, with_window
-):
+def test_host_enrollment_checks_executor_before_future_ledger(registered, monkeypatch, with_window):
     host, basis, template, _, first, deliveries = registered
     Job.objects.filter(pk=basis.pk).update(next_due_at=first)
     hidden = first + 96 * HOUR
-    UseGrant.objects.filter(product=basis.product, operation=operation).update(
-        data_until=hidden.date()
-    )
+    host.user_permissions.remove(permission("observations.run_collection"))
     if with_window:
         WorkWindow.objects.create(
             product=basis.product,
@@ -358,7 +347,7 @@ def test_host_enrollment_checks_open_data_scope_before_future_ledger(
         )
 
     def unexpected(*args):
-        pytest.fail("host enrollment must prove authority for the entire takeover first")
+        pytest.fail("host enrollment must prove the executor is authorized first")
 
     monkeypatch.setattr(schedule_segments, "future_ledger", unexpected)
     job_before = Job.objects.values().get(pk=basis.pk)
@@ -366,7 +355,7 @@ def test_host_enrollment_checks_open_data_scope_before_future_ledger(
     revisions_before = list(template.revisions.values())
     events_before = list(ControlEvent.objects.values())
     receipts_before = list(GovernanceAction.objects.values())
-    with pytest.raises(CommandError, match="^use_denied$"):
+    with pytest.raises(CommandError, match="^permission_denied$"):
         enroll_schedule(host, basis, first)
     assert Job.objects.values().get(pk=basis.pk) == job_before
     assert list(ScheduleTemplate.objects.values()) == template_before
@@ -376,17 +365,13 @@ def test_host_enrollment_checks_open_data_scope_before_future_ledger(
     assert WorkWindow.objects.count() == int(with_window) and not deliveries
 
 
-@pytest.mark.parametrize("outcome", ["eligible", "conflict", "expired"])
-def test_host_enrollment_respects_current_grant_validity_and_window_conflicts(
-    registered, monkeypatch, outcome
-):
+@pytest.mark.parametrize("outcome", ["eligible", "conflict", "disabled_executor"])
+def test_host_enrollment_requires_active_executor_and_rejects_window_conflicts(registered, outcome):
     host, basis, template, _, first, deliveries = registered
     Job.objects.filter(pk=basis.pk).update(next_due_at=first)
-    expires = clock() + 48 * HOUR
-    UseGrant.objects.filter(product=basis.product, operation="review").update(valid_until=expires)
-    if outcome == "expired":
-        monkeypatch.setattr(s08_schedule, "clock", lambda: expires)
-    elif outcome == "conflict":
+    if outcome == "disabled_executor":
+        type(host).objects.filter(pk=host.pk).update(is_active=False)
+    if outcome == "conflict":
         WorkWindow.objects.create(
             product=basis.product,
             scope_key=f"city:{basis.city_id}",
@@ -401,7 +386,7 @@ def test_host_enrollment_respects_current_grant_validity_and_window_conflicts(
         assert basis.schedule_anchor_at == basis.effective_from == basis.next_due_at == first
         assert basis.schedule_template_id == template.pk
     else:
-        code = "use_denied" if outcome == "expired" else "precondition_conflict"
+        code = "permission_denied" if outcome == "disabled_executor" else "precondition_conflict"
         with pytest.raises(CommandError, match=f"^{code}$"):
             enroll_schedule(host, basis, first)
         assert Job.objects.get(pk=basis.pk).plan_state == "legacy"
@@ -409,32 +394,24 @@ def test_host_enrollment_respects_current_grant_validity_and_window_conflicts(
     assert not deliveries
 
 
-@pytest.mark.parametrize("operation", ["acquire_online", "process_local"])
 @pytest.mark.parametrize("verb", ["create_draft", "propose", "activate", "discard"])
-def test_schedule_rechecks_execution_rights_at_transaction_exit(
-    registered, monkeypatch, operation, verb
-):
-    _, basis, template, [(_, web), _], first, deliveries = registered
+def test_schedule_rechecks_executor_permission_at_transaction_exit(registered, monkeypatch, verb):
+    host, _, template, [(_, web), _], first, deliveries = registered
     if verb in ("activate", "discard"):
         draft_plan = json_status(web.post(JOBS, json=draft(web, template, first)), 201)
     if verb == "propose":
         draft_plan = json_status(web.post(JOBS, json=draft(web, template, first)), 201)
         root = decide(web, draft_plan)
-    expires = clock() + 48 * HOUR
-    UseGrant.objects.filter(product=basis.product, operation=operation).update(valid_until=expires)
     real_finish = SessionCheck.finish
     after_session_check = []
 
     def finish(session, relations):
         now = real_finish(session, relations)
+        host.user_permissions.remove(permission("observations.run_collection"))
         after_session_check.append(True)
         return now
 
-    def grant_clock():
-        return expires if after_session_check else clock()
-
     monkeypatch.setattr(SessionCheck, "finish", finish)
-    monkeypatch.setattr(admission, "clock", grant_clock)
     before = (Job.objects.count(), ControlEvent.objects.count(), GovernanceAction.objects.count())
     if verb == "create_draft":
         result = json_status(web.post(JOBS, json=draft(web, template, first)), 403)
@@ -446,7 +423,7 @@ def test_schedule_rechecks_execution_rights_at_transaction_exit(
     if verb == "discard":
         assert result["state"] == "discarded"
     else:
-        assert result == {"code": "use_denied"}
+        assert result == {"code": "permission_denied"}
         assert before == (
             Job.objects.count(),
             ControlEvent.objects.count(),

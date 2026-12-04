@@ -1,57 +1,41 @@
-"""Controlled registration of the Shenzhen daily product and its source directory."""
+"""Register the reviewed Shenzhen daily dataset and its city identity on import."""
 
-import re
-from datetime import date, datetime, time
+from datetime import datetime, time
 
-from collection.registration import check_catalog, identifier
-from django.db import transaction
 from psycopg.types.range import Range
 
-from .models import City, CityIdentifier, Product, Source
-from .policy import (
-    OPERATIONS,
-    REQUIRED,
-    Denied,
-    actor,
-    clock,
-    locked_catalog_product,
-    register_grant,
-)
+from .models import City, CityIdentifier, Product, Source, SourceReference
+from .policy import Denied
 from .shenzhen_daily import (
     ATTRIBUTION,
     CATALOGUE,
     CITY,
     CITY_NAME,
+    DATASET,
+    DAY,
     GEOGRAPHY,
-    METADATA,
     PRODUCT,
     PUBLISHER,
     SOURCE,
-    TERMS,
+    SOURCE_MATERIAL,
+    SOURCE_VERSION,
     ZONE,
-    product_id,
-    require_daily_product,
+    is_shenzhen_daily,
+    shenzhen_references,
 )
 
-USES = {
-    "acquire_file": ("acquire_file", "AQI", {"normalized"}),
-    "process_local": ("process_local", "AQI", {"normalized"}),
-    "retain_normalized": ("retain_normalized", "AQI", REQUIRED | METADATA),
-    "retain_catalog": ("retain_normalized", "*", {"catalog"}),
-    "display": ("display", "AQI", REQUIRED | METADATA),
-}
 
-
-def check_dates(date_from, date_until):
-    if type(date_from) is not date or type(date_until) is not date or date_from >= date_until:
-        raise Denied("invalid_declared_dates")
-
-
-@transaction.atomic
-def register_product(actor_id):
-    actor(actor_id, "manage_grants")
+def register_product():
+    """Caller holds an import transaction. Acquire the Source before its Product."""
     source, _ = Source.objects.get_or_create(namespace=SOURCE, defaults={"publisher": PUBLISHER})
     source = Source.objects.select_for_update().get(pk=source.pk)
+    if source.publisher != PUBLISHER:
+        raise Denied("product_mismatch")
+    ref, _ = SourceReference.objects.get_or_create(
+        source=source, dataset=DATASET, version=SOURCE_VERSION, defaults=SOURCE_MATERIAL
+    )
+    if not shenzhen_references(source).filter(pk=ref.pk).exists():
+        raise Denied("source_reference_conflict")
     product, _ = Product.objects.get_or_create(
         source=source,
         code=PRODUCT,
@@ -64,106 +48,61 @@ def register_product(actor_id):
             "attribution": ATTRIBUTION,
         },
     )
-    require_daily_product(product)
+    product = Product.objects.select_for_update().get(pk=product.pk)
+    product.source = source
+    if not is_shenzhen_daily(product):
+        raise Denied("product_mismatch")
+    if product.source_reference_id != ref.pk:
+        product.source_reference = ref
+        product.save(update_fields=["source_reference"])
     return product
 
 
-@transaction.atomic
-def confirm_use(actor_id, use, date_from, date_until, valid_until, basis):
-    actor(actor_id, "manage_grants")
-    check_dates(date_from, date_until)
-    if (
-        use not in USES
-        or not isinstance(basis, str)
-        or not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", basis)
-    ):
-        raise Denied("invalid_confirmation")
-    product, _ = locked_catalog_product(product_id())
-    require_daily_product(product)
-    now = clock()
-    if (
-        not isinstance(valid_until, datetime)
-        or valid_until.utcoffset() is None
-        or valid_until <= now
-    ):
-        raise Denied("invalid_confirmation_expiry")
-    operation, indicator, fields = USES[use]
-    scope = dict(
-        terms_version=basis,
-        operation=operation,
-        audience=OPERATIONS[operation],
-        geography=GEOGRAPHY,
-        object_code=CITY,
-        indicator=indicator,
-        data_from=date_from,
-        data_until=date_until,
-    )
-    terms = dict(
-        fields=sorted(fields),
-        terms=f"{TERMS} | fourth item (I) 1/3/6, (II) 2/5/6 | reviewed basis: {basis}",
-        attribution=product.attribution,
-        valid_until=valid_until,
-        expiry_mode="recoverable" if operation == "retain_normalized" else "hard",
-        effect="allow",
-        restrictions={},
-    )
-    # The catalog/product lock serializes retries. Preserve the first confirmation time.
-    existing = list(product.usegrant_set.filter(**scope)[:2])
-    if existing:
-        previous = existing[0]
-        if (
-            len(existing) != 1
-            or previous.revoked_at is not None
-            or any(getattr(previous, key) != value for key, value in terms.items())
-        ):
-            raise Denied("registration_conflict")
-        return previous
-    return register_grant(actor_id, product.pk, **scope, **terms, valid_from=now)
-
-
-@transaction.atomic
-def register_city(actor_id, date_from, date_until):
-    user = actor(actor_id)
-    if not user.has_perm("accounts.manage_catalog"):
-        raise Denied("permission_denied")
-    check_dates(date_from, date_until)
-    product, _ = locked_catalog_product(product_id())
-    require_daily_product(product)
-    period = Range(
-        datetime.combine(date_from, time.min, tzinfo=ZONE),
-        datetime.combine(date_until, time.min, tzinfo=ZONE),
-        "[)",
-    )
-    check_catalog(product, CITY, GEOGRAPHY, period)
-    existing = identifier(product.source, CITY, period, CityIdentifier)
-    if existing is not None:
-        if (existing.city.name, existing.city.geography, existing.evidence) != (
-            CITY_NAME,
-            GEOGRAPHY,
-            CATALOGUE,
-        ):
-            raise Denied("catalog_conflict")
-        return existing.city
-    prior_cities = list(
-        City.objects.filter(
-            source=product.source,
-            cityidentifier__source=product.source,
-            cityidentifier__kind="code",
-            cityidentifier__code=CITY,
-        ).distinct()[:2]
+def ensure_city(product, days):
+    """Match one dataset city across validated days without relabelling legacy epochs."""
+    identities = list(
+        CityIdentifier.objects.filter(source=product.source, kind="code", code=CITY)
+        .select_related("city")
+        .order_by("pk")
     )
     if (
-        len(prior_cities) > 1
-        or prior_cities
-        and (prior_cities[0].name, prior_cities[0].geography) != (CITY_NAME, GEOGRAPHY)
+        any(
+            (ident.city.source_id, ident.city.name, ident.city.geography, ident.evidence)
+            != (product.source_id, CITY_NAME, GEOGRAPHY, CATALOGUE)
+            for ident in identities
+        )
+        or len({ident.city_id for ident in identities}) > 1
     ):
         raise Denied("catalog_conflict")
     city = (
-        prior_cities[0]
-        if prior_cities
+        identities[0].city
+        if identities
         else City.objects.create(source=product.source, name=CITY_NAME, geography=GEOGRAPHY)
     )
-    CityIdentifier.objects.create(
-        source=product.source, city=city, code=CITY, active_period=period, evidence=CATALOGUE
-    )
+    for day in days:
+        start = datetime.combine(day, time.min, tzinfo=ZONE)
+        end = datetime.combine(day + DAY, time.min, tzinfo=ZONE)
+        if any(
+            start in ident.active_period
+            and (ident.active_period.upper is None or end <= ident.active_period.upper)
+            for ident in identities
+        ):
+            continue
+        if any(
+            start < (ident.active_period.upper or end) and ident.active_period.lower < end
+            for ident in identities
+        ):
+            raise Denied("catalog_conflict")
+        # Only the newest verified interval can establish a current directory entry.
+        upper = end if any(ident.active_period.lower > start for ident in identities) else None
+        identities.append(
+            CityIdentifier.objects.create(
+                source=product.source,
+                source_reference_id=product.source_reference_id,
+                city=city,
+                code=CITY,
+                active_period=Range(start, upper, "[)"),
+                evidence=CATALOGUE,
+            )
+        )
     return city

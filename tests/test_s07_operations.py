@@ -2,7 +2,7 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from threading import Event
 from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
@@ -14,21 +14,28 @@ from collection.models import Job, Run, WorkWindow
 from django.contrib.auth.models import Permission
 from observations import history, import_uci
 from observations.models import CityIdentifier, ImportAttempt, Source, StagedInput
-from observations.policy import clock, revoke_grant
+from observations.policy import clock
 from observations.uci_catalog import register_uci
 from psycopg.types.range import TimestamptzRange
 from s02_support import BOUNDARY, START, observe_db
 from s05_http import loopback
 from s06_witness import witness
-from test_s07_contract_user_http import http_witness as http_witness
+from s07_contract import Witness
 
-from tests.collection.test_collection_postgres import LIMITS, city_packet, grant, make_job, request
+from tests.collection.test_collection_postgres import LIMITS, city_packet, make_job, request
 
 pytestmark = pytest.mark.django_db(transaction=True)
 ADMIN = "/api/v1/admin/"
 TRENDS = ADMIN + "operations/trends/"
 HISTORY = ADMIN + "history-imports/"
 BOUNDS = {"start": "2024-01-02", "end": "2024-01-05"}
+
+
+@pytest.fixture
+def http_witness(request):
+    observed = Witness()
+    yield observed
+    request.node.user_properties.append(("s07_http_contract", json.dumps(observed.receipt())))
 
 
 def success(response):
@@ -55,8 +62,6 @@ def seed_windows(operator, monkeypatch, settings):
     job = make_job(operator, source)
     job.product.source_timezone = "Asia/Shanghai"
     job.product.save(update_fields=["source_timezone"])
-    for operation in ("acquire_online", "process_local", "retain_normalized", "review"):
-        grant(operator, job.product, operation)
     monkeypatch.setattr(services, "publish", lambda _run_id: None)
     replies = []
 
@@ -252,45 +257,30 @@ def test_v17_trends_match_independent_sql(
         over = web.get(TRENDS, params=query | {"end": "2024-03-01"})
         assert over.status_code == 400 and over.json() == {"code": "query_too_large"}
 
-        only_aqi = grant(operator, product, "review", indicator="AQI", object_code="123")
-        broad = product.usegrant_set.get(operation="review", indicator="*")
-        revoke_grant(operator.pk, broad.pk, "F review narrowed to one object and field")
+        # Exact selectors still produce their own coverage; navigation across
+        # supported fields does not narrow the administrative role.
         partial = success(
             web.get(TRENDS, params=query | {"object_code": "123", "indicator": "AQI"})
         )
         compare_coverage(product.pk, partial, indicator="AQI")
-        for row in partial["buckets"]:
-            assert row["partially_authorized_windows"] == row["window_count"]
-            assert row["window_results"] == row["terminal_attempt_states"] == {}
-            assert row["response_attempt_rate"] == {"numerator": 0, "denominator": 0, "ratio": None}
-        revoke_grant(operator.pk, only_aqi.pk, "F review withdrawn")
-        denied = web.get(TRENDS, params=query)
+        assert all(row["partially_authorized_windows"] == 0 for row in partial["buckets"])
         hidden = web.get(TRENDS, params=query | {"product": product.pk + 9000})
-        assert denied.status_code == hidden.status_code == 403
-        assert denied.json() == hidden.json() == {"code": "use_denied"}
+        assert hidden.status_code == 403 and hidden.json() == {"code": "use_denied"}
         witness(
             record_property,
             pg_at=clock(),
             full_buckets=full["buckets"],
             partial_buckets=partial["buckets"],
-            withdrawn=denied.status_code,
+            unregistered=hidden.status_code,
         )
 
 
-def test_trends_only_return_authorized_days_including_authorized_empty_day(
+def test_trends_use_product_dates_and_preserve_empty_buckets(
     django_user_model, monkeypatch, settings
 ):
     operator = account(django_user_model, "mixed-days", superuser=True)
     job, _ = seed_windows(operator, monkeypatch, settings)
     product = job.product
-    grant(
-        operator,
-        product,
-        "review",
-        effect="deny",
-        data_from=date(2024, 1, 3),
-        data_until=date(2024, 1, 5),
-    )
     query = {
         "product": product.pk,
         "scope": "synthetic",
@@ -302,15 +292,19 @@ def test_trends_only_return_authorized_days_including_authorized_empty_day(
         assert (response["start"], response["end"]) == (query["start"], query["end"])
         assert [(d["date"], d["window_count"]) for d in response["buckets"]] == [
             ("2024-01-02", 3),
+            ("2024-01-03", 2),
+            ("2024-01-04", 0),
             ("2024-01-05", 0),
         ]
-        assert response["buckets"][1]["coverage"]["valid"] == {
+        assert response["buckets"][2]["coverage"]["valid"] == {
             "numerator": 0,
             "denominator": 0,
             "ratio": None,
         }
-        private = web.get(TRENDS, params=query | {"start": "2024-01-03", "end": "2024-01-05"})
-        assert private.status_code == 403 and private.json() == {"code": "use_denied"}
+        narrower = success(
+            web.get(TRENDS, params=query | {"start": "2024-01-03", "end": "2024-01-05"})
+        )
+        assert narrower["buckets"] == response["buckets"][1:3]
 
 
 def test_trend_and_ledger_filter_the_frozen_job_indicator(django_user_model, settings, monkeypatch):
@@ -350,13 +344,17 @@ def test_trend_and_ledger_filter_the_frozen_job_indicator(django_user_model, set
 def test_trend_and_ledger_keep_authorized_cells_from_historical_site_epoch(
     django_user_model, settings, monkeypatch
 ):
+    from collection.adapters import cnemc
     from collection.registration import install
-    from observations.models import City, SiteEpoch
+    from observations.models import Batch, City, SiteEpoch, SourceReference
 
     from tests.collection.test_cnemc_jobs import manifest, submit
 
     settings.CNEMC_FIXTURE_HTTP = True
-    operator = account(django_user_model, "historical-site-epoch", superuser=True)
+    operator = account(django_user_model, "historical-site-epoch")
+    for code in ("manage_collection", "run_collection", "review_observation"):
+        assign(operator, "observations", code)
+    assign(operator, "accounts", "diagnose_operations")
     config = manifest("station-city-hour")
     config["jobs"][0].update(
         executor=operator.pk,
@@ -373,6 +371,17 @@ def test_trend_and_ledger_keep_authorized_cells_from_historical_site_epoch(
     assert run.window.expected == {
         f"{old.pk}/{at.isoformat()}/AQI": ["F-01", at.isoformat(), "AQI"]
     }
+    packet = dict(
+        StationCode="F-01",
+        PositionName="F-01",
+        CityCode=0,
+        Area="F City",
+        TimePoint=at.astimezone(ZoneInfo(cnemc.TIMEZONE)).isoformat(),
+        AQI=40,
+    )
+    body = json.dumps([packet, packet | {"StationCode": "F-02", "Area": "Wrong city"}]).encode()
+    monkeypatch.setattr(cnemc, "fetch", lambda *_args, **_kwargs: (body, clock()))
+    services.execute(run.pk)
     # The hour started at this site. Its next epoch belongs to a different city.
     cutoff = at + timedelta(minutes=30)
     old.active_period = TimestamptzRange(old.active_period.lower, cutoff)
@@ -403,30 +412,138 @@ def test_trend_and_ledger_keep_authorized_cells_from_historical_site_epoch(
 
         all_cells = success(web.get(TRENDS, params=query))["buckets"][0]
         assert all_cells["window_count"] == all_cells["coverage"]["E"] == 1
+        assert all_cells["coverage"]["O"] == all_cells["coverage"]["V"] == 1
         inside = query | {"object_code": "F-01", "indicator": "AQI"}
         for filters, expected in ((inside, 1), (inside | {"indicator": "O3"}, 0)):
             bucket = success(web.get(TRENDS, params=filters))["buckets"][0]
             assert (bucket["window_count"], bucket["coverage"]["E"]) == (1, expected)
             assert rows("collection-windows", filters) == [run.window_id]
             assert rows("collection-runs", filters) == [str(run.pk)]
-        broad = job.product.usegrant_set.get(operation="review", indicator="*")
-        only = grant(
-            operator,
-            job.product,
-            "review",
-            geography=job.city.geography,
-            object_code="F-01",
-            indicator="AQI",
+        unverified = SourceReference.objects.create(
+            source=job.product.source,
+            dataset="Old station exact packet",
+            version="old-fixture-v1",
+            scope="Not a station operations dataset",
+            checked_on=day,
         )
-        revoke_grant(operator.pk, broad.pk, "F limit review to original site and field")
+        hidden_batch = Batch.objects.create(
+            product=job.product,
+            profile=job.profile,
+            source_reference=unverified,
+        )
+        hidden = Run.objects.create(
+            job=job,
+            window=run.window,
+            batch=hidden_batch,
+            source_reference=unverified,
+            endpoint="A04",
+            reason="manual",
+            actor=operator,
+            executor=operator,
+            status="failed",
+            request_state="responded",
+            reserved_at=at,
+            error_code="hidden_old_run",
+        )
         partial = success(web.get(TRENDS, params=inside))["buckets"][0]
-        assert partial["partially_authorized_windows"] == partial["coverage"]["E"] == 1
+        assert partial["partially_authorized_windows"] == 1 and partial["coverage"]["E"] is None
+        assert partial["terminal_attempt_states"] == partial["window_results"] == {}
         assert rows("collection-windows", inside) == [run.window_id]
-        assert rows("collection-runs", inside) == []
-        revoke_grant(operator.pk, only.pk, "F end review")
-        denied = web.get(TRENDS, params=inside)
-        assert denied.status_code == 403 and denied.json() == {"code": "use_denied"}
-        assert rows("collection-windows", inside) == rows("collection-runs", inside) == []
+        assert rows("collection-runs", inside) == [str(run.pk)]
+        detail = success(web.get(f"{ADMIN}collection-runs/{run.pk}/"))
+        assert [row["id"] for row in detail["runs"]] == [str(run.pk)]
+        assert sorted(row["code"] for row in detail["quality_issues"]) == [
+            "city_mismatch",
+            *(["missing_key"] * 6),
+        ]
+        assert len(detail["receipts"]) == 1
+        assert detail["coverage"]["O"] == detail["coverage"]["V"] == 1
+        assert "hidden_old_run" not in str(detail) and detail["result"] is None
+        assert web.get(f"{ADMIN}collection-runs/{hidden.pk}/").status_code == 403
+        catalog_params = {key: value for key, value in query.items() if key != "job"}
+        products = success(
+            web.get(ADMIN + "catalog/products/", params=catalog_params | {"purpose": "ledger"})
+        )["results"]
+        assert [row["product"] for row in products] == [job.product_id]
+
+
+def test_original_beijing_batch_does_not_open_formal_management_ledger(django_user_model):
+    from collection.cnemc_jobs import PROFILE
+    from observations.models import Batch, City, Product, QualityIssue
+
+    operator = account(django_user_model, "formal-old-exact", superuser=True)
+    source = Source.objects.create(namespace="cnemc", publisher="F legacy Beijing metadata")
+    product = Product.objects.create(
+        source=source,
+        code="city-live-hour",
+        family="C",
+        shape="C",
+        level="city",
+        contract_version="cnemc.hour.v1",
+        source_timezone="Asia/Shanghai",
+    )
+    city = City.objects.create(source=source, name="Beijing fixture", geography="110000")
+    job = Job.objects.create(
+        product=product,
+        city=city,
+        executor=operator,
+        profile=PROFILE,
+        changed_by=operator,
+        selection={"mode": "all"},
+    )
+    at = datetime(2026, 11, 22, 9, tzinfo=UTC)
+    window = WorkWindow.objects.create(
+        product=product,
+        scope_key=f"city:{city.pk}",
+        profile=PROFILE,
+        target_start=at,
+        target_end=at + timedelta(hours=1),
+        selection=job.selection,
+    )
+    batch = Batch.objects.create(product=product, profile=PROFILE)
+    run = Run.objects.create(
+        pk="4592102d-dcf2-4fe0-b8a6-1399c154c2d9",
+        job=job,
+        window=window,
+        batch=batch,
+        endpoint="A03",
+        reason="manual",
+        actor=operator,
+        executor=operator,
+        status="finished",
+        request_state="responded",
+        reserved_at=datetime(2026, 11, 22, 9, 30, 18, tzinfo=UTC),
+        fetched_at=datetime(2026, 11, 22, 9, 30, 19, 647191, UTC),
+    )
+    QualityIssue.objects.create(
+        product=product,
+        run=run,
+        batch=batch,
+        code="identity_unresolved",
+        scope={
+            "geography": "110000",
+            "object_code": "110000",
+            "indicator": "*",
+            "start": "2026-11-22",
+            "end": "2026-11-23",
+        },
+    )
+    args = {"product": product.pk, "scope": "formal", "start": "2026-11-22", "end": "2026-11-23"}
+    with loopback(operator) as (web, _):
+        for path in ("collection-runs/", "collection-windows/"):
+            assert success(web.get(ADMIN + path, params=args))["results"] == []
+        for path in (f"collection-runs/{run.pk}/", f"collection-windows/{window.pk}/"):
+            response = web.get(ADMIN + path)
+            assert response.status_code == 403 and response.json() == {"code": "use_denied"}
+        for purpose in ("ledger", "operations", "quality"):
+            assert (
+                success(web.get(ADMIN + "catalog/products/", params=args | {"purpose": purpose}))[
+                    "results"
+                ]
+                == []
+            )
+        response = web.get(TRENDS, params=args)
+        assert response.status_code == 403 and response.json() == {"code": "use_denied"}
 
 
 def test_shared_window_counts_only_selected_job_attempts(django_user_model, monkeypatch, settings):
@@ -507,7 +624,7 @@ def test_admin_discovery_filters_before_paging_and_links(
         assert success(web.get(window["links"]["detail"]))["window_id"] == window["id"]
         (event,) = success(web.get(window["links"]["quality_issues"]))["results"]
         assert event["code"] == "outside_target" and event["window"] == window["id"]
-        assert success(web.get(window["links"]["disposition"]))["product"] == job.product_id
+        assert "disposition" not in window["links"]
         wrong = page_request(web, _job["links"]["runs"], page_size=2, cursor=cursor)
         assert wrong.status_code == 400 and wrong.json() == {"code": "invalid_cursor"}
         assert {row["id"] for row in success(web.get(_job["links"]["runs"]))["results"]} == {
@@ -519,29 +636,21 @@ def test_admin_discovery_filters_before_paging_and_links(
             web.get(route, params=query | {"product": hidden_job.product_id + 9999})
         )
 
-        grant(operator, job.product, "review", indicator="AQI", object_code="123")
-        broad = job.product.usegrant_set.get(operation="review", indicator="*")
-        revoke_grant(operator.pk, broad.pk, "F review now restricted")
+        # A cursor may resume after an edit, but a disposed window and its
+        # attempts must be absent before pagination.
+        hidden_window_id = next_page["results"][0]["window"]
+        WorkWindow.objects.filter(pk=hidden_window_id).update(disposed=True)
         saved = success(page_request(web, _job["links"]["runs"], page_size=1, cursor=cursor))
-        assert saved["results"] == [] and saved["page"]["next_cursor"] is None
-        partial = success(
-            web.get(
-                route,
-                params=query
-                | {"product": job.product_id, "object_code": "123", "indicator": "AQI"},
-            )
-        )
-        for row in partial["results"]:
-            detail = success(web.get(row["links"]["detail"]))
-            assert not row["full_scope"] and "runs" not in row["links"] and row["result"] is None
-            assert detail["closed_at"] is detail["result"] is None and detail["runs"] == []
-            assert all(item["indicator"] == "AQI" for item in detail["cells"])
-        assert len(partial["results"]) == 5
+        assert all(row["window"] != hidden_window_id for row in saved["results"])
+        visible = success(web.get(route, params=query | {"product": job.product_id}))
+        assert len(visible["results"]) == 4
+        assert all(row["id"] != hidden_window_id for row in visible["results"])
 
 
 def registered_stage(user, product):
     return StagedInput.objects.create(
         product=product,
+        source_reference_id=product.source_reference_id,
         owner=user,
         state="ready",
         expires_at=clock() + timedelta(minutes=10),
@@ -619,12 +728,11 @@ def test_history_status_is_owned_or_reviewed_and_does_not_expose_staging(
         page = success(web.get(HISTORY))
         assert {row["id"] for row in page["results"]} == {posting, accepted.json()["attempt_id"]}
         assert "F_RESTRICTED" not in str(page)
-        review = product.usegrant_set.filter(operation="review").first()
-        revoke_grant(admin.pk, review.pk, "F history review withdrawn")
+        reviewer.user_permissions.clear()
         assert web.get(f"{HISTORY}{posting}/").status_code == 403
 
 
-@pytest.mark.parametrize("mutation", ["source_withdrawn", "account_disabled"])
+@pytest.mark.parametrize("mutation", ["stage_expired", "account_disabled"])
 def test_history_enqueue_rechecks_winning_pg_commit(
     django_user_model, monkeypatch, mutation, record_property
 ):
@@ -634,7 +742,7 @@ def test_history_enqueue_rechecks_winning_pg_commit(
     product = register_uci(admin.pk)
     staged = registered_stage(operator, product)
     entered, resume = Event(), Event()
-    gate = "source_product" if mutation == "source_withdrawn" else "lock_users_and_groups"
+    gate = "source_product" if mutation == "stage_expired" else "lock_users_and_groups"
     original = getattr(history, gate)
     attempted_publication = []
 
@@ -649,11 +757,8 @@ def test_history_enqueue_rechecks_winning_pg_commit(
         response = pool.submit(web.post, HISTORY, json=import_payload(staged))
         try:
             assert entered.wait(4)
-            if mutation == "source_withdrawn":
-                grant_to_withdraw = product.usegrant_set.get(
-                    operation="process_local", fields=["archive"]
-                )
-                revoke_grant(admin.pk, grant_to_withdraw.pk, "F before import lock")
+            if mutation == "stage_expired":
+                StagedInput.objects.filter(pk=staged.pk).update(expires_at=clock())
             else:
                 django_user_model.objects.filter(pk=operator.pk).update(is_active=False)
             committed = clock()
@@ -662,7 +767,7 @@ def test_history_enqueue_rechecks_winning_pg_commit(
         answer = response.result(timeout=10)
         assert answer.status_code == 403, answer.text
         assert answer.json() == {
-            "code": "use_denied" if mutation == "source_withdrawn" else "not_authenticated"
+            "code": "use_denied" if mutation == "stage_expired" else "not_authenticated"
         }
     with observe_db() as db, db.cursor() as sql:
         sql.execute(

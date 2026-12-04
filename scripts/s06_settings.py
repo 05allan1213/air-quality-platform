@@ -28,6 +28,7 @@ CELERY_TASK_ROUTES = {
         ("collection.execute_run", "collection"),
         ("collection.reconcile_due", "collection"),
         ("observations.import_history", "history"),
+        ("observations.expire_stages", "history"),
         ("observations.expire_research", "history"),
     )
 }

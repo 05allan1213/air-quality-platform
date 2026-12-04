@@ -1,7 +1,6 @@
 """Controlled city-search aliases over real session-authenticated Admin HTTP."""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
 from threading import Barrier
 from urllib.parse import unquote, urlencode
 from uuid import uuid4
@@ -12,14 +11,11 @@ from accounts.models import AccountState, GovernanceAction
 from accounts.research_session import SessionCheck
 from collection.models import Job
 from django.contrib.auth.models import Group, Permission
-from django.db import transaction
-from observations.city_search_alias import match_city_names, reconcile_retention
-from observations.disposition import dispose_due
-from observations.models import City, CityIdentifier, CitySearchAlias, Source
-from observations.policy import revoke_grant
+from observations.city_search_alias import match_city_names
+from observations.models import City, CityIdentifier, CitySearchAlias, Source, SourceReference
 from observations.selection import Segment, Visibility
 from psycopg.types.range import TimestamptzRange
-from s02_support import BOUNDARY, START, allow, create_product
+from s02_support import BOUNDARY, START, create_product
 from s05_http import loopback
 from test_s06_accounts import permission as named_permission
 
@@ -29,9 +25,6 @@ ALIAS_URL = "/admin/observations/city-search-alias/{product}/{city}/"
 
 
 def prepare(django_user_model, *, alias_permission=True, source=None):
-    rights_owner = django_user_model.objects.create_user(
-        "s08-alias-rights-owner", password="s05-test-only", is_superuser=True
-    )
     operator = django_user_model.objects.create_user(
         "s08-alias-operator", password="s05-test-only", is_staff=True
     )
@@ -49,9 +42,7 @@ def prepare(django_user_model, *, alias_permission=True, source=None):
         active_period=TimestamptzRange(START, BOUNDARY),
         evidence="F",
     )
-    keep = allow(rights_owner, product, "retain_normalized", fields=["catalog"])
-    allow(rights_owner, product, "review", fields=["catalog"])
-    return operator, rights_owner, product, city, keep
+    return operator, product, city
 
 
 def payload(action, alias, version, request_id=None):
@@ -65,7 +56,7 @@ def payload(action, alias, version, request_id=None):
 
 
 def test_alias_only_staff_can_set_clear_and_keep_monotonic_version(django_user_model):
-    operator, _, product, city, _ = prepare(django_user_model)
+    operator, product, city = prepare(django_user_model)
     route = ALIAS_URL.format(product=product.pk, city=city.pk)
 
     with loopback(operator) as (web, _):
@@ -113,7 +104,7 @@ def test_alias_only_staff_can_set_clear_and_keep_monotonic_version(django_user_m
 def test_alias_form_version_is_bounded_ascii_decimal_and_rejects_duplicate_fields(
     django_user_model,
 ):
-    operator, _, product, city, _ = prepare(django_user_model)
+    operator, product, city = prepare(django_user_model)
     route = ALIAS_URL.format(product=product.pk, city=city.pk)
     with loopback(operator) as (web, _):
         base = payload("set", "有效名称", 0)
@@ -144,48 +135,18 @@ def test_alias_form_version_is_bounded_ascii_decimal_and_rejects_duplicate_field
 
 
 def test_alias_directory_lists_only_authorized_targets_and_has_bounded_pages(django_user_model):
-    operator, owner, product, _, _ = prepare(django_user_model)
-    other_product = create_product(code="s08-alias-no-right", shape="L")
-    allow(
-        owner,
-        product,
-        "retain_normalized",
-        geography="110000",
-        fields=["catalog"],
-        data_until=datetime.max.date(),
+    operator, product, _ = prepare(django_user_model)
+    other_product = create_product(
+        code="s08-alias-other-dataset",
+        shape="L",
+        source=Source.objects.create(namespace="unpublished", publisher="F"),
     )
-    allow(
-        owner,
-        product,
-        "review",
-        geography="110000",
-        fields=["catalog"],
-        data_until=datetime.max.date(),
+    other_edition = SourceReference.objects.create(
+        source=product.source,
+        dataset="different F directory",
+        version="v2",
+        checked_on=START.date(),
     )
-    retain_only_product = create_product(code="s08-alias-retain-only", shape="L")
-    retain_only_city = City.objects.create(
-        source=retain_only_product.source, name="仅留存权城市", geography="110000"
-    )
-    CityIdentifier.objects.create(
-        source=retain_only_product.source,
-        city=retain_only_city,
-        code="119999",
-        active_period=TimestamptzRange(START, BOUNDARY),
-        evidence="F",
-    )
-    allow(
-        owner,
-        retain_only_product,
-        "retain_normalized",
-        fields=["catalog"],
-        data_until=datetime.max.date(),
-    )
-    # The original wildcard retention is revoked; the narrow replacement must
-    # be the only reason these same-geography directory entries are visible.
-    old_grant = product.usegrant_set.filter(operation="retain_normalized", geography="*").first()
-    revoke_grant(owner.pk, old_grant.pk, "Replace wildcard fixture right")
-    dispose_due(product.pk)
-
     period = TimestamptzRange(START, BOUNDARY)
     for index in range(26):
         city = City.objects.create(
@@ -200,7 +161,12 @@ def test_alias_directory_lists_only_authorized_targets_and_has_bounded_pages(dja
         )
     hidden = City.objects.create(source=product.source, name="权外城市", geography="120000")
     CityIdentifier.objects.create(
-        source=product.source, city=hidden, code="120100", active_period=period, evidence="F"
+        source=product.source,
+        city=hidden,
+        code="120100",
+        active_period=period,
+        evidence="F",
+        source_reference=other_edition,
     )
     denied_city = City.objects.create(
         source=other_product.source, name="无权产品城市", geography="110000"
@@ -233,7 +199,7 @@ def test_alias_directory_lists_only_authorized_targets_and_has_bounded_pages(dja
 
 
 def test_alias_route_requires_staff_permission_and_scoped_catalog_rights(django_user_model):
-    operator, owner, product, city, retain = prepare(django_user_model, alias_permission=False)
+    operator, product, city = prepare(django_user_model, alias_permission=False)
     route = ALIAS_URL.format(product=product.pk, city=city.pk)
     with loopback(operator) as (web, _):
         assert web.get(route).status_code in (302, 403)
@@ -248,7 +214,7 @@ def test_alias_route_requires_staff_permission_and_scoped_catalog_rights(django_
     assert unknown.status_code == 404
     assert unknown.json() == {"code": "not_found"}
 
-    revoke_grant(owner.pk, retain.pk, "F alias retention withdrawn")
+    CityIdentifier.objects.filter(city=city).delete()
     with loopback(operator) as (web, _):
         response = web.get(route)
     assert response.status_code == 404
@@ -279,7 +245,7 @@ def test_account_manager_does_not_gain_alias_permission(django_user_model):
 def test_superuser_without_assigned_alias_permission_cannot_discover_read_or_write(
     django_user_model,
 ):
-    editor, _, product, city, _ = prepare(django_user_model, alias_permission=False)
+    editor, product, city = prepare(django_user_model, alias_permission=False)
     editor.is_superuser = True
     editor.save(update_fields=["is_superuser"])
     route = ALIAS_URL.format(product=product.pk, city=city.pk)
@@ -308,7 +274,7 @@ def test_superuser_without_assigned_alias_permission_cannot_discover_read_or_wri
 
 
 def test_alias_permission_is_rechecked_after_receipt_write(django_user_model, monkeypatch):
-    editor, _, product, city, _ = prepare(django_user_model)
+    editor, product, city = prepare(django_user_model)
     route = ALIAS_URL.format(product=product.pk, city=city.pk)
     grant = named_permission(MAINTAIN_CITY_ALIAS)
     reached_finish = []
@@ -329,7 +295,7 @@ def test_alias_permission_is_rechecked_after_receipt_write(django_user_model, mo
 
 
 def test_alias_search_is_limited_to_the_supplied_authorized_catalog(django_user_model):
-    _, _, product, city, _ = prepare(django_user_model)
+    _, product, city = prepare(django_user_model)
     second = City.objects.create(source=product.source, name="同别名城市", geography="110000")
     CityIdentifier.objects.create(
         source=product.source,
@@ -373,7 +339,7 @@ def test_alias_search_is_limited_to_the_supplied_authorized_catalog(django_user_
 
 
 def test_two_alias_operators_cannot_write_the_same_version(django_user_model):
-    first, _, product, city, _ = prepare(django_user_model)
+    first, product, city = prepare(django_user_model)
     second = django_user_model.objects.create_user(
         "s08-alias-operator-second", password="s05-test-only", is_staff=True
     )
@@ -402,60 +368,14 @@ def test_two_alias_operators_cannot_write_the_same_version(django_user_model):
     assert alias.search_alias in {"甲城", "乙城"}
 
 
-def test_alias_retention_reconciler_deletes_rights_expired_metadata(django_user_model):
-    _, owner, product, city, retain = prepare(django_user_model)
-    alias = CitySearchAlias.objects.create(
-        product=product, city=city, search_alias="江北新城", version=1
-    )
-    revoke_grant(owner.pk, retain.pk, "F alias retention withdrawn")
-
-    with transaction.atomic():
-        reconcile_retention(
-            product,
-            list(product.usegrant_set.filter(revoked_at__isnull=True)),
-            product.usegrant_set.first().valid_from + timedelta(days=1),
-        )
-
-    assert not CitySearchAlias.objects.filter(pk=alias.pk).exists()
-
-
-def test_disposition_clears_alias_but_keeps_job_city_anchor_and_version_watermark(
-    django_user_model,
-):
-    source = Source.objects.create(namespace="cnemc.fixture", publisher="F alias fixture")
-    operator, owner, product, city, retain = prepare(django_user_model, source=source)
-    permission = Permission.objects.get(
-        content_type__app_label="accounts", codename="maintain_city_search_alias"
-    )
-    operator.user_permissions.add(permission)
+def test_missing_alias_preserves_job_city_and_command_version(django_user_model):
+    operator, product, city = prepare(django_user_model)
     route = ALIAS_URL.format(product=product.pk, city=city.pk)
     job = Job.objects.create(product=product, city=city, executor=operator, profile="s08-alias-f")
-
     with loopback(operator) as (web, _):
-        saved = web.post(route, data=payload("set", "可处置别名", 0))
-        assert saved.status_code == 200
-
-    revoke_grant(owner.pk, retain.pk, "F alias retention withdrawn")
-    dispose_due(product.pk)
-    assert not CitySearchAlias.objects.filter(product=product, city=city).exists()
-    city.refresh_from_db()
-    job.refresh_from_db()
-    assert job.city_id == city.pk
-    assert city.name == city.geography == ""
-    assert not CityIdentifier.objects.filter(city=city).exists()
-
-    # Reintroduce the directory anchor and current rights in this isolated F
-    # fixture to exercise the independent receipt watermark after row deletion.
-    CityIdentifier.objects.create(
-        source=product.source,
-        city=city,
-        code="110100",
-        active_period=TimestamptzRange(START, BOUNDARY),
-        evidence="F",
-    )
-    allow(owner, product, "retain_normalized", fields=["catalog"], data_until=datetime.max.date())
-    allow(owner, product, "review", fields=["catalog"], data_until=datetime.max.date())
-    with loopback(operator) as (web, _):
-        stale = web.post(route, data=payload("set", "旧首写版本", 0))
-    assert stale.status_code == 409
-    assert stale.json() == {"code": "precondition_conflict"}
+        assert web.post(route, data=payload("set", "测试城市", 0)).status_code == 200
+        CitySearchAlias.objects.filter(product=product, city=city).delete()
+        assert web.post(route, data=payload("set", "旧首写版本", 0)).status_code == 409
+        assert web.post(route, data=payload("set", "新别名", 1)).status_code == 200
+    assert Job.objects.get(pk=job.pk).city_id == city.pk
+    assert CitySearchAlias.objects.get(product=product, city=city).version == 2

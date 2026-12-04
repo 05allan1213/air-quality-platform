@@ -1,14 +1,15 @@
 """Prove historical first validity for the keys in a single authorized collection window."""
 
 from collections import defaultdict
-from datetime import timedelta
 
-from collection.admission import LEDGER, cell_key
+from collection.admission import cell_key
 from collection.models import WorkWindow
-from collection.queries import window_permission
+from collection.queries import window_attempts, window_permission
+from django.db.models import Exists, OuterRef
 from observations.models import CandidateClearance, Change, QualityDecision, Receipt
-from observations.policy import Denied, Scope, applicable
-from observations.revisions import key_scope, tables
+from observations.policy import Denied
+from observations.quality_events import source_receipts, source_revision
+from observations.revisions import tables
 
 # Bound history work without returning a time proved from only a prefix.
 MAX_KEYS = 4_096
@@ -39,51 +40,41 @@ class FirstWrite:
         # read_window has already locked this product in the enclosing transaction.
         self.window = WorkWindow.objects.select_related("product").get(pk=window_id)
         self.product = self.window.product
-        self.job = self.window.runs.order_by("created_at").select_related("job__city").first().job
+        runs, _ = window_attempts(self.window)
+        first = runs.order_by("created_at", "pk").select_related("job__city").first()
+        if first is None:
+            raise Denied()
+        self.job = first.job
         self.code = selectors.get("object_code")
         self.indicator = selectors.get("indicator")
         self.visible_keys = set(visible_keys)
-        self.grants = list(
-            self.product.usegrant_set.filter(
-                operation__in=("review", "retain_normalized"), revoked_at__isnull=True
-            )
-        )
         self.now = now
-        self.uses = set()
         self.projection = self.permit(now)
         self.obs, self.revision, self.entity, self.change_key, self.receipt_key = tables(
             self.product.level
         )
 
     def permit(self, now):
-        return window_permission(self.window, self.job, self.grants, now, self.code, self.indicator)
+        return window_permission(self.window, self.job, self.code, self.indicator)
 
-    def require_key(self, key):
-        if key.product_id != self.product.pk:
+    def require_revision(self, revision):
+        if revision is None or revision.key.product_id != self.product.pk:
             raise Unproved
-        scope = key_scope(key)
-        if scope not in self.uses:
-            try:
-                self.require_scope(scope, self.now)
-            except Denied:
-                raise Unproved from None
-            self.uses.add(scope)
-
-    def require_scope(self, scope, now):
-        for operation in ("review", "retain_normalized"):
-            applicable(self.product, operation, scope, LEDGER, now, self.grants)
+        try:
+            source_revision(self.product, revision)
+        except Denied:
+            raise Unproved from None
 
     def finish(self, now):
         if self.projection != self.permit(now):
             raise Denied()
-        for scope in self.uses:
-            self.require_scope(scope, now)
 
     def keys(self):
         if self.window.disposed:
             raise Unproved
         _, allowed, indicators = self.projection
-        items = self.window.items.filter(accepted=True)
+        runs, _ = window_attempts(self.window)
+        items = self.window.items.filter(accepted=True, run__in=runs)
         if self.code:
             items = items.filter(object_code=self.code)
         if self.indicator:
@@ -109,9 +100,8 @@ class FirstWrite:
         lineage = set()
         fk = self.receipt_key
         key_fields = f"{fk}__key__"
-        side = "city" if self.entity == "city" else "site_epoch__city"
         receipts = Receipt.objects.filter(collection_item_id__in=by_id)
-        rows = receipts.values_list(
+        rows = source_receipts(self.product, receipts).values_list(
             "collection_item_id",
             "batch_id",
             "batch__product_id",
@@ -122,8 +112,6 @@ class FirstWrite:
             key_fields + "object_code",
             key_fields + "indicator",
             key_fields + "observed_at_utc",
-            key_fields + side + "__geography",
-            key_fields + "source_local_date",
         )
         for (
             item_id,
@@ -136,8 +124,6 @@ class FirstWrite:
             code,
             ind,
             at,
-            geo,
-            day,
         ) in bounded(rows):
             item = by_id[item_id]
             if (
@@ -153,13 +139,6 @@ class FirstWrite:
                 or cell_key(entity, at, ind) != item["item_key"]
             ):
                 raise Unproved
-            scope = Scope(geo, code, ind, day, day + timedelta(days=1))
-            if scope not in self.uses:
-                try:
-                    self.require_scope(scope, self.now)
-                except Denied:
-                    raise Unproved from None
-                self.uses.add(scope)
             lineage.add(item_id)
             ids.add(key)
         if len(lineage) != len(by_id) or len(ids) > MAX_KEYS:
@@ -191,16 +170,16 @@ class FirstWrite:
             revisions[row.key_id].append(row)
         fk = self.receipt_key
         origins = defaultdict(list)
-        for revision_id, batch_id, outcome, redacted in bounded(
-            Receipt.objects.filter(
-                batch__product=self.product,
-                outcome__in=ORIGINS.values(),
-                **{f"{fk}__key_id__in": keys},
-            )
+        receipts = Receipt.objects.filter(
+            outcome__in=ORIGINS.values(), **{f"{fk}__key_id__in": keys}
+        )
+        proved = source_receipts(self.product, Receipt.objects.filter(pk=OuterRef("pk")))
+        for revision_id, batch_id, outcome, verified in bounded(
+            receipts.annotate(verified=Exists(proved))
             .order_by("pk")
-            .values_list(f"{fk}_id", "batch_id", "outcome", "batch__redacted")
+            .values_list(f"{fk}_id", "batch_id", "outcome", "verified")
         ):
-            origins[revision_id].append((batch_id, outcome, redacted))
+            origins[revision_id].append((batch_id, outcome, verified))
         changes = defaultdict(list)
         for row in bounded(
             Change.objects.filter(
@@ -262,6 +241,7 @@ class FirstWrite:
             or getattr(correction, self.receipt_key + "_id") != head.pk
             or correction.batch.product_id != self.product.pk
             or correction.batch.redacted
+            or not source_receipts(self.product, Receipt.objects.filter(pk=correction.pk)).exists()
             or correction.outcome not in SOURCE_PROOFS
             or correction.rule_version != head.rule_version
             or correction.source_token is None
@@ -319,15 +299,13 @@ class FirstWrite:
                     raise Unproved
                 continue
             receipts = origins[row.pk]
-            if not receipts or receipts[0][1] != ORIGINS[row.kind] or receipts[0][2]:
+            if len(receipts) != 1 or receipts[0][1] != ORIGINS[row.kind] or not receipts[0][2]:
                 raise Unproved
             batch = receipts[0][0]
             batch_by_revision[row.pk] = batch
             if row.candidate:
                 conflicting_batches.add(batch)
             else:
-                if len(receipts) != 1:
-                    raise Unproved
                 final_heads[batch] = row.pk
 
         head = None
@@ -396,7 +374,7 @@ class FirstWrite:
                 decision = mappings.get(row.pk)
                 if decision is None or not at <= decision.action.created_at <= self.now:
                     raise Unproved
-                self.require_key(getattr(decision, before).key)
+                self.require_revision(getattr(decision, before))
                 if decision.action.after_state != "resolved":
                     # The legal mapping service may append an unqualified head, but
                     # that alone cannot prove a transition to validity.

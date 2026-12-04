@@ -1,5 +1,6 @@
 """Run with verify_s05.py and the official UCI inner ZIP on stdin. Emit only aggregates."""
 
+import csv
 import hashlib
 import json
 import re
@@ -8,6 +9,8 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta
 from decimal import Decimal
+from io import StringIO
+from urllib.request import Request
 
 import django
 from s04_checks import Probe, call, check, django_check, sql
@@ -33,53 +36,6 @@ from s05_v16_oracles import (
 
 API = "/api/v1/analysis/"
 PAGE = 25
-RESEARCH = "CC BY 4.0 / S05 V16 research v1"
-FIELDS = {
-    "retain_normalized": ("platform", ["normalized", "provenance", "catalog", "research_coverage"]),
-    "analyze": (
-        "local_authenticated",
-        ["normalized", "provenance", "catalog", "research_coverage", "research_summary"],
-    ),
-    "display": (
-        "local_authenticated",
-        ["normalized", "provenance", "catalog", "research_coverage", "research_summary"],
-    ),
-}
-
-
-def register_research(operator, product):
-    from django.db import transaction
-    from observations.policy import clock, register_grant
-
-    attribution = product.attribution + (
-        " Asia/Shanghai assumed, hourly label endpoints unspecified. "
-        "Research coverage, reliable-hour concentration means and common-hour station differences."
-    )
-    now = clock()
-    with transaction.atomic():
-        for station in STATIONS:
-            for start in STARTS:
-                for metric in METRICS:
-                    for op, (audience, fields) in FIELDS.items():
-                        register_grant(
-                            operator.pk,
-                            product.pk,
-                            operation=op,
-                            audience=audience,
-                            fields=fields,
-                            geography="beijing",
-                            object_code=station,
-                            indicator=metric,
-                            data_from=start.date(),
-                            data_until=(start + SPAN).date(),
-                            valid_from=now,
-                            valid_until=now + timedelta(hours=2),
-                            expiry_mode="recoverable" if op == "retain_normalized" else "hard",
-                            terms=f"UCI dataset 501 {DOI} | {LICENSE} | {PROFILE}",
-                            terms_version=RESEARCH,
-                            attribution=attribution,
-                        )
-    return attribution
 
 
 def intent(product, epochs, metric, start):
@@ -363,17 +319,19 @@ def window_result(reader, product, epochs, start, metric, values, indexed, attri
 
 def verify(evidence, raw):
     from django.contrib.auth.models import Permission, User
-    from django.db import transaction
-    from observations.models import ImportAttempt, SiteEpoch, UseGrant
-    from observations.policy import Denied, Scope, applicable, clock, require_use
+    from legacy_receipts import grant_count
+    from observations.models import Batch, ImportAttempt, SiteEpoch
     from observations.uci_catalog import register_uci
 
     django_check("migrate", interactive=False)
     operator = User.objects.create_user("v16-operator")
     operator.user_permissions.set(
-        Permission.objects.filter(
-            content_type__app_label="observations", codename__in=["manage_grants", "import_history"]
-        )
+        [
+            Permission.objects.get(content_type__app_label="accounts", codename="manage_catalog"),
+            Permission.objects.get(
+                content_type__app_label="observations", codename="import_history"
+            ),
+        ]
     )
     password = secrets.token_urlsafe(28)
     reader = User.objects.create_user("v16-researcher", password=password)
@@ -417,63 +375,18 @@ def verify(evidence, raw):
             status=403,
             code="csrf_failed",
         )
-        call(http, API + "compare/", method="POST", body=first, status=403, code="use_denied")
-        research = register_research(operator, product)
-        attributions = (product.attribution, research)
-        grants = list(
-            UseGrant.objects.filter(product=product)
-            .order_by("pk")
-            .values(
-                "id",
-                "operation",
-                "audience",
-                "geography",
-                "object_code",
-                "indicator",
-                "data_from",
-                "data_until",
-                "fields",
-                "terms",
-                "terms_version",
-                "attribution",
-                "valid_from",
-                "valid_until",
-                "expiry_mode",
-                "confirmed_by__username",
-                "effect",
-            )
-        )
-        new = [g for g in grants if g["terms_version"] == RESEARCH]
-        check(
-            len(new) == len(STATIONS) * len(STARTS) * len(METRICS) * len(FIELDS),
-            "explicit scoped research grants persisted",
-        )
-        check(
-            not any(g["operation"] in ("export", "export_aggregate") for g in grants),
-            "no CSV uses registered",
-        )
-        with transaction.atomic():
-            scope = Scope("beijing", STATIONS[0], "CO", STARTS[0].date(), (STARTS[0] + SPAN).date())
-            for run, code in [
-                (
-                    lambda: applicable(product, "analyze", scope, {"normalized"}, clock()),
-                    "use_denied",
-                ),
-                (
-                    lambda: require_use(reader.pk, product, "analyze", scope, {"normalized"}),
-                    "permission_denied",
-                ),
-            ]:
-                try:
-                    run()
-                except Denied as exc:
-                    check(exc.code == code, "old operator permission and grant semantics")
-                else:
-                    raise AssertionError("local research grant authorized legacy operator path")
-        gap = intent(product.pk, [epochs[s] for s in STATIONS], "CO", STARTS[0] + SPAN)
-        call(http, API + "compare/", method="POST", body=gap, status=403, code="use_denied")
+        empty = call(http, API + "compare/", method="POST", body=first)
+        check(empty["state"] == "no_data", "registered empty window")
+        check(grant_count() == 0, "empty legacy permission history before import")
         values = csv_oracle(raw)
         image = run_import(evidence.parent, operator.pk, raw)
+        batch = Batch.objects.select_related("source_reference").get(product=product)
+        check(batch.source_reference_id == product.source_reference_id, "import batch source card")
+        credit = batch.source_reference.credit
+        attributions = (credit,)
+        gap = intent(product.pk, [epochs[s] for s in STATIONS], "CO", STARTS[0] + SPAN)
+        outside = call(http, API + "compare/", method="POST", body=gap)
+        check(outside["state"] == "no_data", "outside registered historical windows")
         indexed = sql_rows(product.pk, epochs, values)
         attempt = ImportAttempt.objects.get(product=product)
         counts = sql(
@@ -504,20 +417,29 @@ def verify(evidence, raw):
             "input_version": next(r["compare_version"] for r in results if r["indicator"] == "CO")
         }
         for kind in ("detail", "aggregate"):
-            call(
+            ticket = call(
                 http,
                 "/api/v1/me/exports/",
                 method="POST",
                 body={"kind": kind, "groups": [valid_parent]},
-                status=403,
-                code="use_denied",
+                status=201,
             )
-        check(sql("SELECT count(*) FROM accounts_exportticket") == [(0,)], "no export ticket")
+            route = f"/api/v1/me/exports/{ticket['id']}/download/"
+            call(http, route + "?scope=synthetic", status=404, code="not_found")
+            req = Request(
+                http.base + route, headers={"Accept": "application/json, text/plain, */*"}
+            )
+            with http.http.open(req, timeout=15) as response:
+                check(response.headers.get_content_type() == "text/csv", "private CSV type")
+                rows = list(csv.DictReader(StringIO(response.read().decode("utf-8"), newline="")))
+            check(
+                rows
+                and all(r["data_scope"] == "formal" and r["attribution"] == credit for r in rows),
+                "CSV carries formal scope and batch credit",
+            )
+        check(grant_count() == 0, "empty legacy permission history after research and export")
         stale = first | {"support": "paired", "input_version": "0" * 64}
         call(http, API + "details/", method="POST", body=stale, status=409, code="input_changed")
-    (evidence / "use-grants.json").write_text(
-        json.dumps(grants, default=str, indent=2, ensure_ascii=False) + "\n"
-    )
     return dict(
         result="PASS",
         run=evidence.parent.name,
@@ -527,9 +449,8 @@ def verify(evidence, raw):
         source="uci.501/uci501",
         attribution=attributions,
         importer_image=image,
-        grant_counts=dict(base=len(grants) - len(new), research=len(new)),
-        grant_from=str(new[0]["valid_from"]),
-        grant_until=str(new[0]["valid_until"]),
+        source_version=batch.source_reference.version,
+        legacy_grants=0,
         attempt=str(attempt.pk),
         dispatch=attempt.dispatch,
         stage=attempt.stage.state,

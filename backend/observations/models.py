@@ -1,4 +1,4 @@
-"""Product-scoped use rights and the typed observation ledger. No model is in Admin."""
+"""Source editions, observation identities and their typed revision ledger."""
 
 import uuid
 
@@ -8,8 +8,6 @@ from django.contrib.postgres.fields import DateTimeRangeField
 from django.db import models
 from django.db.models import F, Q
 from django.utils import timezone
-
-from .backup_models import BackupAuthorityEvent, BackupSegment, BackupSubject, RestoreIntent  # noqa: F401 -- register logical backup models
 
 
 def text(size=100, **kwargs):
@@ -56,10 +54,29 @@ class Product(models.Model):
     source_timezone = text(default="UTC")
     evidence = models.TextField(blank=True)
     attribution = models.TextField(blank=True)
-    rights_version = models.PositiveBigIntegerField(default=0)
-    next_loss_at = models.DateTimeField(null=True)
-    last_disposed_at = models.DateTimeField(null=True)
     collection_pause = text(blank=True)
+
+    @property
+    def national_publication(self):
+        """A01 connector identity, independent of the edition used for the next run."""
+        return (
+            (self.code, self.shape, self.level) == ("city-list-hour", "L", "city")
+            and self.family == ("F" if self.synthetic else "L")
+            and self.contract_version == "cnemc.hour.v1"
+            and self.source_timezone == "Asia/Shanghai"
+            and self.source.namespace == ("cnemc.fixture" if self.synthetic else "cnemc")
+        )
+
+    @property
+    def current_publication(self):
+        """Recognize verified registration, not the provenance of any individual batch."""
+        from .cnemc_sources import endpoint_for, reference_matches
+        from .national_source import is_publication_reference
+
+        return (self.national_publication and is_publication_reference(self)) or (
+            self.source_reference_id is not None
+            and reference_matches(self, endpoint_for(self), self.source_reference)
+        )
 
     class Meta:
         permissions = [
@@ -68,7 +85,6 @@ class Product(models.Model):
             ("configure_collection_schedule", "Configure collection schedules"),
             ("import_history", "Import a controlled historical batch"),
             ("review_observation", "Review authorized observation evidence"),
-            ("manage_grants", "Register and withdraw source uses"),
         ]
         constraints = [
             models.UniqueConstraint(fields=("source", "code"), name="product_in_source"),
@@ -85,63 +101,6 @@ class Product(models.Model):
                     | Q(shape__in=["L", "C", "T", "D"], level="city")
                 ),
                 name="product_shape_level",
-            ),
-        ]
-
-
-class UseGrant(models.Model):
-    product = models.ForeignKey(Product, on_delete=models.PROTECT)
-    operation = text(32)
-    audience = text(32)
-    geography = text()
-    object_code = text(default="*")
-    indicator = text(default="*")
-    data_from = models.DateField()
-    data_until = models.DateField()
-    fields = models.JSONField()
-    terms = models.TextField()
-    terms_version = text()
-    attribution = models.TextField(blank=True)
-    restrictions = models.JSONField(default=dict)
-    collection_limits = models.JSONField(null=True, blank=True)
-    # Empty for legacy grants. CNEMC online allows must name the permitted endpoints.
-    endpoints = models.JSONField(default=list, blank=True)
-    validation_allocation = models.JSONField(default=dict, blank=True)
-    validation_disabled = models.BooleanField(default=False)
-    max_total_requests = models.PositiveIntegerField(null=True, blank=True)
-    confirmed_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+"
-    )
-    # First PG witness after registration commits. NULL cannot prove historical overlap.
-    registered_at = models.DateTimeField(null=True, editable=False)
-    valid_from = models.DateTimeField(default=timezone.now)
-    valid_until = models.DateTimeField(null=True)
-    retain_until = models.DateTimeField(null=True)
-    expiry_mode = text(16, default="hard")
-    effect = text(8, default="allow")
-    revoked_at = models.DateTimeField(null=True)
-    revoked_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT, related_name="+"
-    )
-    revoke_reason = text(blank=True)
-
-    class Meta:
-        constraints = [
-            models.CheckConstraint(
-                condition=Q(max_total_requests=None)
-                | Q(operation="acquire_online", max_total_requests__gte=1),
-                name="cnemc_positive_total",
-            ),
-            models.CheckConstraint(
-                condition=Q(data_until__gt=F("data_from")), name="grant_data_span"
-            ),
-            models.CheckConstraint(
-                condition=Q(valid_until__isnull=True) | Q(valid_until__gt=F("valid_from")),
-                name="grant_usage_span",
-            ),
-            models.CheckConstraint(
-                condition=Q(effect__in=["allow", "deny"], expiry_mode__in=["hard", "recoverable"]),
-                name="grant_modes",
             ),
         ]
 
@@ -212,8 +171,10 @@ class Identifier(Period):
 
 
 class CityIdentifier(Identifier):
+    source_reference = models.ForeignKey(SourceReference, null=True, on_delete=models.PROTECT)
     # A reviewed representative city point, valid for this source-code epoch only.
     map_place_id = text(16, blank=True)
+    map_valid_from = models.DateTimeField(null=True, blank=True)
     city = models.ForeignKey(City, on_delete=models.PROTECT)
 
     class Meta(Identifier.Meta):
@@ -226,10 +187,12 @@ class CityIdentifier(Identifier):
 
 
 class StationIdentifier(Identifier):
+    source_reference = models.ForeignKey(SourceReference, null=True, on_delete=models.PROTECT)
     station = models.ForeignKey(Station, on_delete=models.PROTECT)
 
 
 class SiteEpoch(Period):
+    source_reference = models.ForeignKey(SourceReference, null=True, on_delete=models.PROTECT)
     station = models.ForeignKey(Station, on_delete=models.PROTECT)
     city = models.ForeignKey(City, on_delete=models.PROTECT)
     name = text()
@@ -550,7 +513,6 @@ class CandidateClearance(models.Model):
 
 class Change(Event):
     kind = text(32)
-    rights_version = models.PositiveBigIntegerField(default=0)
     qualification_version = models.PositiveBigIntegerField(default=0)
 
 
@@ -601,18 +563,6 @@ class QualityDecision(models.Model):
                 name="quality_decision_one_level",
             )
         ]
-
-
-class DispositionJob(models.Model):
-    product = models.ForeignKey(Product, on_delete=models.PROTECT)
-    due_at = models.DateTimeField(db_index=True)
-    completed_at = models.DateTimeField(null=True)
-    boundary_grant = models.ForeignKey(UseGrant, null=True, on_delete=models.PROTECT)
-    boundary_version = models.PositiveBigIntegerField(null=True)
-    # Grant IDs visible at the loss, captured before any subsequent rights mutation.
-    boundary_basis = models.JSONField(null=True)
-    reason = text(32)
-    error_code = text(blank=True)
 
 
 class MappingLink(models.Model):

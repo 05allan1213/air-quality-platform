@@ -7,16 +7,22 @@ from uuid import uuid4
 
 import pytest
 from observations.catalog import resolve
-from observations.disposition import reconcile_product
-from observations.models import CatalogChange, QualityIssue, StationIdentifier, StationObservation
-from observations.policy import RAW, REQUIRED, Denied, Scope, revoke_grant
+from observations.models import (
+    CatalogChange,
+    CityIdentifier,
+    QualityIssue,
+    SourceReference,
+    StationIdentifier,
+    StationObservation,
+)
+from observations.policy import Denied, Scope
 from observations.queries import changes_since
-from s05_support import HOUR, START, authorize, candidate, city, grant, ingest, product, site
+from s05_support import HOUR, START, candidate, city, ingest, product, site
 from test_s05_races import blocked_by, pid
 from test_s06_accounts import sign_in
 from test_s06_accounts import sql_hook as sql_hook
 from test_s06_accounts import web_clients as web_clients
-from test_s06_quality import PASSWORD, QUALITY, ask, check, command
+from test_s06_quality import PASSWORD, QUALITY, ask, check, command, mapping_event
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -32,9 +38,6 @@ def directory(django_user_model, web_clients):
     s = product("catalog-sibling", source=p.source)
     other = product("catalog-independent")
     separate = site(other, "101", name=a.station.name)
-    for item in (p, s):
-        authorize(op, item)
-        grant(op, item, "review", fields=REQUIRED | {"catalog"})
     return op, p, a, ident, b, s, other, separate, admin
 
 
@@ -136,7 +139,7 @@ def test_v08_block_crossing_window_without_rebinding(directory):
         resolve(p, "101", at, START - HOUR, at)
 
 
-def test_v08_directory_disclosure_and_independent_disposition(directory):
+def test_v08_directory_disclosure_preserves_registered_source_boundaries(directory):
     op, p, old, ident, _, sibling, other, foreign_site, admin = directory
     at = START + HOUR
     assert (
@@ -168,22 +171,31 @@ def test_v08_directory_disclosure_and_independent_disposition(directory):
         )
     )
 
-    def withdraw(item):
-        grant_row = item.usegrant_set.get(operation="retain_normalized", revoked_at=None)
-        revoke_grant(op.pk, grant_row.pk, "F catalog disposal")
-        assert not any(
-            row["kind"] == "catalog_changed"
-            for row in changes_since(0, item.pk, Scope.from_issue(span), op.pk)
-        )
-        reconcile_product(item.pk)
-        assert not CatalogChange.objects.filter(change__product=item).exists()
-
-    withdraw(p)
-    assert StationIdentifier.objects.filter(station=old.station, kind="alias").exists()
+    label = StationIdentifier.objects.get(station=old.station, kind="alias")
+    assert label.source_reference_id == p.source_reference_id
+    assert CatalogChange.objects.filter(change__product=p, label=label).exists()
     assert CatalogChange.objects.filter(change__product=sibling).exists()
-    withdraw(sibling)
-    assert not StationIdentifier.objects.filter(station=old.station, kind="alias").exists()
+    assert not CatalogChange.objects.filter(change__product=other).exists()
     assert StationIdentifier.objects.filter(pk=ident.pk, kind="code").exists()
+
+
+def test_destination_directory_cannot_adopt_another_dataset_reference(directory):
+    _, p, _, ident, b, _, _, _, admin = directory
+    different_reference = SourceReference.objects.get(pk=p.source_reference_id)
+    different_reference.pk = None
+    different_reference.version = "unrelated-directory-v1"
+    different_reference.save(force_insert=True)
+    CityIdentifier.objects.filter(city=b).update(source_reference=different_reference)
+    at = START + HOUR
+    assert preview(admin, p, ident, "relocate", at, b.pk, 409)["code"] == "precondition_conflict"
+    target = site(p, "201")
+    target.source_reference = different_reference
+    target.save(update_fields=["source_reference"])
+    assert (
+        preview(admin, p, ident, "reuse_code", at, target.pk, 409)["code"]
+        == "precondition_conflict"
+    )
+    assert not CatalogChange.objects.exists()
 
 
 @pytest.mark.parametrize("first", ["mapping", "directory"])
@@ -194,11 +206,9 @@ def test_v17_mapping_and_epoch_commit_order(directory, web_clients, sql_hook, fi
     new_city = city(p, "103")
     ident = StationIdentifier.objects.get(station=target.station)
     at = START + HOUR
-    grant(op, p, "review", fields=RAW)
-    grant(op, p, "retain_normalized", fields=RAW)
     ingest(op, p, [candidate(p, "101", at=at, token=1)])
     key = StationObservation.objects.get(product=p, site_epoch=source)
-    issue = QualityIssue.objects.create(product=p, station_key=key, code="mapping_review_required")
+    issue = mapping_event(key)
     mapping = ask(mapping_web, issue, target="201")
     mapping_payload = command(mapping, "correct_mapping")
     relocation = preview(directory_web, p, ident, "relocate", at, new_city.pk)

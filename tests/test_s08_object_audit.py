@@ -9,10 +9,17 @@ from accounts.limits import LIMITS
 from collection import control, services
 from collection.models import Job, Run
 from django.contrib.sessions.models import Session
-from observations.models import CityObservation, QualityIssue, StationIdentifier
-from observations.policy import RAW, REQUIRED, clock, revoke_grant
+from observations.models import (
+    CityObservation,
+    QualityDecision,
+    QualityIssue,
+    Receipt,
+    SiteEpoch,
+    StationIdentifier,
+)
+from observations.policy import Denied, clock
 from s02_support import BOUNDARY
-from s05_support import HOUR, START, candidate, city, grant, ingest, product, site
+from s05_support import HOUR, START, candidate, city, ingest, product, site
 from test_s06_accounts import permission, sign_in
 from test_s06_accounts import sql_hook as sql_hook
 from test_s06_accounts import web_clients as web_clients
@@ -25,7 +32,6 @@ from test_s06_quality import ask, command
 from test_s08_schedule import JOBS, decide, draft, propose
 from test_s08_schedule import registered as registered
 
-from tests.collection.test_collection_postgres import grant as grant_collection
 from tests.collection.test_collection_postgres import request
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -41,7 +47,6 @@ def audit_client(django_user_model, web_clients):
     user.user_permissions.add(
         permission("observations.manage_collection"),
         permission("observations.review_observation"),
-        permission("observations.manage_grants"),
         permission("accounts.manage_catalog"),
         permission("accounts.adjudicate_quality"),
     )
@@ -86,8 +91,7 @@ def test_job_receipts_cursor_and_origin(collection_job, operators, audit_client,
     job.refresh_from_db()
     assert web.post(path, json=payload("pause", job.control_version)).status_code == 200
 
-    # A sibling product without ledger review denies a source-wide record, even
-    # though it has a genuine origin and is interleaved above the visible results.
+    # A shared-control event identifies this origin without projecting sibling details.
     product("audit-unreviewable-source-sibling", "S", source=job.product.source)
     source = job.product.source
     control.automatic(job, "source", source, "active", "paused", 0, 1, "test_pause")
@@ -103,8 +107,8 @@ def test_job_receipts_cursor_and_origin(collection_job, operators, audit_client,
     }
     first = check(audit(web, "job", job.pk, **args))
     assert [(row["action"], row["actor_relation"]) for row in first["results"]] == [
+        ("auto_pause", "system"),
         ("pause", "self"),
-        ("resume", "other"),
     ]
     cursor = first["page"]["next_cursor"]
     assert cursor
@@ -112,7 +116,7 @@ def test_job_receipts_cursor_and_origin(collection_job, operators, audit_client,
     job.refresh_from_db()
     assert web.post(path, json=payload("resume", job.control_version)).status_code == 200
     tail = check(audit(web, "job", job.pk, cursor=cursor, **args))
-    assert [row["action"] for row in tail["results"]] == ["pause"]
+    assert [row["action"] for row in tail["results"]] == ["resume", "pause"]
     assert tail["page"]["next_cursor"] is None
     second_session = sign_in(web_clients(), operator, PASSWORD)
     for client, target in ((other, job), (second_session, job), (web, another)):
@@ -154,8 +158,8 @@ def test_schedule_receipts_keep_the_original_template_and_predecessor(registered
     ]
 
 
-def test_schedule_audit_excludes_activation_after_partial_takeover_review_loss(registered):
-    host, basis, template, [(_, web), _], first, _ = registered
+def test_schedule_audit_excludes_activation_when_takeover_cannot_be_proved(registered, monkeypatch):
+    _, _, template, [(_, web), _], first, _ = registered
     response = web.post(JOBS, json=draft(web, template, first))
     assert response.status_code == 201, response.content
     plan = decide(web, response.json())
@@ -169,17 +173,12 @@ def test_schedule_audit_excludes_activation_after_partial_takeover_review_loss(r
     cursor = head["page"]["next_cursor"]
     assert cursor
 
-    # The new restriction overlaps the original takeover range but leaves the
-    # current review and the first scheduled slot covered.
-    hidden = first.date() + timedelta(days=4)
-    grant_collection(
-        host,
-        basis.product,
-        "review",
-        data_from=hidden,
-        data_until=hidden + timedelta(days=1),
-        effect="deny",
-    )
+    from accounts import s08_object_audit_scope
+
+    def no_takeover_evidence(*_args):
+        raise Denied()
+
+    monkeypatch.setattr(s08_object_audit_scope, "review_takeover", no_takeover_evidence)
 
     for page in (
         check(audit(web, "job", plan["job"], **args)),
@@ -189,7 +188,7 @@ def test_schedule_audit_excludes_activation_after_partial_takeover_review_loss(r
         assert page["page"]["next_cursor"] is None
 
 
-def test_run_requires_its_full_window_rights(collection_job, operators, audit_client, monkeypatch):
+def test_run_requires_a_non_disposed_window(collection_job, operators, audit_client, monkeypatch):
     job = collection_job
     peer, _ = operators
     _, web = audit_client
@@ -204,8 +203,7 @@ def test_run_requires_its_full_window_rights(collection_job, operators, audit_cl
     result = check(audit(web, "run", run.pk))
     assert [row["action"] for row in result["results"]] == ["redeliver"]
 
-    review = job.product.usegrant_set.get(operation="review")
-    revoke_grant(peer.pk, review.pk, "audit test withdraw review")
+    type(run.window).objects.filter(pk=run.window_id).update(disposed=True)
     check(audit(web, "run", run.pk), 403, "use_denied")
     check(audit(web, "run", uuid4()), 403, "use_denied")
 
@@ -214,10 +212,12 @@ def test_quality_bound_actions_and_excludes_unprovable_correction(audit_client):
     operator, web = audit_client
     p = product("s08-audit-quality", "C")
     entity = city(p)
-    review = grant(operator, p, "review")
-    grant(operator, p, "retain_normalized")
+    operator.user_permissions.add(permission("observations.import_history"))
+    ingest(operator, p, [candidate(p, "001", value="10")])
+    original = Receipt.objects.get(batch__product=p)
     event = QualityIssue.objects.create(
         product=p,
+        batch=original.batch,
         code="fixture_issue",
         scope={
             "geography": entity.geography,
@@ -255,7 +255,7 @@ def test_quality_bound_actions_and_excludes_unprovable_correction(audit_client):
     first = check(audit(web, "quality_issue", event.pk, page_size=2))
     assert [row["action"] for row in first["results"]] == ["close", "claim"]
     assert first["page"]["next_cursor"] is None
-    revoke_grant(operator.pk, review.pk, "audit test withdraw review")
+    type(original.batch).objects.filter(pk=original.batch_id).update(redacted=True)
     check(audit(web, "quality_issue", event.pk), 403, "use_denied")
 
 
@@ -264,33 +264,35 @@ def test_quality_cross_key_correction_checks_both_objects(audit_client):
     p = product("s08-audit-correction", "C")
     a = city(p, "101", geography="F-old-city")
     b = city(p, "102", geography="F-new-city")
-    grant(operator, p, "process_local")
-    grant(operator, p, "retain_normalized", fields=RAW)
-    grant(operator, p, "review", fields=RAW, geography=a.geography)
-    other_review = grant(operator, p, "review", fields=RAW, geography=b.geography)
     operator.user_permissions.add(permission("observations.import_history"))
     ingest(operator, p, [candidate(p, "101", value="100", token=7)])
     key = CityObservation.objects.get(product=p, city=a)
-    event = QualityIssue.objects.create(product=p, city_key=key, code="mapping_review_required")
+    original = Receipt.objects.get(city_revision__key=key)
+    event = QualityIssue.objects.create(
+        product=p,
+        city_key=key,
+        batch=original.batch,
+        receipt=original,
+        code="mapping_review_required",
+    )
     proof = ask(web, event, target="102")
     result = quality_action(web, event, command(proof, "correct_mapping"))
     assert {row["city_id"] for row in result["affected"]} == {a.pk, b.pk}
     assert [row["action"] for row in check(audit(web, "quality_issue", event.pk))["results"]] == [
         "correct_mapping"
     ]
-    revoke_grant(operator.pk, other_review.pk, "audit correction destination review withdrawn")
+    decision = QualityDecision.objects.get(action_id=result["action_id"])
+    Receipt.objects.filter(city_revision=decision.city_after).delete()
     assert check(audit(web, "quality_issue", event.pk))["results"] == []
 
 
-def test_station_loses_linked_history_and_grant_audit_is_minimal(audit_client):
+def test_station_loses_linked_history_and_retired_grant_kind_is_rejected(audit_client):
     operator, web = audit_client
     p = product("s08-audit-station")
     a = site(p, "101")
     destination = city(p, "102", geography="F-second-city")
     target = site(p, "103")
     ident = StationIdentifier.objects.get(station=a.station)
-    grant(operator, p, "retain_normalized", fields=REQUIRED | {"catalog"})
-    review = grant(operator, p, "review", fields={"catalog"})
     result = edit(
         web, ident, preview(web, p, ident, "rename", START + HOUR, "F local label"), "rename"
     )
@@ -307,25 +309,13 @@ def test_station_loses_linked_history_and_grant_audit_is_minimal(audit_client):
         "relocate",
         "rename",
     ]
-    grant(operator, p, "review", fields={"catalog"}, effect="deny", geography=destination.geography)
+    SiteEpoch.objects.filter(station=a.station, city=destination).update(location_evidence="")
     limited = check(audit(web, "station", a.station_id, page_size=1))
     assert [row["action"] for row in limited["results"]] == ["rename"]
     assert limited["page"]["next_cursor"] is None
-    p.refresh_from_db()
-    response = web.post(
-        f"/api/v1/admin/grants/{review.pk}/actions/",
-        json={
-            "action": "withdraw",
-            "reason_code": "rights_review",
-            "expected_version": p.rights_version,
-            "request_id": str(uuid4()),
-        },
-    )
-    assert response.status_code == 200, response.content
+    SiteEpoch.objects.filter(station=a.station).update(location_evidence="")
     check(audit(web, "station", a.station_id), 403, "use_denied")
-    assert [row["action"] for row in check(audit(web, "grant", review.pk))["results"]] == [
-        "withdraw"
-    ]
+    check(audit(web, "grant", a.pk), 400, "invalid_request")
 
 
 def test_malformed_and_stale_session(audit_client, web_clients):

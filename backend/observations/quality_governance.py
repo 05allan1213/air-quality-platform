@@ -21,25 +21,18 @@ from .models import (
     Station,
 )
 from .normalization import BatchContext, ProductProfile, normalize
-from .policy import (
-    RAW,
-    REQUIRED,
-    Denied,
-    Scope,
-    actor,
-    applicable,
-    batch_issue_fields,
-    locked_product,
-)
+from .policy import Denied, Scope, actor, locked_product
 from .quality_events import (
     MAPPING_CONFLICTS,
     SOURCE_CONFLICTS,
     active_candidates,
     advance_key_events,
-    check_detail,
-    collection_issue,
     issue_linkage,
     keyed_issues,
+    source_issue,
+    source_receipts,
+    source_revision,
+    uses_source_lineage,
 )
 from .revisions import (
     Candidate,
@@ -91,25 +84,20 @@ def product_lock(product_id):
     return product
 
 
-def checks(event, product, key, grants, now, *, raw=False):
+def checks(event, product, key):
     issue_linkage(event)
-    if key and key.product_id != product.pk:
+    if event.product_id != product.pk or (key and key.product_id != product.pk):
         raise Denied()
     if key and event.city_key_id and product.level != "city":
         raise Denied()
     if key and event.station_key_id and product.level != "station":
         raise Denied()
-    scope = key_scope(key) if key else Scope.from_issue(event.scope)
-    fields = RAW if raw else REQUIRED if key else batch_issue_fields(product)
-    review_retained(product, scope, fields, now, grants)
-    if collection_issue(event):
-        check_detail(product, scope, now, grants, review=True)
+    try:
+        scope = key_scope(key) if key else Scope.from_issue(event.scope)
+    except (TypeError, KeyError, ValueError):
+        raise Denied() from None
+    source_issue(product, event, key, scope)
     return scope
-
-
-def review_retained(product, scope, fields, now, grants):
-    for operation in ("review", "retain_normalized"):
-        applicable(product, operation, scope, fields, now, grants)
 
 
 def lock_key(product, event, target_code=None):
@@ -205,7 +193,7 @@ def correction_evidence(product, key, current, candidates):
         or key.retired
         or not current
         or not candidates
-        or not product.synthetic
+        or uses_source_lineage(product)
         or product.family != "F"
         or key.trusted_scheme != "sequence"
         or key.watermark is None
@@ -221,7 +209,8 @@ def correction_evidence(product, key, current, candidates):
     ):
         return None
     _, _, _, _, fk = tables(product.level)
-    return (
+    receipts = source_receipts(
+        product,
         Receipt.objects.filter(
             batch__product=product,
             batch__redacted=False,
@@ -229,10 +218,9 @@ def correction_evidence(product, key, current, candidates):
             rule_version=key.rule_floor,
             outcome__in=["first", "content_changed", "watermark_advanced"],
             **{fk: current},
-        )
-        .order_by("pk")
-        .first()
+        ),
     )
+    return receipts.order_by("pk").first()
 
 
 def mapping_candidate(product, key, current, now, *, code=None):
@@ -313,13 +301,20 @@ def proof_parameter(token, cert, previous):
     return "v2:" + fingerprint(token)
 
 
-def mapping_selection(product, key, current, grants, now, target_code):
+def mapping_selection(product, key, current, now, target_code):
     candidate = mapping_candidate(product, key, current, now, code=target_code)
-    ctx = WriteContext(product, current.actor_id, None, grants, set())
+    original = source_revision(product, current)
+    ctx = WriteContext(product, current.actor_id, original.batch)
     rows, identity, _ = locate(ctx, candidate, for_write=False)
     target = rows.objects.filter(**identity).first()
     if target != key and active_candidates(key).exclude(kind="mapping_conflict").exists():
         raise Denied("mapping_evidence_mismatch")
+    if target and target != key:
+        target_revisions = target.revisions.filter(
+            Q(is_current=True) | Q(pk__in=active_candidates(target).values("pk"))
+        )
+        for revision in target_revisions:
+            source_revision(product, revision)
     entity = identity[tables(product.level)[2]]
     geography = entity.geography if isinstance(key, CityObservation) else entity.city.geography
     scope = Scope(
@@ -329,7 +324,6 @@ def mapping_selection(product, key, current, grants, now, target_code):
         key.source_local_date,
         key_scope(key).end,
     )
-    mapping_rights(product, scope, grants, now)
     target_edition = snapshot(product, target)[2] if target else None
     selector = [
         current.pk,
@@ -342,18 +336,19 @@ def mapping_selection(product, key, current, grants, now, target_code):
     return candidate, selector, scope, rows, identity
 
 
-def project_refs(event, product, key, user, grants, now, target_code):
+def project_refs(event, product, key, user, now, target_code):
     current, candidates, edition = snapshot(product, key)
     refs = {}
-    if event.status != "resolved" and user.has_perm("accounts.adjudicate_quality"):
+    if (
+        event.status != "resolved"
+        and not uses_source_lineage(product)
+        and user.has_perm("accounts.adjudicate_quality")
+    ):
         correction = correction_evidence(product, key, current, candidates)
         if correction and event.code in SOURCE_CONFLICTS:
             refs["correct_source"] = sign_ref(event, user, "correct_source", edition, correction.pk)
         try:
-            checks(event, product, key, grants, now, raw=True)
-            _, selector, _, _, _ = mapping_selection(
-                product, key, current, grants, now, target_code
-            )
+            _, selector, _, _, _ = mapping_selection(product, key, current, now, target_code)
         except Denied as exc:
             if exc.code == "database_unavailable":
                 raise
@@ -378,7 +373,7 @@ def basic_actions(event, user):
 
 
 def evidence_links(event, product, key):
-    # checks() validated this event's product, key, batch and review/retention basis.
+    # checks() validated this event's product, key, batch and source evidence.
     # A keyed event proves batch readability only if this batch contains that key.
     domain = {"product": product.pk, "scope": "synthetic" if product.synthetic else "formal"}
     route = "/api/v1/admin/observation-evidence/?"
@@ -394,21 +389,12 @@ def evidence_links(event, product, key):
     return links
 
 
-def visible_scope(event, product, key, grants, now):
+def visible_scope(event, product, key):
     try:
-        return checks(event, product, key, grants, now)
+        return checks(event, product, key)
     except Denied as exc:
         if exc.code == "use_denied":
             raise Denied("not_found") from None
-        raise
-
-
-def mapping_rights(product, scope, grants, now):
-    try:
-        review_retained(product, scope, RAW, now, grants)
-    except Denied as exc:
-        if exc.code == "use_denied":
-            raise Denied("mapping_evidence_mismatch") from None
         raise
 
 
@@ -435,22 +421,21 @@ def list_issues(request, values):
             "batch",
             "receipt",
         )
-        grants = list(product.usegrant_set.filter(revoked_at__isnull=True))
         # Cursor advances on visible rows only. Scan bounded batches internally so hidden rows
         # don't disclose their IDs in a next cursor or suppress the visible suffix.
         published = []
         for event in rows.iterator(chunk_size=PAGE):
             key = event.city_key or event.station_key
             try:
-                span = checks(event, product, key, grants, auth.now)
+                span = checks(event, product, key)
             except Denied:
                 continue
             published.append((event, key, span))
             if len(published) > PAGE:
                 break
-        now = auth.finish(())
+        auth.finish(())
         for event, key, _ in published:
-            checks(event, product, key, grants, now)
+            checks(event, product, key)
         return {
             "results": [
                 event_result(event, product, key, span) for event, key, span in published[:PAGE]
@@ -477,7 +462,7 @@ def close_source(product, key, candidates, correction, record):
     )
 
 
-def receipt_impact(record, product, event, key, scope, after, proof, grants, now):
+def receipt_impact(record, product, event, key, scope, after, proof):
     """Project only retained action-linked evidence; current candidates prove no past outcome."""
     if after is None:
         if event.last_action_id != record.pk or (not key and not event.scope):
@@ -500,11 +485,11 @@ def receipt_impact(record, product, event, key, scope, after, proof, grants, now
     if entity != selector[2] or target_scope.serialize() != selector[5]:
         return impact
     try:
-        review_retained(product, target_scope, RAW, now, grants)
+        source_revision(product, after)
     except Denied as exc:
-        if exc.code == "use_denied":
-            return impact
-        raise
+        if exc.code == "database_unavailable":
+            raise
+        return impact
     if target.pk != key.pk:
         affected.append(project_scope(product, target, target_scope))
     if after.pk == selector[0]:
@@ -565,17 +550,16 @@ def act(request, event_id, *, write):
             raise Denied("not_found")
         auth = SessionCheck(request)
         user = user_permission(auth.user_id, "accounts.adjudicate_quality" if write else None)
-        grants = list(product.usegrant_set.filter(revoked_at__isnull=True))
-        scope = visible_scope(event, product, key, grants, auth.now)
+        scope = visible_scope(event, product, key)
         if not write:
             response = event_result(event, product, key, scope)
             links = evidence_links(event, product, key)
             if links:
                 response["evidence_links"] = links
             now = auth.finish(())
-            visible_scope(event, product, key, grants, now)
+            visible_scope(event, product, key)
             if key:
-                response.update(project_refs(event, product, key, user, grants, now, target_code))
+                response.update(project_refs(event, product, key, user, now, target_code))
             verbs = (*basic_actions(event, user), *response.get("evidence", {}))
             response["allowed_actions"] = [
                 {
@@ -589,15 +573,12 @@ def act(request, event_id, *, write):
             return response
         data = command(data, ACTIONS, REASONS, extra={name: {"evidence_ref"} for name in ACTIONS})
         action = data["action"]
-        is_mapping = action == "correct_mapping"
         if action in CORRECTIONS:
             if evidence_error:
                 raise evidence_error
             cert = decode_ref(data["evidence_ref"], event, user, action)
-            if key is None:
+            if key is None or uses_source_lineage(product):
                 raise Denied("mapping_evidence_mismatch")
-            if is_mapping:
-                mapping_rights(product, scope, grants, auth.now)
         elif data["evidence_ref"] is not None:
             raise Denied("invalid_request")
         # Store only a command fingerprint and non-source codes in the generic audit.
@@ -605,11 +586,8 @@ def act(request, event_id, *, write):
         parameter = proof_parameter(data["evidence_ref"], cert, prior)
         previous = replay(user.pk, data, "quality", event.pk, parameter=parameter)
         if previous:
-            now = auth.finish(())
-            visible_scope(event, product, key, grants, now)
-            if is_mapping:
-                mapping_rights(product, scope, grants, now)
-                mapping_rights(product, Scope.from_issue(cert[5][5]), grants, now)
+            auth.finish(())
+            visible_scope(event, product, key)
             return result(previous)
         if data["reason_code"] != ACTION_REASONS[action]:
             raise Denied("invalid_request")
@@ -621,7 +599,6 @@ def act(request, event_id, *, write):
         status = "resolved" if action == "close" else "in_review"
         affected = [project_scope(product, key, scope)]
         outcome = action
-        target_scope = None
         if cert:
             current, candidates, edition = snapshot(product, key)
             if cert[2] != version or cert[4] != edition:
@@ -652,7 +629,7 @@ def act(request, event_id, *, write):
             else:
                 try:
                     candidate, selector, target_scope, rows, identity = mapping_selection(
-                        product, key, current, grants, auth.now, cert[5][1]
+                        product, key, current, auth.now, cert[5][1]
                     )
                 except Denied as exc:
                     if exc.code in {"identity_unresolved", "identity_window_crossing"}:
@@ -724,9 +701,8 @@ def act(request, event_id, *, write):
             last_action=record,
             event_version=version + 1,
         )
-        now = auth.finish(())
-        visible_scope(event, product, key, grants, now)
-        if target_scope is not None:
-            mapping_rights(product, scope, grants, now)
-            mapping_rights(product, target_scope, grants, now)
+        auth.finish(())
+        visible_scope(event, product, key)
+        if cert:
+            source_revision(product, resulting_revision)
         return {**result(record), "affected": affected, "outcome": outcome}

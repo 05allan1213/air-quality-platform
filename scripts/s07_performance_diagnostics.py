@@ -130,6 +130,14 @@ def sanitize_plan(node):
     return trimmed
 
 
+def analysis_select(statement):
+    """Explain the slot query without recreating the request's temporary table."""
+    selected = statement.lstrip()
+    if selected.startswith('CREATE TEMP TABLE "research_slots_'):
+        _, _, selected = selected.partition(" ON COMMIT DROP AS ")
+    return selected if selected.startswith("WITH cols AS") else None
+
+
 def diagnose(manifest):
     from django.db import connection, transaction
     from django.test import Client
@@ -185,14 +193,14 @@ def diagnose(manifest):
         with transaction.atomic(), connection.cursor() as cursor:
             cursor.execute("SET TRANSACTION READ ONLY")
             for ordinal, (sql, params, ns) in enumerate(queries, 1):
-                actual = sql.lstrip()
+                actual = analysis_select(sql) or sql.lstrip()
                 if not (
                     actual.startswith("WITH cols AS")
                     or actual.startswith('SELECT "observations_cityrevision".')
                     and "ORDER BY" in actual
                 ):
                     continue
-                cursor.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params)
+                cursor.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + actual, params)
                 plan = cursor.fetchone()[0][0]
                 plans.append(
                     {

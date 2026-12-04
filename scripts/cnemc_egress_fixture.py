@@ -20,7 +20,9 @@ BODY = b'{"fixture":"owned-egress-test"}'
 QUESTION = b"\x03air\x05cnemc\x02cn\x00"
 
 
-def serve(address):
+def serve():
+    address = socket.gethostbyname(socket.gethostname())
+
     class DNS(BaseRequestHandler):
         def handle(self):
             packet, stream = self.request
@@ -68,7 +70,7 @@ def serve(address):
             print(f"FIXTURE TCP {self.server_port}", flush=True)
             return tls.wrap_socket(sock, server_side=True), peer
 
-    dns = UDPServer(("0.0.0.0", 1053), DNS)
+    dns = UDPServer(("0.0.0.0", 53), DNS)
     servers = [Origin(("0.0.0.0", port), Handler) for port in (PORT, PORT + 1)]
     for server in servers:
         Thread(target=server.serve_forever, daemon=True).start()

@@ -4,7 +4,7 @@ import json
 import os
 import secrets
 from contextlib import contextmanager
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from uuid import uuid4
@@ -67,7 +67,7 @@ def seed():
     from django.contrib.auth.models import Permission
     from observations.models import City, CityIdentifier, Source
     from psycopg.types.range import TimestamptzRange
-    from s02_support import START, allow, create_product
+    from s02_support import START, create_product
     from s03_runtime import LIMITS
 
     pwd = secrets.token_urlsafe(24)
@@ -77,7 +77,6 @@ def seed():
     op.user_permissions.add(
         *Permission.objects.filter(
             codename__in=(
-                "manage_grants",
                 "manage_collection",
                 "run_collection",
                 "review_observation",
@@ -110,9 +109,6 @@ def seed():
         roster_basis="S07 F",
         enabled=True,
     )
-    for use in ("acquire_online", "process_local", "retain_normalized", "review", "display"):
-        limits = {"collection_limits": LIMITS} if use == "acquire_online" else {}
-        allow(op, prod, use, data_from=date.min, data_until=date.max, fields=["*"], **limits)
     return op, reader, pwd
 
 

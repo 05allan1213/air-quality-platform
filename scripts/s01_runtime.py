@@ -470,12 +470,6 @@ class Project:
 
         return wait_for("matching Worker receipt and completion", probe)
 
-    def grant(self, operation, enabled):
-        assert operation in ("process_local", "retain", "display")
-        self.sql(
-            f"UPDATE samples_fixturegrant SET enabled={'true' if enabled else 'false'} WHERE operation='{operation}'"
-        )
-
     def reset_web_limits(self):
         self.compose("restart", "web")
         # Docker may assign a new ephemeral host port even to the same container.

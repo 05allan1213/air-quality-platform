@@ -20,11 +20,19 @@ import psycopg
 from psycopg import sql
 from s01_runtime import FIXTURE_POST, OBS, ROOT, RUNS, Client, wait_for
 from s06_guard import IsolationError, require
-from s07_host_guard import check_broker, check_database, check_environment, check_process_network
+from s07_host_guard import (
+    broker_client,
+    check_broker,
+    check_database,
+    check_environment,
+    check_process_network,
+)
 
 START = re.compile(r"^\[s07\] started ([a-z0-9_]+) pid=(\d+)$", re.MULTILINE)
 SAFE_EVENT = re.compile(r"^\[s07\] [A-Za-z0-9_=-]+(?: [A-Za-z0-9_=-]+)*$", re.MULTILINE)
 CSS = re.compile(rb'href="(/static/admin/css/[a-zA-Z0-9_.-]+\.css)"')
+ARCHIVES = ("observations_usegrant", "observations_dispositionjob")
+LEGACY_DISPOSE = "observations.dispose"
 
 
 def iso_now():
@@ -57,6 +65,42 @@ def connect(env, *, write=False):
     )
 
 
+def archive_state(db):
+    statement = sql.SQL(
+        "SELECT count(*), md5(coalesce(string_agg(to_jsonb(t)::text, ',' ORDER BY id), '')) "
+        "FROM {} t"
+    )
+    return {
+        table: db.execute(statement.format(sql.Identifier(table))).fetchone() for table in ARCHIVES
+    }
+
+
+def check_archived_writes(db):
+    results = {}
+    for table in ARCHIVES:
+        results[table] = {}
+        for operation, query in (
+            ("insert", "INSERT INTO {} DEFAULT VALUES"),
+            ("update", "UPDATE {} SET id=id WHERE FALSE"),
+            ("delete", "DELETE FROM {} WHERE FALSE"),
+        ):
+            try:
+                with db.transaction():
+                    db.execute(sql.SQL(query).format(sql.Identifier(table)))
+                    raise IsolationError(f"archive_{operation}_unexpectedly_succeeded")
+            except psycopg.errors.ObjectNotInPrerequisiteState as error:
+                require(
+                    error.diag.message_primary == "archived source-control table", "archive_error"
+                )
+                results[table][operation] = error.sqlstate
+    return results
+
+
+def wait_legacy_dispose(events):
+    diagnostic = f"Received unregistered task of type '{LEGACY_DISPOSE}'"
+    wait_for("Worker rejects legacy disposition task", lambda: diagnostic in events(), seconds=12)
+
+
 def prepare(env, work):
     manage = [sys.executable, "-B", str(ROOT / "backend/manage.py")]
     code = (
@@ -66,12 +110,6 @@ def prepare(env, work):
         "actor = get_user_model().objects.create_user(username='fixture_operator', "
         "password=os.environ['V02_FIXTURE_PASSWORD']); "
         "actor.user_permissions.add(Permission.objects.get(codename='run_fixture')); "
-        "from observations.models import DispositionJob, Product, Source; "
-        "from django.utils.timezone import now; "
-        "source=Source.objects.create(namespace='fixture.startup', publisher='F'); "
-        "product=Product.objects.create(source=source, code='L', family='F', shape='L', "
-        "level='city', synthetic=True); "
-        "DispositionJob.objects.create(product=product, due_at=now(), reason='startup_sentinel')"
     )
     password = secrets.token_hex(24)
     for args in (
@@ -231,6 +269,55 @@ class StartupChecks:
             )
         require(http("/health/ready/", self.base)[0] == 200, "readiness_recovered")
 
+    def celery_probe(self, code, error):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(ROOT / "backend/manage.py"),
+                "shell",
+                "--command",
+                "from config.celery import app; " + code,
+            ],
+            cwd=ROOT,
+            env=self.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        require(result.returncode == 0, error)
+
+    def default_startup(self, db, password):
+        guard = self.env | {"S02_STAGE_DIR": str(self.root / "stage")}
+        node = self.env.get("AQ_WORKER_NODE", f"worker@{self.env['AQ_INSTANCE_ID']}")
+        with broker_client(guard) as broker:
+            require(broker.llen("s02.history") == 0, "legacy_queue_not_empty")
+            self.celery_probe(
+                f"app.send_task({LEGACY_DISPOSE!r}, queue='s02.history', retry=False)",
+                "legacy_task_publish",
+            )
+            require(broker.llen("s02.history") == 1, "legacy_task_not_queued")
+            with self.launch("default_all") as (proc, events, entry):
+                self.wait_ready(proc, events, entry, ("web", "worker", "beat"))
+                self.pulse(db, entry)
+                self.http_checks(db, entry)
+                self.celery_probe(
+                    f"tasks = app.control.inspect(destination=[{node!r}], timeout=3).registered(); "
+                    f"assert 'observations.expire_stages' in tasks[{node!r}]; "
+                    f"assert {LEGACY_DISPOSE!r} not in tasks[{node!r}]",
+                    "legacy_task_registration",
+                )
+                wait_for(
+                    "Worker settles legacy task",
+                    lambda: broker.llen("s02.history") == broker.hlen("unacked") == 0,
+                    seconds=12,
+                )
+                entry["legacy_queue_drained_not_registered"] = True
+                self.task(db, password, entry)
+                entry["archive_writes_rejected"] = check_archived_writes(db)
+                self.terminate(proc, signal.SIGTERM, entry)
+                return entry
+
     def task(self, db, password, entry):
         client = Client(self.base).login("fixture_operator", password)
         status, result = client.call(RUNS, FIXTURE_POST)
@@ -301,6 +388,13 @@ class StartupChecks:
         )
         short = {key: value for key, value in self.env.items() if key != "DJANGO_SECRET_KEY"}
         self.negative("missing_secret", "missing_DJANGO_SECRET_KEY", "check", env=short)
+        for key in ("S06_BACKUP_DIR", "S06_AUTHORITY_DIR"):
+            self.negative(
+                f"retired_{key.lower()}",
+                f"unsupported_environment_{key}",
+                "check",
+                env=self.env | {key: str(self.work / "backup")},
+            )
         self.negative(
             "regular_staging_dir",
             "stage_storage_unavailable",
@@ -335,18 +429,11 @@ class StartupChecks:
         )
         self.negative("wrong_queue", "worker_queue_mismatch", "worker", inject="wrong_queue")
         with connect(self.env, write=True) as db:
-            with self.launch("default_all") as (proc, events, entry):
-                self.wait_ready(proc, events, entry, ("web", "worker", "beat"))
-                self.pulse(db, entry)
-                self.http_checks(db, entry)
-                self.task(db, password, entry)
-                parked = db.execute(
-                    "SELECT count(*) FROM observations_dispositionjob "
-                    "WHERE reason='startup_sentinel' AND completed_at IS NULL"
-                ).fetchone()
-                require(parked == (1,), "legacy_cleanup_ran_at_startup")
-                entry["legacy_due_job_still_pending"] = parked[0]
-                self.terminate(proc, signal.SIGTERM, entry)
+            archive_before = archive_state(db)
+            entry = self.default_startup(db, password)
+            archive_after = archive_state(db)
+            require(archive_after == archive_before, "archived_source_control_changed")
+            entry["archived_source_control_unchanged"] = archive_after
         for role in ("beat", "worker"):
             with self.launch("standalone_" + role, role) as (proc, events, entry):
                 self.wait_ready(proc, events, entry, (role,))
@@ -410,7 +497,6 @@ def verify(root, guards):
         with tempfile.TemporaryDirectory(prefix="startup-", dir=root) as temporary:
             work = Path(temporary)
             env["AQ_STATIC_ROOT"] = str(work / "public-static")
-            env["S06_BACKUP_DIR"] = str(work / "backup")
             (work / "backup").mkdir(mode=0o700)
             (work / "backup" / "backup-private-check.txt").write_text("fixture-private-check")
             stage.write_text("fixture-private-check")
@@ -449,7 +535,6 @@ def injected_main(fault, args):
     require(args == ["worker"], "invalid_fault_target")
     original_environment = os.environ.copy()
     env = original_environment | {"S02_STAGE_DIR": original_environment["AQ_HOST_ROOT"] + "/stage"}
-    env.pop("S06_BACKUP_DIR", None)
     check_environment(env)
     check_process_network(env["S06_HOST_NET_NS"])
     check_database(env, empty=False)

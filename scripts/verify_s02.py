@@ -6,17 +6,17 @@ import sys
 from pathlib import Path
 
 from s01_runtime import source_hash
-from s02_disposition_checks import expiry_recovery, raw_and_mixed_batch_withdrawal, t06_watermark
+from s02_disposition_checks import t06_watermark
 from s02_history_checks import (
     PROFILE,
     broker_recovery,
-    display_withdrawal,
+    check_worker_permission,
     first_import,
     read_boundaries,
     redelivery,
     register_uci,
-    revoke_while_queued,
     seed_accounts,
+    source_access,
     source_file,
     verify_samples,
     worker_event,
@@ -27,7 +27,7 @@ from s02_runtime import S02Project, fresh, quality, regression, verify_upgrade
 class Matrix:
     def __init__(self, project):
         self.project = project
-        self.outcomes = {f"V{n:02d}": "NOT RUN" for n in range(1, 17)}
+        self.outcomes = {f"V{n:02d}": "NOT RUN" for n in range(1, 17) if n != 14}
         self.outcomes["quality"] = "NOT RUN"
 
     def run(self, sections, operation):
@@ -80,8 +80,7 @@ def domain_results(p):
         ],
         "V10": ["test_history_import::"],
         "V11": ["test_commit_failure_leaves_no_partial_initial_or_promoted_observation"],
-        "V14": ["test_observation_disposition::"],
-        "V16": ["test_revoke_wins_against_a_writer_already_waiting_for_product_lock"],
+        "V16": ["test_missing_named_permission_fences_writer_waiting_for_product_lock"],
     }
     for section, required in obligations.items():
         for fragment in required:
@@ -100,14 +99,14 @@ def uci_checks(matrix, archive):
         matrix.block(required[1:], "Supplied archive did not match the frozen UCI material")
         return
     clients = seed_accounts(p)
-    reader, operator, _ = clients
+    reader, operator, supervisor = clients
     product, epochs = register_uci(p)
     # The first real import supplies all following H scenarios. A failure still
     # leaves the independent F-only, quality and S01 regression paths runnable.
     result = []
     if not matrix.run(
         ("V09", "V10", "V11"),
-        lambda: result.extend(first_import(p, archive, product, reader, operator)),
+        lambda: result.extend(first_import(p, archive, product, reader, operator, supervisor)),
     ):
         matrix.block(
             ("V08", "V12", "V13", "V16"),
@@ -125,8 +124,8 @@ def uci_checks(matrix, archive):
     matrix.run(("V09",), lambda: redelivery(p, product, successful, "V09"))
     matrix.run(("V16",), lambda: broker_recovery(p, archive, operator, product, batch))
     matrix.run(("V12",), lambda: read_boundaries(p, reader, operator, product, epochs, batch))
-    matrix.run(("V13",), lambda: display_withdrawal(p, clients, product, epochs))
-    matrix.run(("V16",), lambda: revoke_while_queued(p, archive, operator, product, successful))
+    matrix.run(("V13",), lambda: source_access(p, clients, product, epochs))
+    matrix.run(("V16",), lambda: check_worker_permission(p, archive, operator, product, successful))
     return clients
 
 
@@ -183,15 +182,8 @@ def verify(args):
                     )
                 else:
                     clients = seed_accounts(project)
-            reader, operator, _ = clients
-            matrix.run(("V06",), lambda: t06_watermark(project, reader))
-            matrix.run(
-                ("V14",),
-                lambda: (
-                    raw_and_mixed_batch_withdrawal(project, reader, operator),
-                    expiry_recovery(project, reader),
-                ),
-            )
+            matrix.run(("V06",), lambda: t06_watermark(project, clients[0]))
+            project.record("V14", "retired", "V3 approval-driven expiry and disposal")
         matrix.run(("V15",), lambda: regression(project))
         project.equal("quality", "source unchanged during verification", source_hash(), initial)
     except Exception as exc:

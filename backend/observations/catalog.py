@@ -34,42 +34,6 @@ def catalog_change_span(product, detail):
     return directory_span(product, detail.identifier.code, detail.epoch.city.geography, period)
 
 
-def reconcile_catalog_changes(product, now, grants):
-    from .models import CatalogChange, Change
-    from .policy import applicable
-
-    details = CatalogChange.objects.filter(change__product=product).select_related(
-        "epoch__station",
-        "epoch__city",
-        "identifier",
-        "label",
-    )
-    doomed = []
-    for detail in details.iterator():
-        try:
-            applicable(
-                product,
-                "retain_normalized",
-                catalog_change_span(product, detail),
-                {"catalog"},
-                now,
-                grants,
-            )
-        except Denied:
-            doomed.append(detail.change_id)
-    if doomed:
-        Change.objects.filter(pk__in=doomed).delete()
-    Change.objects.filter(
-        product=product, kind="catalog_changed", catalogchange__isnull=True
-    ).delete()
-    StationIdentifier.objects.filter(
-        source_id=product.source_id,
-        kind="alias",
-        evidence=DIRECTORY_RULE,
-        label_changes__isnull=True,
-    ).delete()
-
-
 def identity_instant(at, end):
     # A known right-labelled window belongs to the interval immediately before its end.
     return end - timedelta(microseconds=1) if end is not None and at == end else at

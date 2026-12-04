@@ -76,12 +76,22 @@ def create_product(code="fixture", shape="S", source=None):
         )
     return Product.objects.create(
         source=source,
+        source_reference=authored_reference(source),
         code=code,
         family="F",
         shape=shape,
         level="station" if shape == "S" else "city",
         synthetic=True,
     )
+
+
+def authored_reference(source):
+    from observations.authored_fixture import MATERIAL, local_namespace
+    from observations.models import SourceReference
+
+    if local_namespace(source.namespace):
+        return SourceReference.objects.get_or_create(source=source, **MATERIAL)[0]
+    return None
 
 
 def create_site(product, code="001", geography="A"):
@@ -92,40 +102,22 @@ def create_site(product, code="001", geography="A"):
     station = Station.objects.create(source=product.source, name="Test Station")
     period = TimestamptzRange(START, END)
     StationIdentifier.objects.create(
-        source=product.source, station=station, code=code, active_period=period, evidence="F"
+        source=product.source,
+        source_reference=product.source_reference,
+        station=station,
+        code=code,
+        active_period=period,
+        evidence="F",
     )
     return SiteEpoch.objects.create(
         station=station,
+        source_reference=product.source_reference,
         city=city,
         active_period=period,
         name="F site",
         location_evidence="F",
         certainty="confirmed",
     )
-
-
-def allow(actor, product, operation="retain_normalized", **overrides):
-    from django.utils import timezone
-    from observations.policy import register_grant
-
-    defaults = {
-        "operation": operation,
-        "audience": {
-            "review": "operator",
-            "analyze": "operator",
-            "display": "local_authenticated",
-        }.get(operation, "platform"),
-        "geography": "*",
-        "object_code": "*",
-        "indicator": "*",
-        "data_from": START.date(),
-        "data_until": END.date(),
-        "fields": ["normalized", "provenance", "raw_field"],
-        "terms": "S02 synthetic rights",
-        "terms_version": "1",
-        "valid_from": timezone.now(),
-    }
-    return register_grant(actor.pk, product.pk, **(defaults | overrides))
 
 
 def sql_copy(row, **overrides):

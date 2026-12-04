@@ -1,15 +1,12 @@
-"""C02/V11 HTTP consumers must fail closed while interrupted lineage is still in PG."""
+"""C02/V11 HTTP consumers must fail closed while a redacted batch remains in PostgreSQL."""
 
 from decimal import Decimal
-from uuid import UUID, uuid4
 
 import pytest
-from accounts.models import ExportTicket, SavedQuery
-from accounts.research_exports import export_fields
-from observations.disposition import dispose_due
-from observations.models import DispositionJob, StationObservation
+from accounts.models import ExportTicket
+from observations.models import Batch, StationObservation
 from s02_support import observe_db, selector
-from s05_support import ANALYZE, DISPLAY, RETAIN, candidate, grant, ingest, product, site
+from s05_support import candidate, ingest, product, site
 from test_s05_races import location
 from test_s05_selection import DETAIL, parent
 from test_s06_accounts import json_status, sign_in
@@ -25,28 +22,15 @@ SAVED = "/api/v1/me/saved-queries/"
 PASSWORD = "s06 pending verification F only"
 
 
-@pytest.mark.parametrize("retain_raw_b", [False, True], ids=["normalized-only", "with-raw"])
-def test_v11_pending_regrant_cannot_revive_old_inputs_through_http(
-    django_user_model, web_clients, retain_raw_b
-):
+def test_v11_batch_redaction_rechecks_exact_research_and_export(django_user_model, web_clients):
     operator = django_user_model.objects.create_superuser("pending-curator", password=PASSWORD)
     reader = django_user_model.objects.create_user("pending-reader", password=PASSWORD)
     admin, web = (sign_in(web_clients(), user, PASSWORD) for user in (operator, reader))
     p = product("pending-http")
     a, b = site(p, "101"), site(p, "102")
-    lost_grant = grant(operator, p, "retain_normalized", fields=RETAIN, object_code="101")
-    protected_fields = RETAIN | {"raw_field"} if retain_raw_b else RETAIN
-    grant(operator, p, "retain_normalized", fields=protected_fields, object_code="102")
-    for purpose, fields in (
-        ("process_local", None),
-        ("display", DISPLAY),
-        ("analyze", ANALYZE),
-        ("review", None),
-        ("export", export_fields("detail")),
-    ):
-        grant(operator, p, purpose, fields=fields)
-    # B has independent source lineage, so purging A cannot alter B's CSV projection.
+    # B has independent source lineage and an independent CSV projection.
     ingest(operator, p, [candidate(p, "101", value=17)])
+    a_batch = Batch.objects.get(product=p)
     ingest(operator, p, [candidate(p, "102", value=23)])
     keys = dict(StationObservation.objects.filter(product=p).values_list("site_epoch_id", "pk"))
 
@@ -90,39 +74,13 @@ def test_v11_pending_regrant_cannot_revive_old_inputs_through_http(
     assert protected.status_code == 200 and protected.headers["Content-Type"].startswith("text/csv")
     protected_csv = protected.content
 
-    revoke = f"/api/v1/admin/grants/{lost_grant.pk}/actions/"
-    version = json_status(admin.get(revoke), 200)["version"]
-    json_status(
-        admin.post(
-            revoke,
-            json={
-                "action": "withdraw",
-                "reason_code": "rights_review",
-                "request_id": str(uuid4()),
-                "expected_version": version,
-            },
+    assert json_status(
+        web.get(
+            EVIDENCE, params={"product": p.pk, "scope": "synthetic", "station_key": keys[a.pk]}
         ),
-        200,
-    )
-    replacement = grant(
-        operator,
-        p,
-        "retain_normalized",
-        fields=RETAIN,
-        object_code="101",
-        valid_from=lost_grant.valid_from,
-    )
-    job = DispositionJob.objects.get(boundary_grant=lost_grant)
-    assert replacement.pk not in job.boundary_basis
-
-    def committed_state():
-        with observe_db() as db:
-            return db.execute(
-                """SELECT (SELECT count(*) FROM observations_stationrevision WHERE key_id = %s),
-                          (SELECT count(*) FROM observations_stationrevision WHERE key_id = %s),
-                          (SELECT completed_at FROM observations_dispositionjob WHERE id = %s)""",
-                (keys[a.pk], keys[b.pk], job.pk),
-            ).fetchone()
+        403,
+    ) == {"code": "permission_denied"}
+    Batch.objects.filter(pk=a_batch.pk).update(redacted=True)
 
     def committed_lineage(target):
         with observe_db() as db:
@@ -136,27 +94,23 @@ def test_v11_pending_regrant_cannot_revive_old_inputs_through_http(
                 (keys[target.pk],),
             ).fetchone()
 
-    assert committed_state() == (1, 1, None)
     lost_lineage = committed_lineage(a)
     protected_lineage = committed_lineage(b)
     assert lost_lineage[0] != protected_lineage[0]
-    assert protected_lineage[1] and protected_lineage[2] is False
-    assert tuple(value is not None for value in protected_lineage[-3:]) == (retain_raw_b,) * 3
-    for request in (
-        web.get(CURRENT, params=selector(p, a)),
-        evidence(a),
-        web.post(STATISTICS, json=a_stats),
-        web.post(DETAIL, json=a_support),
-        saved_run(a_saved),
-        prepare(a_detail, a_version),
-    ):
-        assert json_status(request, 403) == {"code": "use_denied"}
+    assert lost_lineage[2] is True and protected_lineage[2] is False
+    exact = json_status(web.get(CURRENT, params=selector(p, a)), 200)
+    assert exact["count"] == 0 and exact["reason"] == "no_observation_at_time"
+    assert json_status(evidence(a), 403) == {"code": "use_denied"}
+    changed = json_status(web.post(STATISTICS, json=a_stats), 200)
+    assert changed["columns"][0]["V"] == 0
+    assert changed["input_version"] != a_support["input_version"]
+    for request in (web.post(DETAIL, json=a_support), prepare(a_detail, a_version)):
+        assert json_status(request, 409) == {"code": "input_changed"}
+    assert json_status(saved_run(a_saved), 200)["state"] == "data_changed"
     stale = web.get(location(a_ticket))
-    assert json_status(stale, 404) == {"code": "not_found"}
+    assert json_status(stale, 409) == {"code": "input_changed"}
     assert "Content-Disposition" not in stale.headers
     assert not stale.headers["Content-Type"].startswith("text/csv")
-    assert list(ExportTicket.objects.values_list("pk", flat=True)) == [UUID(b_ticket)]
-    assert SavedQuery.objects.get(pk=a_saved).baseline == ""
 
     assert (
         Decimal(json_status(web.get(CURRENT, params=selector(p, b)), 200)["results"][0]["value"])
@@ -173,13 +127,5 @@ def test_v11_pending_regrant_cannot_revive_old_inputs_through_http(
     assert ExportTicket.objects.get(pk=fresh).row_count == 1
     unaffected = web.get(location(b_ticket))
     assert unaffected.status_code == 200 and unaffected.content == protected_csv
-    assert committed_state() == (1, 1, None)
-
-    dispose_due(p.pk)
-    remaining_a, remaining_b, completed_at = committed_state()
-    assert (remaining_a, remaining_b) == (0, 1) and completed_at is not None
-    assert json_status(web.get(CURRENT, params=selector(p, a)), 200)["results"] == []
-    assert committed_lineage(a) is None
+    assert committed_lineage(a) == lost_lineage
     assert committed_lineage(b) == protected_lineage
-    unaffected = web.get(location(b_ticket))
-    assert unaffected.status_code == 200 and unaffected.content == protected_csv

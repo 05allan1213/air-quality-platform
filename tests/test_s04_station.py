@@ -1,7 +1,7 @@
 """Station windows against PostgreSQL with S02-validated F data."""
 
 import secrets
-from datetime import date, timedelta
+from datetime import timedelta
 from functools import partial
 
 import httpx
@@ -9,16 +9,15 @@ import pytest
 from collection.models import Run
 from config.urls import urlpatterns as project_patterns
 from django.urls import path
+from observations.authored_fixture import MATERIAL
 from observations.catalog import relocate
-from observations.models import SiteEpoch, StationIdentifier, StationRevision
-from observations.policy import revoke_grant
+from observations.models import SiteEpoch, SourceReference, StationIdentifier, StationRevision
 from observations.s04_http import read_view
 from observations.s04_station import FixtureStatus, read_station
 from psycopg.types.range import TimestamptzRange
 from s02_support import (
     BOUNDARY,
     START,
-    allow,
     candidate,
     create_product,
     create_site,
@@ -72,9 +71,6 @@ def test_latest_is_per_indicator_and_history_is_exact(operator, reader, settings
         certainty="confirmed",
     )
     older_epoch = epoch.station.siteepoch_set.exclude(pk=epoch.pk).get()
-    allow(operator, product, "process_local", fields=["normalized"])
-    allow(operator, product)
-    allow(operator, product, "display", fields=["normalized", "provenance"])
     t1, t2, t3 = (BOUNDARY + i * HOUR for i in range(3))
     inputs = [
         candidate(product, value="0", at=t1),
@@ -99,7 +95,8 @@ def test_latest_is_per_indicator_and_history_is_exact(operator, reader, settings
     assert rows["CO"]["age_seconds"] - rows["PM2.5"]["age_seconds"] == 3600
     assert rows["CO"]["freshness"] == "unknown"
     assert data["source_status"] == "unknown"
-    assert data["identity"]["station_name"] is None and data["identity"]["period_start"] is None
+    assert data["identity"]["station_name"] == epoch.station.name
+    assert data["identity"]["period_start"] == BOUNDARY.isoformat().replace("+00:00", "Z")
     assert {row["site_epoch"] for row in rows.values()} == {epoch.pk}
     assert (
         rows["CO"]["revision"]
@@ -157,7 +154,7 @@ def test_latest_is_per_indicator_and_history_is_exact(operator, reader, settings
     assert reader.get(route, query | {"source_status": "upstream_unavailable"}).status_code == 400
 
 
-def test_directory_requires_catalog_and_keeps_identity_across_relocation(operator, reader):
+def test_directory_requires_catalog_edition_and_keeps_identity_across_relocation(reader):
     regional = create_product("s04-regional")
     national = create_product("s04-national", source=regional.source)
     epoch = create_site(regional, code="A")
@@ -173,12 +170,8 @@ def test_directory_requires_catalog_and_keeps_identity_across_relocation(operato
         certainty="confirmed",
     )
     different = create_site(create_product("s04-other"))
-    allow(operator, regional)
-    allow(operator, regional, "display")
-    retain_catalog = allow(operator, regional, fields=["normalized", "provenance", "catalog"])
-    show_catalog = allow(
-        operator, regional, "display", fields=["normalized", "provenance", "catalog"]
-    )
+    national.source_reference = None
+    national.save(update_fields=["source_reference"])
     directory = f"/api/v1/cities/{epoch.city_id}/stations/"
     query = NS | {"product": regional.pk, "at": BOUNDARY.isoformat(), "page_size": 1}
     front = reader.get(directory, query)
@@ -202,15 +195,20 @@ def test_directory_requires_catalog_and_keeps_identity_across_relocation(operato
     assert reader.get(directory, query | {"cursor": cursor, "page_size": 2}).json() == {
         "code": "invalid_cursor",
     }
-    revoke_grant(operator.pk, show_catalog.pk, "catalog display withdrawn")
-    assert reader.get(directory, query).json() == {"code": "use_denied"}
-    assert reader.get(route, NS | {"product": regional.pk}).json() == {"code": "use_denied"}
-    assert retain_catalog.revoked_at is None
-    empty = reader.get(route, NS | {"product": regional.pk, "site_epoch": successor.pk}).json()
-    assert empty["state"] == "no_data" and empty["identity"]["period_end"] is None
+    unknown_edition = SourceReference.objects.create(
+        source=regional.source, **(MATERIAL | {"version": "unregistered-directory"})
+    )
+    successor.source_reference = unknown_edition
+    successor.save(update_fields=["source_reference"])
+    assert reader.get(directory, query | {"cursor": cursor}).json() == {"code": "page_changed"}
+    [remaining] = reader.get(directory, query).json()["results"]
+    assert remaining["site_epoch"] == other.pk
+    assert reader.get(route, NS | {"product": regional.pk, "site_epoch": successor.pk}).json() == {
+        "code": "use_denied"
+    }
 
 
-def test_directory_implicit_at_is_frozen_across_pages(operator, django_user_model):
+def test_directory_implicit_at_is_frozen_across_pages(django_user_model):
     from s05_http import loopback
 
     reader = django_user_model.objects.create_user("s04-directory-clock", password="s05-test-only")
@@ -220,8 +218,6 @@ def test_directory_implicit_at_is_frozen_across_pages(operator, django_user_mode
         active = TimestamptzRange(START, None)
         StationIdentifier.objects.filter(station=site.station).update(active_period=active)
         SiteEpoch.objects.filter(pk=site.pk).update(active_period=active, city=a.city)
-    for use in ("display", "retain_normalized"):
-        allow(operator, product, use, fields=["catalog"], data_until=date.max)
     route = f"/api/v1/cities/{a.city_id}/stations/"
     with loopback(reader) as (web, _):
         query = NS | {"product": product.pk, "page_size": 1}
@@ -238,12 +234,12 @@ def test_directory_implicit_at_is_frozen_across_pages(operator, django_user_mode
             assert changed.status_code == 400 and changed.json() == {"code": "invalid_cursor"}
 
 
-def test_epoch_choices_disclose_catalog_at_the_represented_instant(operator, reader):
+def test_epoch_choices_disclose_catalog_at_the_represented_instant(reader):
     product = create_product("s04-limited-directory")
     epoch = create_site(product)
-    cutoff = BOUNDARY.date()
-    for operation in ("retain_normalized", "display"):
-        allow(operator, product, operation, fields=["catalog"], data_until=cutoff)
+    StationIdentifier.objects.filter(station=epoch.station).update(
+        active_period=TimestamptzRange(START, BOUNDARY)
+    )
     route = f"/api/v1/stations/{epoch.station_id}/"
     query = NS | {"product": product.pk}
     before = reader.get(route, query | {"as_of": (BOUNDARY - HOUR).isoformat()}).json()
@@ -259,14 +255,14 @@ def test_epoch_choices_disclose_catalog_at_the_represented_instant(operator, rea
     )
 
 
-def test_epoch_pages_sort_only_by_disclosed_starts(operator, django_user_model, loopback):
+def test_epoch_pages_sort_only_by_disclosed_starts(django_user_model, loopback):
     product = create_product("s04-epoch-order")
     day = timedelta(days=1)
     latest = create_site(product)
     latest.active_period = TimestamptzRange(START + 4 * day, START + 6 * day)
     latest.save(update_fields=["active_period"])
     StationIdentifier.objects.filter(station=latest.station).update(
-        active_period=TimestamptzRange(START, START + 6 * day)
+        active_period=TimestamptzRange(START, START + 5 * day)
     )
     middle, earliest = (
         SiteEpoch.objects.create(
@@ -277,16 +273,6 @@ def test_epoch_pages_sort_only_by_disclosed_starts(operator, django_user_model, 
         for n in (2, 0)
     )
 
-    def grant_day(n):
-        dates = {
-            "data_from": (START + n * day).date(),
-            "data_until": (START + (n + 1) * day).date(),
-        }
-        allow(operator, product, "retain_normalized", fields=["catalog"], **dates)
-        return allow(operator, product, "display", fields=["catalog"], **dates)
-
-    for n in (0, 2, 4):
-        grant_day(n)
     with observe_db() as pg:
         ids = [
             row[0]
@@ -322,14 +308,11 @@ def test_epoch_pages_sort_only_by_disclosed_starts(operator, django_user_model, 
                 tokens.append(token)
                 options = query | {"cursor": token}
 
-        hidden, _ = all_pages()
-        assert all(row["period_start"] is None and row["status"] == "unknown" for row in hidden)
-        assert [row["site_epoch"] for row in hidden] == ids
-        first_day = grant_day(1)
-        grant_day(3)
         mixed, tokens = all_pages()
         assert [row["site_epoch"] for row in mixed] == [earliest.pk, middle.pk, latest.pk]
         assert [row["period_start"] is not None for row in mixed] == [True, True, False]
-        revoke_grant(operator.pk, first_day.pk, "F page anchor loses its public ordering field")
+        StationIdentifier.objects.filter(station=latest.station).update(
+            active_period=TimestamptzRange(START + 2 * day, START + 5 * day)
+        )
         changed = web.get(route, params=query | {"cursor": tokens[0]})
         assert changed.status_code == 409 and changed.json() == {"code": "page_changed"}

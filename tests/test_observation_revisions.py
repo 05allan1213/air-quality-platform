@@ -17,11 +17,10 @@ from observations.models import (
     StationObservation,
     StationRevision,
 )
-from observations.policy import Denied, revoke_grant
+from observations.policy import Denied
 from observations.revisions import correct_mapping
 from s02_support import (
     START,
-    allow,
     candidate,
     create_product,
     create_site,
@@ -41,9 +40,7 @@ def station_case(django_user_model):
     actor = django_user_model.objects.create_user("s02-ingestor", is_staff=True, is_superuser=True)
     product = create_product()
     epoch = create_site(product)
-    allow(actor, product, "process_local")
-    permission = allow(actor, product)
-    return actor, product, epoch, permission
+    return actor, product, epoch, None
 
 
 def ingest(actor, product, identity, *candidates):
@@ -116,6 +113,32 @@ def test_newer_content_keeps_history_and_missing_does_not_fall_back(station_case
     assert Change.objects.filter(station_key=key, kind="content_changed").count() == 2
 
 
+def test_fixture_write_cannot_adopt_an_old_key_or_unverified_product(station_case):
+    actor, product, _, _ = station_case
+    old, _ = ingest(actor, product, "old", candidate(product, 1, "10"))
+    # Simulate an existing key written before a source edition was pinned.
+    legacy = Batch.objects.create(product=product, profile=old.profile)
+    old.receipts.update(batch=legacy)
+    old.delete()
+    before = committed_current(product)
+    with pytest.raises(Denied):
+        ingest(actor, product, "new", candidate(product, 2, "20"))
+    assert committed_current(product) == before
+    assert Batch.objects.filter(product=product).count() == 1
+    assert Receipt.objects.filter(batch__product=product).count() == 1
+    unknown = Product.objects.create(
+        source=product.source,
+        code="unknown-F",
+        level="station",
+        shape="S",
+        family="F",
+        synthetic=True,
+    )
+    with pytest.raises(Denied):
+        ingest(actor, unknown, "unverified", candidate(unknown, 3, "30"))
+    assert committed_current(product) == before
+
+
 @pytest.mark.parametrize(
     "token,expected", [(1, "same_version_conflict"), (None, "unordered_conflict")]
 )
@@ -149,7 +172,6 @@ def test_conflicting_evidence_is_separate_and_replay_does_not_clear_dispute(
 
 def test_mapping_correction_records_basis_and_rejects_stale_replay(station_case):
     actor, product, _, _ = station_case
-    allow(actor, product, "review")
     correct = candidate(product, 4, "10000", unit="µg/m³", rule=2)
     original = replace(correct, data=replace(correct.data, value=Decimal("40")), rule=1)
     ingest(actor, product, "first", original)
@@ -235,8 +257,8 @@ def test_commit_failure_leaves_no_partial_initial_or_promoted_observation(statio
     assert StationRevision.objects.count() == 2
 
 
-def test_revoke_wins_against_a_writer_already_waiting_for_product_lock(station_case):
-    actor, product, _, permission = station_case
+def test_missing_named_permission_fences_writer_waiting_for_product_lock(station_case):
+    actor, product, _, _ = station_case
     pid_queue = Queue()
     with ThreadPoolExecutor(max_workers=1) as pool:
         with transaction.atomic():
@@ -247,8 +269,8 @@ def test_revoke_wins_against_a_writer_already_waiting_for_product_lock(station_c
                 lambda: ingest(actor, product, "waiting", candidate(product, 1)),
             )
             wait_for_block(pid_queue.get(timeout=5))
-            revoke_grant(actor.pk, permission.pk, "withdraw while writer waits")
-        with pytest.raises(Denied):
+            type(actor).objects.filter(pk=actor.pk).update(is_superuser=False)
+        with pytest.raises(Denied, match="permission_denied"):
             future.result(timeout=10)
     assert committed_current(product) == []
     assert not Batch.objects.exists() and not Receipt.objects.exists()
@@ -267,8 +289,8 @@ def test_overlapping_batch_selection_reuses_key_and_adds_only_unseen_slot(statio
     assert StationObservation.objects.count() == StationRevision.objects.count() == 2
 
 
-def test_code_scoped_write_cannot_replace_key_established_under_another_code(station_case):
-    actor, product, epoch, broad_permission = station_case
+def test_write_cannot_replace_key_established_under_another_code(station_case):
+    actor, product, epoch, _ = station_case
     StationIdentifier.objects.create(
         source=product.source,
         station=epoch.station,
@@ -276,9 +298,6 @@ def test_code_scoped_write_cannot_replace_key_established_under_another_code(sta
         active_period=epoch.active_period,
         evidence="F alternate active identifier",
     )
-    allow(actor, product, object_code="001")
-    allow(actor, product, object_code="002")
-    revoke_grant(actor.pk, broad_permission.pk, "replace broad permission with named scopes")
     ingest(actor, product, "first", candidate(product, 1, "10", code="001"))
     snapshot = committed_current(product)
     with pytest.raises(Denied, match="identity_code_conflict"):
@@ -324,8 +343,6 @@ def test_mapping_correction_moves_identity_and_tracks_both_observations(station_
 
     actor, product, old_site, _ = station_case
     new_site = create_site(product, "002", geography="B")
-    allow(actor, product, "review")
-    allow(actor, product, "display")
     original = candidate(product, 4, "10000", unit="µg/m³")
     legacy = replace(original, data=replace(original.data, value=Decimal("40")))
     ingest(actor, product, "first", legacy)

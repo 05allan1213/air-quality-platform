@@ -71,7 +71,7 @@ def run(root):
     from django.core.wsgi import get_wsgi_application
     from django.db import connection
     from django.db.migrations.executor import MigrationExecutor
-    from observations.models import QualityIssue, UseGrant
+    from observations.models import QualityIssue
     from s05_http import QuietRequestHandler
 
     def pending():
@@ -100,21 +100,22 @@ def run(root):
         and not AccountState.objects.filter(user=user).exists(),
         "legacy_permissions",
     )
+    with connection.cursor() as cur:
+        cur.execute("SELECT product_id FROM observations_usegrant WHERE id=%s", [ids["grant"]])
+        old_grant = cur.fetchone()
+        cur.execute(
+            "SELECT registered_at IS NOT NULL, max_total_requests, validation_disabled "
+            "FROM observations_usegrant WHERE id=%s",
+            [ids["quota"]],
+        )
+        old_allocation = cur.fetchone()
     require(
         Job.objects.get(pk=ids["job"]).control_version == 0
-        and UseGrant.objects.filter(pk=ids["grant"], product_id=ids["product"]).exists()
+        and old_grant == (ids["product"],)
         and SavedQuery.objects.filter(pk=ids["saved"], owner=user).exists(),
         "legacy_ledger_changed",
     )
-    require(
-        UseGrant.objects.filter(
-            pk=ids["quota"],
-            registered_at__isnull=False,
-            max_total_requests=1,
-            validation_disabled=False,
-        ).exists(),
-        "legacy_validation_allocation_changed",
-    )
+    require(old_allocation == (True, 1, False), "legacy_validation_allocation_changed")
     with make_server(
         "127.0.0.1", 0, get_wsgi_application(), handler_class=QuietRequestHandler
     ) as server:

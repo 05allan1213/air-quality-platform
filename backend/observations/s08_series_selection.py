@@ -1,25 +1,26 @@
 """Authorized research-series directory for the S08 selection flow."""
 
-from datetime import UTC, datetime, time, timedelta
+from datetime import timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from accounts.research_session import SessionCheck, reject, request_transaction
+from django.core.exceptions import EmptyResultSet
 from django.db import connection
 from rest_framework.response import Response
 
-from .analysis_query import compatible, encoded
+from .analysis_query import compatible, encoded, research_receipts
+from .dataset_reads import uses_batch_source
 from .detail import unit_for
-from .models import Product, Source, UseGrant
+from .import_uci import SELECTED_WINDOWS
+from .models import Product, SiteEpoch, Source
 from .normalization import INDICATORS, REPORT_KIND, STANDARD_2012, STANDARD_2026, WINDOWS
-from .policy import Denied, Scope, applicable
-from .research_access import uses
+from .policy import Denied
 from .research_spec import METHOD_VERSION
 from .revisions import tables
 from .s04_http import decode_cursor, encode_cursor
 from .selection import TICK, ReadContext, Segment
-
-OBLIGATIONS = uses("analysis", SimpleNamespace(method="statistics"))
+from .uci_source import is_uci_product
 
 
 def _window_names(product):
@@ -42,21 +43,7 @@ def _spec(indicator, window, standard, start, end, method):
     )
 
 
-def _authorized_days(ctx, product, identity, indicator, window, selected, decisions):
-    entity_id, code, geography, identity_start, identity_end = identity
-    zone = ZoneInfo(product.source_timezone)
-    first = selected.start.astimezone(zone).date()
-    last = (selected.end - TICK).astimezone(zone).date() + timedelta(days=1)
-    cuts = {first, last}
-    day = first
-    while day < last:
-        cuts.add(day)
-        day += timedelta(days=1)
-    for grant in ctx.grants[product.pk]:
-        for boundary in (grant.data_from, grant.data_until):
-            if first < boundary < last:
-                cuts.add(boundary)
-
+def _identity_bounds(window, identity_start, identity_end):
     width_hours, position = WINDOWS[window]
     width = timedelta(hours=width_hours)
     low = identity_start + (width if position == "right" else timedelta(0))
@@ -65,71 +52,7 @@ def _authorized_days(ctx, product, identity, indicator, window, selected, decisi
         high += TICK - width
     elif high and position == "right":
         high += TICK
-
-    dates = sorted(cuts)
-    for day_start, day_end in zip(dates, dates[1:], strict=False):
-        local_start = datetime.combine(day_start, time.min, zone).astimezone(UTC)
-        local_end = datetime.combine(day_end, time.min, zone).astimezone(UTC)
-        start = max(selected.start, local_start, low)
-        end = min(selected.end, local_end, high or selected.end)
-        if start >= end:
-            continue
-        scope = Scope(geography, code, indicator, day_start, day_end)
-        if scope not in decisions:
-            try:
-                decisions[scope] = tuple(
-                    applicable(
-                        product,
-                        operation,
-                        scope,
-                        fields,
-                        ctx.now,
-                        ctx.grants[product.pk],
-                        audience=audience,
-                    )
-                    for operation, audience, fields in OBLIGATIONS
-                )
-            except Denied as exc:
-                if exc.code != "use_denied":
-                    raise
-                decisions[scope] = None
-        if decisions[scope] is not None:
-            yield (
-                decisions[scope],
-                Segment(entity_id, code, geography, indicator, start, end, day_start, day_end),
-            )
-
-
-def _coalesce_segments(segments):
-    merged = []
-    previous_signature = None
-    previous = None
-    for bases, segment in segments:
-        signature = bases
-        if (
-            previous
-            and signature == previous_signature
-            and previous.day_end == segment.day_start
-            and previous.end == segment.start
-            and (previous.entity_id, previous.code, previous.indicator)
-            == (segment.entity_id, segment.code, segment.indicator)
-        ):
-            previous = Segment(
-                previous.entity_id,
-                previous.code,
-                previous.geography,
-                previous.indicator,
-                previous.start,
-                segment.end,
-                previous.day_start,
-                segment.day_end,
-            )
-            merged[-1] = previous
-        else:
-            previous = segment
-            merged.append(segment)
-        previous_signature = signature
-    return merged
+    return low, high
 
 
 def _standards(product, indicator, window, selected):
@@ -147,16 +70,36 @@ def _standards(product, indicator, window, selected):
             yield standard
 
 
-def _authorized_ranges(ctx, product, request_selection):
+def _source_segments(identity, indicator, window, selected, zone, windows):
+    entity, code, geography, identity_start, identity_end = identity
+    low, high = _identity_bounds(window, identity_start, identity_end)
+    for lower, upper in windows:
+        start = max(selected.start, lower, low)
+        end = min(selected.end, upper, high or selected.end)
+        if start < end:
+            day_start = start.astimezone(zone).date()
+            day_end = (end - TICK).astimezone(zone).date() + timedelta(days=1)
+            yield Segment(entity, code, geography, indicator, start, end, day_start, day_end)
+
+
+def _series_ranges(ctx, product, request_selection):
     entity_kind = "city" if product.level == "city" else "site_epoch"
     if request_selection.object_kind not in {None, entity_kind}:
-        return [], {}
+        return []
     identity_rows = ctx.identities(
         product, None if request_selection.object_id is None else (request_selection.object_id,)
     )
     indicators = INDICATORS[product.shape]
     wanted = request_selection.indicator
-    decisions = {}
+    zone = ZoneInfo(product.source_timezone)
+    source_windows = (
+        tuple(
+            (start.replace(tzinfo=zone), end.replace(tzinfo=zone))
+            for start, end in SELECTED_WINDOWS
+        )
+        if is_uci_product(product)
+        else ((request_selection.start, request_selection.end),)
+    )
     candidates = {
         (indicator, window): tuple(_standards(product, indicator, window, request_selection))
         for indicator in indicators
@@ -171,37 +114,45 @@ def _authorized_ranges(ctx, product, request_selection):
             continue
         if identity_end and identity_end <= request_selection.start:
             continue
-        for indicator in indicators:
-            for window in _window_names(product):
-                for segment in _coalesce_segments(
-                    _authorized_days(
-                        ctx, product, identity, indicator, window, request_selection, decisions
-                    )
-                ):
-                    if wanted is not None and wanted != indicator:
-                        continue
-                    for standard in candidates.get((indicator, window), ()):
-                        ranges.append(
-                            {
-                                "product": product.pk,
-                                "level": product.level,
-                                "shape": product.shape,
-                                "source": product.source.namespace,
-                                "zone": product.source_timezone,
-                                "entity": segment.entity_id,
-                                "code": segment.code,
-                                "indicator": indicator,
-                                "unit": unit_for(indicator),
-                                "window_name": window,
-                                "report": REPORT_KIND.get(window, "hourly"),
-                                "standard": standard,
-                                "low": segment.start,
-                                "high": segment.end,
-                                "day_start": segment.day_start,
-                                "day_end": segment.day_end,
-                            }
-                        )
-    return ranges, {scope: basis for scope, basis in decisions.items() if basis is not None}
+        for (indicator, window), standards in candidates.items():
+            for segment in _source_segments(
+                identity, indicator, window, request_selection, zone, source_windows
+            ):
+                ranges.extend(
+                    {
+                        "product": product.pk,
+                        "level": product.level,
+                        "shape": product.shape,
+                        "source": product.source.namespace,
+                        "zone": product.source_timezone,
+                        "entity": segment.entity_id,
+                        "code": segment.code,
+                        "indicator": indicator,
+                        "unit": unit_for(indicator),
+                        "window_name": window,
+                        "report": REPORT_KIND.get(window, "hourly"),
+                        "standard": standard,
+                        "low": segment.start,
+                        "high": segment.end,
+                        "day_start": segment.day_start,
+                        "day_end": segment.day_end,
+                    }
+                    for standard in standards
+                )
+    if entity_kind == "site_epoch" and ranges:
+        # Source-based ranges disclose identity only once a verified receipt anchors the series.
+        cities = {
+            epoch: (city, name)
+            for epoch, city, name in SiteEpoch.objects.filter(
+                pk__in={row["entity"] for row in ranges},
+                station__source_id=product.source_id,
+                city__source_id=product.source_id,
+            ).values_list("pk", "city_id", "city__name")
+        }
+        for row in ranges:
+            if identity := cities.get(row["entity"]):
+                row["station_city"], row["station_city_name"] = identity
+    return ranges
 
 
 def _anchor_query(level):
@@ -214,12 +165,36 @@ def _anchor_query(level):
           AND k.window_definition = a.window_name AND k.report_kind = a.report
           AND k.standard_series = a.standard AND r.unit = a.unit
           AND k.observed_at_utc >= a.low AND k.observed_at_utc < a.high
-          AND k.source_local_date >= a.day_start AND k.source_local_date < a.day_end)"""
+          AND k.source_local_date >= a.day_start AND k.source_local_date < a.day_end
+          AND EXISTS (
+              SELECT 1 FROM published p WHERE p.level = a.level AND p.revision = r.id))"""
 
 
-def _sql_page(ranges, last, size):
+def _published_sql(products, selected):
+    parts = []
+    params = []
+    for product in products:
+        fk = tables(product.level)[4]
+        published = research_receipts(
+            product,
+            {
+                f"{fk}__key__observed_at_utc__gte": selected.start,
+                f"{fk}__key__observed_at_utc__lt": selected.end,
+            },
+        )
+        try:
+            sql, bindings = published.query.sql_with_params()
+        except EmptyResultSet:
+            continue
+        parts.append(f"SELECT %s::text AS level, id AS revision FROM ({sql}) source(id)")
+        params.extend((product.level, *bindings))
+    return " UNION ALL ".join(parts) or "SELECT NULL::text, NULL::bigint WHERE false", params
+
+
+def _sql_page(ranges, products, selected, last):
     order = "product, entity, indicator, window_name, standard, low"
     after = f"WHERE ({order}) > (%s, %s, %s, %s, %s, %s::timestamptz)" if last is not None else ""
+    published_sql, published_params = _published_sql(products, selected)
     # Only the authorized range relation can contribute a series or affect the cursor digest.
     with connection.cursor() as cursor:
         cursor.execute(
@@ -227,12 +202,17 @@ def _sql_page(ranges, last, size):
                 SELECT * FROM jsonb_to_recordset(%s::jsonb) AS a(
                     product bigint, level text, shape text, source text, zone text, entity bigint,
                     code text, indicator text, unit text, window_name text, report text,
-                    standard text, low timestamptz, high timestamptz, day_start date, day_end date)
+                    standard text, low timestamptz, high timestamptz, day_start date, day_end date,
+                    station_city bigint, station_city_name text)
+            ), published(level, revision) AS MATERIALIZED (
+                {published_sql}
             ), anchors AS (
                 {_anchor_query("city")} UNION ALL {_anchor_query("station")}
             ), options AS MATERIALIZED (
-                SELECT {order}, max(high) AS high, shape, source, zone, level, unit, report
-                FROM anchors GROUP BY {order}, shape, source, zone, level, unit, report
+                SELECT {order}, max(high) AS high, shape, source, zone, level, unit, report,
+                    station_city, station_city_name
+                FROM anchors GROUP BY {order}, shape, source, zone, level, unit, report,
+                    station_city, station_city_name
             ), version AS (
                 SELECT encode(sha256(convert_to(coalesce(string_agg(
                     to_jsonb(options)::text, E'\\n' ORDER BY {order}), ''), 'UTF8')), 'hex')
@@ -241,7 +221,7 @@ def _sql_page(ranges, last, size):
             SELECT snapshot, page.* FROM version LEFT JOIN LATERAL (
                 SELECT * FROM options {after} ORDER BY {order} LIMIT %s
             ) page ON true ORDER BY {order}""",
-            [encoded(ranges), *(last or ()), size + 1],
+            [encoded(ranges), *published_params, *(last or ()), selected.size + 1],
         )
         rows = cursor.fetchall()
 
@@ -262,6 +242,8 @@ def _sql_page(ranges, last, size):
         level,
         unit,
         report,
+        station_city,
+        station_city_name,
     ) in rows:
         if product is not None:
             items.append(
@@ -278,6 +260,11 @@ def _sql_page(ranges, last, size):
                     "source_timezone": zone,
                     "permitted_from": start.isoformat(),
                     "permitted_until": end.isoformat(),
+                    **(
+                        {"station_city": station_city, "station_city_name": station_city_name}
+                        if station_city is not None
+                        else {}
+                    ),
                 }
             )
     return snapshot, items
@@ -294,29 +281,23 @@ def _cursor_key(row):
     ]
 
 
+def _candidate_products(selected):
+    products = Product.objects.filter(synthetic=selected.synthetic, shape__in=("C", "S", "H"))
+    if selected.product is not None:
+        products = products.filter(pk=selected.product)
+    if selected.object_kind is not None:
+        products = products.filter(level="city" if selected.object_kind == "city" else "station")
+    return {
+        product.pk: product.source_id
+        for product in products.select_related("source", "source_reference")
+        if uses_batch_source(product)
+    }
+
+
 def read_series(request, selected):
     try:
         with request_transaction():
-            products = Product.objects.filter(
-                synthetic=selected.synthetic,
-                shape__in=("C", "S", "H"),
-            )
-            for operation, audience, _ in OBLIGATIONS:
-                products = products.filter(
-                    pk__in=UseGrant.objects.filter(
-                        operation=operation,
-                        audience=audience,
-                        effect="allow",
-                        revoked_at__isnull=True,
-                    ).values("product_id")
-                )
-            if selected.product is not None:
-                products = products.filter(pk=selected.product)
-            if selected.object_kind is not None:
-                products = products.filter(
-                    level="city" if selected.object_kind == "city" else "station"
-                )
-            product_sources = dict(products.values_list("pk", "source_id"))
+            product_sources = _candidate_products(selected)
             locked_sources = set(
                 Source.objects.select_for_update()
                 .filter(pk__in=product_sources.values())
@@ -345,17 +326,18 @@ def read_series(request, selected):
                 if not isinstance(last, list) or len(last) != 6:
                     raise Denied("invalid_cursor")
 
-            ranges = []
-            accesses = {}
-            for product in ctx.products.values():
-                current_ranges, decisions = _authorized_ranges(ctx, product, selected)
-                ranges.extend(current_ranges)
-                if decisions:
-                    accesses[product.pk] = decisions
-            if not accesses:
+            source_products = [p for p in ctx.products.values() if uses_batch_source(p)]
+            if not source_products:
                 raise Denied()
+            if selected.object_id is not None and not any(
+                ctx.identities(p, (selected.object_id,)) for p in source_products
+            ):
+                raise Denied()
+            ranges = [
+                row for product in source_products for row in _series_ranges(ctx, product, selected)
+            ]
 
-            snapshot, rows = _sql_page(ranges, last, selected.size)
+            snapshot, rows = _sql_page(ranges, source_products, selected, last)
             if cursor and cursor.get("snapshot") != snapshot:
                 raise Denied("page_changed")
             page = rows[: selected.size]
@@ -371,24 +353,7 @@ def read_series(request, selected):
                 "results": page,
                 "page": {"page_size": selected.size, "next_cursor": next_cursor},
             }
-            now = auth.finish([])
-            for product_id, decisions in accesses.items():
-                product = ctx.products[product_id]
-                for scope, bases in decisions.items():
-                    for (operation, audience, fields), basis in zip(
-                        OBLIGATIONS, bases, strict=True
-                    ):
-                        current = applicable(
-                            product,
-                            operation,
-                            scope,
-                            fields,
-                            now,
-                            ctx.grants[product_id],
-                            audience=audience,
-                        )
-                        if current != basis:
-                            raise Denied()
+            auth.finish([])
         return Response(response)
     except Denied as exc:
         if exc.code == "page_changed":

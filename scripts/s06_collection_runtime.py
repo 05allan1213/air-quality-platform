@@ -3,7 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from secrets import token_urlsafe
 from threading import Event, Thread, current_thread
@@ -14,7 +14,7 @@ from uuid import uuid4
 from wsgiref.simple_server import make_server
 
 from s01_runtime import Client, wait_for
-from s02_support import BOUNDARY, START, allow, create_product, observe_db
+from s02_support import BOUNDARY, START, create_product, observe_db
 from s03_runtime import LIMITS, city_packet, control_payload
 from s05_http import QuietRequestHandler
 from s06_guard import require
@@ -83,7 +83,6 @@ def verify_collection(runtime, web, password, checks):
         *Permission.objects.filter(
             content_type__app_label="observations",
             codename__in=(
-                "manage_grants",
                 "manage_collection",
                 "run_collection",
                 "review_observation",
@@ -124,11 +123,6 @@ def verify_collection(runtime, web, password, checks):
         roster_basis="F",
         enabled=True,
     )
-    for use in ("acquire_online", "retain_normalized", "process_local", "review", "display"):
-        options = {"object_code": "123"} if use == "display" else {}
-        if use == "acquire_online":
-            options["collection_limits"] = LIMITS
-        allow(op, product, use, data_from=date.min, data_until=date.max, fields=["*"], **options)
     packets = [city_packet(BOUNDARY, "123"), []]
     accesses = []
 
@@ -413,6 +407,10 @@ def verify_collection(runtime, web, password, checks):
         "upstream_http_requests": len(accesses),
     }
     require(result["worker_f_lineage"]["observations"] == 7, "collection_f_row_count")
+    with observe_db() as db:
+        grant_rows = db.execute("SELECT count(*) FROM observations_usegrant").fetchone()[0]
+    require(grant_rows == 0, "collection_zero_archived_grants")
+    result["archived_grant_rows"] = grant_rows
     # Freeze automatic retries before attributing the run count to read-only HTTP calls.
     Run.objects.filter(pk=failed.pk).update(next_retry_at=None)
     before = Run.objects.count()
@@ -448,8 +446,13 @@ def verify_collection(runtime, web, password, checks):
     )
     explicit, empty = user.call(url + urlencode(query | {"at": next_hour.isoformat()}))
     require(explicit == 200 and empty["state"] == "no_data", "collection_historical_fallback")
-    hidden, _ = user.call(f"/api/v1/cities/{hidden_city.pk}/?" + urlencode(query))
-    require(hidden == 403, "collection_reader_hidden_city_leak")
+    other_city, empty_other_city = user.call(
+        f"/api/v1/cities/{hidden_city.pk}/?" + urlencode(query)
+    )
+    require(
+        other_city == 200 and empty_other_city["state"] == "no_data",
+        "collection_reader_other_city_no_data",
+    )
     blocked, _ = user.call(f"{RUNS}{failed.pk}/")
     blocked_window, _ = user.call(f"{WINDOWS}{window_id}/")
     blocked_health, _ = user.call(f"{HEALTH}?window={window_id}")
@@ -464,7 +467,8 @@ def verify_collection(runtime, web, password, checks):
         "explicit_window_http": explicit,
         "explicit_window_state": empty["state"],
         "unauthorized_diagnostic_http": blocked,
-        "unauthorized_city_http": hidden,
+        "other_city_http": other_city,
+        "other_city_state": empty_other_city["state"],
         "run_delta": 0,
         "origin_online": False,
     }
@@ -634,6 +638,35 @@ def verify_collection(runtime, web, password, checks):
                 original.dispatch == trace["target"]["dispatch"] == receipt["dispatch"] == "sent",
                 "worker_did_not_confirm_old_delivery",
             )
+            limits = LIMITS | {"max_requests": 1, "period_seconds": 120}
+            Source.objects.filter(pk=source.pk).update(collection_limits=limits)
+            previous_calls = len(accesses)
+            waiting_run = submit(target + timedelta(hours=1))
+
+            def budget_deferred():
+                waiting_run.refresh_from_db()
+                return waiting_run.error_code == "budget_exhausted"
+
+            wait_for("F source budget deferral", budget_deferred, seconds=12)
+            require(
+                waiting_run.status == "pending"
+                and waiting_run.request_state == "unsent"
+                and waiting_run.reserved_at is None
+                and waiting_run.batch_id is None
+                and waiting_run.next_retry_at >= original.reserved_at + timedelta(seconds=120)
+                and not waiting_run.items.exists()
+                and len(accesses) == previous_calls,
+                "collection_budget_reservation_fence",
+            )
+            checks["source_budget"] = {
+                "status": waiting_run.status,
+                "request_state": waiting_run.request_state,
+                "reason": waiting_run.error_code,
+                "window_attempt": waiting_run.attempt,
+                "next_retry_at": waiting_run.next_retry_at.isoformat(),
+                "new_reservations": 0,
+                "origin_calls": 0,
+            }
         finally:
             origin.shutdown()
             thread.join(timeout=3)

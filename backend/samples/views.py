@@ -11,10 +11,8 @@ from .services import submit
 
 
 def rejection(exc):
-    if exc.code == "permission_denied":
+    if exc.code in {"permission_denied", "use_denied"}:
         return error(exc.code, 403)
-    if exc.code.endswith("_denied"):
-        return error("use_denied", 403)
     return error(exc.code, 400)
 
 

@@ -1,0 +1,53 @@
+{
+  "cnemc": {},
+  "cnemc.fixture": {
+    "A03": [
+      {
+        "dataset": "Loopback A03 fixture",
+        "version": "r0810-city-f-v1",
+        "source_url": "https://example.invalid/r0810-a03-fixture",
+        "checked_on": "2026-12-04",
+        "credit": "08.10 authored F",
+        "use_basis": "Project-authored isolated fixture",
+        "scope": "Task-owned A03 city-hour test data",
+        "restrictions": "Does not cover CNEMC observations or any other endpoint."
+      }
+    ],
+    "A04": [
+      {
+        "dataset": "Loopback A04 fixture",
+        "version": "r0810-station-city-f-v1",
+        "source_url": "https://example.invalid/r0810-a04-fixture",
+        "checked_on": "2026-12-04",
+        "credit": "08.10 authored F",
+        "use_basis": "Project-authored isolated fixture",
+        "scope": "Task-owned A04 city-station test data",
+        "restrictions": "Does not cover CNEMC observations or any other endpoint."
+      }
+    ],
+    "A05": [
+      {
+        "dataset": "Loopback A05 fixture",
+        "version": "r0810-trend-f-v1",
+        "source_url": "https://example.invalid/r0810-a05-fixture",
+        "checked_on": "2026-12-04",
+        "credit": "08.10 authored F",
+        "use_basis": "Project-authored isolated fixture",
+        "scope": "Task-owned A05 rolling city trend test data",
+        "restrictions": "Does not cover CNEMC observations or any other endpoint."
+      }
+    ],
+    "A07": [
+      {
+        "dataset": "Loopback A07 fixture",
+        "version": "r0810-station-national-f-v1",
+        "source_url": "https://example.invalid/r0810-a07-fixture",
+        "checked_on": "2026-12-04",
+        "credit": "08.10 authored F",
+        "use_basis": "Project-authored isolated fixture",
+        "scope": "Task-owned A07 national station test data",
+        "restrictions": "Does not cover CNEMC observations or any other endpoint."
+      }
+    ]
+  }
+}

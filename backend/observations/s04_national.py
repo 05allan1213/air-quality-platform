@@ -2,8 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from itertools import pairwise
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 from accounts.research_session import SessionCheck
@@ -17,6 +16,8 @@ from django.views.decorators.cache import never_cache
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from .authored_fixture import is_authored_fixture
+from .dataset_reads import collection_runs, uses_batch_source
 from .models import City, CityRevision, Product
 from .normalization import (
     LEVELS,
@@ -24,7 +25,8 @@ from .normalization import (
     STANDARD_2026,
     UNKNOWN_STANDARD,
 )
-from .policy import Denied, Scope
+from .policy import Denied
+from .projection import publication_receipts
 from .queries import pk
 from .s04_city import HOURLY_WINDOWS, _on_source_hour, city_navigation
 from .s04_http import (
@@ -36,7 +38,7 @@ from .s04_http import (
     page_size,
     params,
 )
-from .s04_station import CATALOG, HOUR, HOURLY, synthetic_scope
+from .s04_station import HOUR, HOURLY, synthetic_scope
 from .selection import TICK, ReadContext, Visibility
 
 ROUTE = "national-overview"
@@ -195,24 +197,6 @@ def _city_id_set(rows):
     return set(rows.order_by().values_list("key__city_id", flat=True))
 
 
-def _empty_domain_permitted(ctx, product, *, end, start=None, summary=False):
-    """Authorize an empty national scope independently of any directory entries."""
-    zone = ZoneInfo(product.source_timezone)
-    day_end = (end - TICK).astimezone(zone).date() + timedelta(days=1)
-    if start is not None:
-        cuts = [start.astimezone(zone).date(), day_end]
-    else:
-        days = {day_end}
-        for grant in ctx.grants[product.pk]:
-            days.update(day for day in (grant.data_from, grant.data_until) if day < day_end)
-        cuts = sorted(days)
-    # A wildcard scope requires nationwide permission and is vetoed by any
-    # intersecting restriction. basis() also schedules the end-of-read recheck.
-    return any(
-        ctx.basis(product, Scope("*", "*", "AQI", a, b), summary=summary) for a, b in pairwise(cuts)
-    )
-
-
 def _matching_catalog(catalog, selection, product):
     cities = City.objects.filter(
         pk__in={segment.entity_id for segment in catalog.segments}, source_id=product.source_id
@@ -271,8 +255,9 @@ def _hourly_shares(ctx, product, start, end, standard, window, *, publish):
         or not all(_on_source_hour(product, t) for t in (start, end))
     ):
         raise Denied("invalid_request")
-    summary_use = "national_hourly_share" if publish else True
-    bounds = {"window": window, "start": start, "end": end, "summary": summary_use}
+    if not uses_batch_source(product):
+        raise Denied()
+    bounds = {"window": window, "start": start, "end": end}
     scope = ctx.scope(product, AQI, **bounds)
     rows = _rankable(_hour_series(scope, window, standard))
     counts = {}
@@ -285,12 +270,8 @@ def _hourly_shares(ctx, product, start, end, standard, window, *, publish):
         )
     # An existing but unclassifiable slot differs from an hour without a record
     # in the requested series. Only inspect the authorized observation relation.
-    reported = defaultdict(set)
+    slot_credits = defaultdict(set)
     if publish:
-        # In a positive-denominator slot only comparable cities contribute to
-        # the release. Otherwise the existence of an authorized record explains
-        # no_comparable. Do not expose a missing city's credit in an ok slot.
-        fields = ("key__observed_at_utc", "key__city_id", "key__object_code")
         unclassified = (
             scope.revisions("all")
             .filter(
@@ -301,20 +282,21 @@ def _hourly_shares(ctx, product, start, end, standard, window, *, publish):
             .exclude(key__observed_at_utc__in=counts)
         )
         contributors = (
-            rows.order_by().values_list(*fields).union(unclassified.order_by().values_list(*fields))
+            rows.order_by().values_list("pk").union(unclassified.order_by().values_list("pk"))
         )
-        for at, city, code in contributors:
-            reported[at].add((city, code))
-        catalog = ctx.scope(product, AQI, fields=CATALOG, **bounds)
+        credits = (
+            publication_receipts(product)
+            .filter(city_revision_id__in=contributors)
+            .values_list("city_revision__key__observed_at_utc", "batch__source_reference__credit")
+            .distinct()
+        )
+        for at, credit in credits:
+            slot_credits[at].add(credit or "S03 · project-authored loopback fixture")
     result = []
     zone = ZoneInfo(product.source_timezone)
     for i in range((end - start) // HOUR):
         at = start + i * HOUR
-        segments = [s for s in scope.segments if s.start <= at < s.end]
-        permitted = bool(segments) or _empty_domain_permitted(
-            ctx, product, start=at, end=at + TICK, summary=summary_use
-        )
-        good, total = counts.get(at, (0, 0)) if permitted else (None, None)
+        good, total = counts.get(at, (0, 0))
         result.append(
             {
                 "at": at.astimezone(zone).isoformat(),
@@ -325,45 +307,20 @@ def _hourly_shares(ctx, product, start, end, standard, window, *, publish):
         )
         if publish:
             covered = {"covered_city_count": total, "expected": None, "completeness": "unknown"}
-            credits = set()
-            if permitted:
-                roster_credits = _roster(
-                    ctx,
-                    product,
-                    at,
-                    catalog,
-                    covered,
-                    rows.filter(key__observed_at_utc=at),
-                    window=window,
-                    summary_use=summary_use,
-                )
-                credits.update(roster_credits or ())
-                credits.update(
-                    _credits(ctx, product, segments, reported.get(at, ()), (), summary_use)
-                )
+            _roster(
+                product, at, scope, covered, rows.filter(key__observed_at_utc=at), window=window
+            )
             result[-1].update(
-                rights_attributions=sorted(credits),
-                state=(
-                    "restricted"
-                    if not permitted
-                    else "ok"
-                    if total
-                    else "no_comparable"
-                    if at in reported
-                    else "no_data"
-                ),
+                rights_attributions=sorted(slot_credits[at]),
+                state="ok" if total else "no_comparable" if slot_credits[at] else "no_data",
                 expected=covered["expected"],
                 coverage=covered["completeness"],
             )
     return result
 
 
-def _summary(visible, eligible, rankable, selection):
-    # eligible is restricted to revision IDs in visible. Equal distinct city
-    # counts therefore prove full coverage without a nested anti-join over the
-    # authorized intervals. The uncovered city's count stays private.
-    eligible_count = _city_ids(eligible).distinct().count()
-    coverage_complete = _city_ids(visible).distinct().count() == eligible_count
+def _summary(visible, rankable, selection):
+    covered = _city_ids(visible).distinct().count()
     groups = {}
     if selection.standard in KNOWN:
         groups[selection.standard] = {"ranked_city_count": 0, "distribution": {}}
@@ -375,8 +332,8 @@ def _summary(visible, eligible, rankable, selection):
         group["ranked_city_count"] += item["city_count"]
     return {
         "state": "ok",
-        "covered_city_count": eligible_count if coverage_complete else None,
-        "summary_eligible_city_count": eligible_count,
+        "covered_city_count": covered,
+        "summary_eligible_city_count": covered,
         "groups": groups,
         "expected": None,
         "completeness": "unknown",
@@ -452,17 +409,7 @@ def _page(visible, rankable, selection, after):
     return current, {rid: pos for rid, _, _, pos in ranked}, len(cities) > selection.size
 
 
-def _credits(ctx, product, segments, members, fields, summary_use):
-    for seg in segments:
-        if (seg.entity_id, seg.code) in members:
-            scope = Scope(seg.geography, seg.code, seg.indicator, seg.day_start, seg.day_end)
-            basis = ctx.basis(product, scope, fields, summary=summary_use)
-            yield from basis.attributions
-
-
-def _roster(
-    ctx, product, anchor, catalog, summary, visible, *, window, selection=None, summary_use=True
-):
+def _roster(product, anchor, catalog, summary, visible, *, window, selection=None):
     """Use an independently recorded exact L roster only when its inputs can be disclosed."""
     if (
         anchor is None
@@ -471,32 +418,20 @@ def _roster(
         or (selection is not None and selection.grade is not None)
     ):
         return
-    windows = list(
-        WorkWindow.objects.filter(
-            product=product,
-            scope_key="national",
-            disposed=False,
-            target_start=anchor,
-            target_end=anchor + HOUR,
-            expected__isnull=False,
-        )
-        .exclude(roster_basis="")
-        .values_list("expected", flat=True)[:2]
-    )
+    windows = WorkWindow.objects.filter(
+        product=product,
+        scope_key="national",
+        disposed=False,
+        target_start=anchor,
+        target_end=anchor + HOUR,
+        expected__isnull=False,
+    ).exclude(roster_basis="")
+    if not is_authored_fixture(product):
+        windows = windows.filter(pk__in=collection_runs(product).values("window_id"))
+    windows = list(windows.values_list("expected", flat=True)[:2])
     if len(windows) != 1 or not isinstance(windows[0], dict):
         return
-    allowed = ctx.scope(
-        product,
-        AQI,
-        start=anchor,
-        end=anchor + TICK,
-        window=window,
-        fields=("collection_ledger",),
-        summary=summary_use,
-    )
-    permitted = {(s.entity_id, s.code) for s in allowed.segments} & {
-        (s.entity_id, s.code) for s in catalog.segments if s.start <= anchor < s.end
-    }
+    permitted = {(s.entity_id, s.code) for s in catalog.segments if s.start <= anchor < s.end}
     # WorkWindow.expected is a frozen mapping keyed by entity/observed_at/indicator.
     members = set()
     for key, cell in windows[0].items():
@@ -535,18 +470,6 @@ def _roster(
     summary["completeness"] = (
         "complete" if summary["expected"] == summary["covered_city_count"] else "partial"
     )
-    if summary_use == "national_hourly_share":
-        return {
-            *_credits(ctx, product, allowed.segments, members, ("collection_ledger",), summary_use),
-            *_credits(
-                ctx,
-                product,
-                (s for s in catalog.segments if s.start <= anchor < s.end),
-                members,
-                CATALOG,
-                summary_use,
-            ),
-        }
 
 
 def _project_page(
@@ -697,7 +620,7 @@ def _read_national(user_id, query, session_binding=None):
         else {"end": (selection.as_of or ctx.now) + TICK}
     )
     base = ctx.scope(product, AQI, window=selection.window, **bounds)
-    if not base.permitted and not _empty_domain_permitted(ctx, product, **bounds):
+    if not uses_batch_source(product):
         raise Denied()
     if anchor is None:
         anchor = _hour_rows(base, selection).aggregate(latest=Max("key__observed_at_utc"))["latest"]
@@ -705,63 +628,21 @@ def _read_national(user_id, query, session_binding=None):
             bounds = {"start": anchor, "end": anchor + TICK}
             base = ctx.scope(product, AQI, window=selection.window, **bounds)
 
-    catalog = ctx.scope(product, AQI, window=selection.window, fields=CATALOG, **bounds)
-    filtered = bool(selection.name or selection.geography)
-    requested_catalog = _matching_catalog(catalog, selection, product) if filtered else catalog
-    visible = _hour_rows(base, selection) if anchor else _hour_rows(base, selection).none()
-    # Bind directory eligibility to the same visible revision. A different source code
-    # attached to the city must not make a hidden AQI row participate in name filtering.
-    # Inside this locked product snapshot every scope uses the same identity,
-    # grant-date cuts and instant. Intersect the *whole* segments (including
-    # the code and dates) before asking PostgreSQL for their revision keys.
-    base_segments = set(base.segments)
-    readable_catalog = Visibility(
-        product, [segment for segment in requested_catalog.segments if segment in base_segments]
+    catalog = (
+        _matching_catalog(base, selection, product)
+        if selection.name or selection.geography
+        else base
     )
-    catalog_rows = _hour_rows(readable_catalog, selection)
+    visible = _hour_rows(catalog, selection)
     if anchor is None:
-        catalog_rows = catalog_rows.none()
-    if filtered:
-        visible = visible.filter(key__city_id__in=_city_id_set(catalog_rows))
-    # Authorize the filtered directory scope independently of current observations,
-    # so a permitted city with no row can still yield an authorized empty ranking.
-    ids = {s.entity_id for s in requested_catalog.segments} if filtered else None
-    summary_scope = ctx.scope(product, AQI, ids, window=selection.window, summary=True, **bounds)
-    if filtered:
-        matched = set(requested_catalog.segments)
-        summary_scope = Visibility(product, [s for s in summary_scope.segments if s in matched])
-    summary_permitted = summary_scope.permitted or _empty_domain_permitted(
-        ctx, product, summary=True, **bounds
-    )
-    if not summary_permitted and (
-        selection.order in ("aqi_desc", "aqi_asc") or selection.grade is not None
-    ):
-        raise Denied()
-
-    rankable = None
-    summary = {"state": "unavailable"}
-    if summary_permitted:
-        # Summary segments require the base observation fields as well as
-        # aggregation rights. With a name filter they also carry catalog rights
-        # for that same code. Every eligible revision is therefore visible.
-        eligible = _hour_rows(summary_scope, selection)
-        if anchor is None:
-            eligible = eligible.none()
-        rankable = _rankable(eligible)
-        if selection.grade is not None:
-            rankable = rankable.filter(provenance__grade=selection.grade)
-            visible = eligible = rankable
-        summary = _summary(visible, eligible, rankable, selection)
-        _roster(
-            ctx,
-            product,
-            anchor,
-            catalog,
-            summary,
-            visible,
-            window=selection.window,
-            selection=selection,
-        )
+        visible = visible.none()
+    catalog_rows = visible
+    rankable = _rankable(visible)
+    if selection.grade is not None:
+        rankable = rankable.filter(provenance__grade=selection.grade)
+        visible = rankable
+    summary = _summary(visible, rankable, selection)
+    _roster(product, anchor, base, summary, visible, window=selection.window, selection=selection)
     projection_digest = None
     map_projection = None
     if selection.home:
@@ -799,11 +680,7 @@ def _read_national(user_id, query, session_binding=None):
     ranking = None
     focused = None
     if selection.home:
-        ranking = (
-            _rank_preview(ctx, product, catalog_rows, rankable, selection)
-            if summary_permitted
-            else {"state": "unavailable", "rows": []}
-        )
+        ranking = _rank_preview(ctx, product, catalog_rows, rankable, selection)
         if selection.focus_city is not None:
             focusable = visible if selection.order == "city" else rankable
             if focusable.filter(key__city_id=selection.focus_city).exists():
@@ -870,13 +747,11 @@ def _snapshot_read(user_id, request, project):
         with connection.cursor() as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         result, snapshot = project()
-    # This new READ COMMITTED transaction sees rights and Session changes that
-    # happened while the response projection was being assembled.
+    # Revalidate the caller and any time-limited sample after leaving the snapshot.
     with transaction.atomic():
-        current = ReadContext(user_id, snapshot.products, result["synthetic"])
-        now = SessionCheck(request).now if request is not None else current.now
-        if any(current._decide(key, now) != basis for key, basis in snapshot._checks.items()):
-            raise Denied()
+        if request is not None:
+            SessionCheck(request)
+        snapshot.finish()
     return result
 
 
@@ -893,8 +768,6 @@ def _read_hourly(user_id, query):
     product = ctx.products[product.pk]
     start, end = instant(values["start"]), instant(values["end"])
     pts = _hourly_shares(ctx, product, start, end, selected.standard, selected.window, publish=True)
-    if all(point["state"] == "restricted" for point in pts):
-        raise Denied()
     ctx.finish()
     return {
         "product": product.pk,

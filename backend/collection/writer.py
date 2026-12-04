@@ -1,5 +1,6 @@
 """Atomic chunks from a single in-memory response. Recovery never replays its bytes."""
 
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import timedelta
 
@@ -8,10 +9,12 @@ from observations import revisions
 from observations.catalog import resolve, resolve_city
 from observations.models import Batch, QualityIssue, Receipt
 from observations.policy import Denied, Scope, clock
-from observations.quality_events import QUALITY_DETAIL, check_detail, record_run_issue
+from observations.quality_events import record_run_issue
 
 from .adapters import WireError
 from .admission import cell_key, data_scope
+from .current_catalog import register_current_cities
+from .current_stations import register_current_stations, uses_current_station_catalog
 from .models import RunItem
 from .services import LEASE, authorized, fence, guard_update, locked, terminal
 
@@ -67,24 +70,44 @@ def batch_for(run):
 def manifest(run_id, owner, parsed):
     run = locked(run_id)
     fence(run, owner)
-    caps = authorized(run)
+    authorized(run)
     if run.request_state != "responded" or run.manifest_count is not None:
         raise Denied("invalid_manifest")
     cells = {}
     problems = set(parsed.issues)
+    rejected = defaultdict(list)
+    current_station = uses_current_station_catalog(run)
+    city_conflicts = (
+        register_current_cities(run, parsed.rows)
+        if run.job.product.national_publication or (current_station and run.endpoint == "A07")
+        else {}
+    )
+    station_conflicts = (
+        register_current_stations(run, parsed.rows, city_conflicts) if current_station else {}
+    )
+    for ordinal, reason in parsed.rejected_rows:
+        rejected[reason].append(ordinal)
+    from observations.national_source import local_sample
+
+    sample_aqi_only = run.endpoint == "A01" and local_sample(run.source_reference)
     for row in parsed.rows:
         try:
+            if issue := station_conflicts.get(row.object_code) or city_conflicts.get(row.city_code):
+                raise Denied(issue)
             entity, _ = identify(run, row)
         except Denied as exc:
             if run.job.product.shape == "C":
                 raise WireError(exc.code, responded=True) from None
             problems.add(exc.code)
+            rejected[exc.code].append(row.ordinal)
             continue
         selected = False
         for value in row.fields:
+            if sample_aqi_only and value.indicator != "AQI":
+                continue
             key = cell_key(entity.pk, row.time.observed_at_utc, value.indicator)
             if run.window.expected is not None and key not in run.window.expected:
-                # Legacy F profiles use the roster as their processing selector. CNEMC
+                # S03 fixture profiles use the roster as their processing selector. CNEMC
                 # already projected the separate, frozen processing selection in parse().
                 if not run.endpoint:
                     problems.add("outside_roster")
@@ -101,17 +124,12 @@ def manifest(run_id, owner, parsed):
     run.save(update_fields=["manifest_count"])
     if problems:
         scope = data_scope(run.job, run.window.target_start, run.window.target_end)
-        try:
-            check_detail(run.job.product, scope, clock())
-        except Denied:
-            pass
-        else:
-            for code in sorted(problems):
-                record_run_issue(run, code, scope, batch=batch_for(run), rule=1)
-            check_detail(run.job.product, scope, clock())
+        for code in sorted(problems):
+            issue = record_run_issue(run, code, scope, batch=batch_for(run), rule=1)
+            if issue and code in rejected:
+                issue.scope["source_rows"] = sorted(rejected[code])
+                issue.save(update_fields=["scope"])
     authorized(run)
-    if caps[2]:
-        run.rights_boundary = min(caps[2], run.rights_boundary or caps[2])
     guard_update(run, owner, lease_until=clock() + LEASE)
     anomaly = bool(problems - {"outside_target", "outside_roster"}) or any(
         measurement.issue for cell in cells.values() for _, measurement in cell.values
@@ -133,9 +151,11 @@ def chunks(cells):
         yield current
 
 
-def metadata(ctx, data, row, geo):
-    day = data.time.source_local_date
-    scope = Scope(geo, data.object_code, data.indicator, day, day + timedelta(days=1))
+def metadata(product, data, row):
+    from observations.national_source import local_sample
+
+    if product.national_publication and local_sample(product.source_reference):
+        return None  # The canonical timestamp and normalized AQI already identify the local sample.
     values = {"source_time": data.time.source_time}
     if data.indicator == "AQI":
         values.update(
@@ -143,16 +163,7 @@ def metadata(ctx, data, row, geo):
             source_grade=row.source_grade,
             primary_pollutant=row.primary_pollutant,
         )
-    result = {}
-    for name, value in values.items():
-        if value is None or value == "":
-            continue
-        try:
-            revisions.check(ctx, "retain_normalized", scope, {name})
-        except Denied:
-            continue
-        result[name] = value
-    return result or None
+    return {name: v for name, v in values.items() if v not in (None, "")}
 
 
 def write_cell(ctx, run, cell, ordinal):
@@ -169,12 +180,6 @@ def write_cell(ctx, run, cell, ordinal):
     )
     day = row.time.source_local_date
     scope = Scope(geo, row.object_code, field.indicator, day, day + timedelta(days=1))
-    try:
-        revisions.check(ctx, "retain_normalized", scope, QUALITY_DETAIL)
-    except Denied:
-        detailed = False
-    else:
-        detailed = True
     item = RunItem.objects.create(
         run=run,
         window=run.window,
@@ -186,17 +191,16 @@ def write_cell(ctx, run, cell, ordinal):
         generation=run.generation,
         accepted=accepted,
         status=status,
-        reason=(rejected or ("" if good else field.issue)) if detailed else "",
+        reason=rejected or ("" if good else field.issue),
     )
-    if detailed:
-        for code in sorted({m.issue for _, m in cell.values if m.data is None and m.issue}):
-            record_run_issue(run, code, scope, item=item, batch=ctx.batch, rule=1)
+    for code in sorted({m.issue for _, m in cell.values if m.data is None and m.issue}):
+        record_run_issue(run, code, scope, item=item, batch=ctx.batch, rule=1)
     for r, data in good:
         if r != row and identify(run, r, for_write=True)[0].pk != cell.entity_id:
             raise Denied("identity_changed")
-        details = metadata(ctx, data, r, geo)
+        details = metadata(ctx.product, data, r)
         # Original representations and optional source text belong to this reading.
-        # Canonical provenance avoids manufacturing a revision after field withdrawal.
+        # A change in the original representation alone is not a new revision.
         data = replace(
             data,
             source_description="",
@@ -216,9 +220,7 @@ def write_cell(ctx, run, cell, ordinal):
         receipt.collection_item = item
         receipt.collection_metadata = details
         receipt.save(update_fields=["collection_item", "collection_metadata"])
-        if detailed and (
-            data.issue or outcome in {"late", "same_version_conflict", "unordered_conflict"}
-        ):
+        if data.issue or outcome in {"late", "same_version_conflict", "unordered_conflict"}:
             key_field = revisions.tables(ctx.product.level)[3]
             linked = QualityIssue.objects.filter(
                 batch=ctx.batch, run=None, run_item=None, **{key_field: key}
@@ -279,9 +281,7 @@ def commit_chunk(run_id, owner, cells, ordinal, last, *, response_anomaly):
             run.job.product,
             run.executor_id,
             batch_for(run),
-            list(run.job.product.usegrant_set.filter(revoked_at=None)),
-            set(),
-            collection=True,
+            current_collection_input=True,
         )
         revisions.lock_stations(
             ctx.product,

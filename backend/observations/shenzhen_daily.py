@@ -1,10 +1,11 @@
-"""Import the Shenzhen open-data city's AQI day projection from a local private file."""
+"""Import the publisher's Shenzhen city AQI report-day projection."""
 
 import json
 import os
 import stat
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal, DecimalException
 from zoneinfo import ZoneInfo
 
 SOURCE = "opendata.shenzhen"
@@ -18,7 +19,6 @@ CATALOGUE = "https://opendata.sz.gov.cn/data/dataSet/toDataDetails/29200_0100360
 TERMS = "https://opendata.sz.gov.cn/maintenance/forward/toTermOfService"
 ZONE = ZoneInfo("Asia/Shanghai")
 DAY = timedelta(days=1)
-METADATA = {"source_time", "source_description"}
 MAX_INPUT_BYTES = 16_384
 MAX_ROWS = 50
 GEOGRAPHY = "shenzhen"
@@ -27,6 +27,206 @@ ATTRIBUTION_PARTS = (PROVIDER, PUBLISHER, CATALOGUE, TERMS)
 ATTRIBUTION = " · ".join((*ATTRIBUTION_PARTS, "处理：仅投影深圳市地方日 AQI 与来源等级"))
 AUDIT_KIND = "observation_batch"
 AUDIT_ACTION = "import_shenzhen_daily"
+
+DATASET = "shenzhen-city-aqi-daily"
+SOURCE_VERSION = "29200-01003608-2026-12-04"
+SOURCE_MATERIAL = {
+    "dataset": DATASET,
+    "version": SOURCE_VERSION,
+    "source_url": CATALOGUE,
+    "checked_on": date(2026, 12, 4),
+    "credit": ATTRIBUTION,
+    "use_basis": f"{TERMS} · 第四项（一）1、3、6及（二）2、6",
+    "scope": "无条件开放预览。全市地方日 AQI 和来源等级的最小投影，供本地研究与展示。",
+    "restrictions": "注明平台与发布者。禁止转让数据资源和未经许可的镜像。资源下线后停止留存和使用。",
+}
+ORIGIN = "https://opendata.sz.gov.cn"
+TABLE = "SZSHQYKQZLRSJ102035_EXQ"
+RESOURCE_TITLE = "深圳市市和区域空气质量日数据"
+SAMPLE_METADATA = {
+    "publisher": PUBLISHER,
+    "source_resource_id": RESOURCE,
+    "access_classification": "无条件开放",
+    "catalogue_href": CATALOGUE,
+    "terms_href": TERMS,
+    "source_tz": ZONE.key,
+    "aqi_standard_basis": None,
+    "http_method": "GET",
+    "http_status": 200,
+}
+
+
+def is_shenzhen_daily(product):
+    return (
+        product.source.namespace == SOURCE
+        and product.source.publisher == PUBLISHER
+        and product.code == PRODUCT
+        and (product.family, product.shape, product.level, product.synthetic)
+        == ("D", "D", "city", False)
+        and product.source_timezone == ZONE.key
+        and product.evidence == CATALOGUE
+    )
+
+
+def shenzhen_references(source):
+    from .models import SourceReference
+
+    return SourceReference.objects.filter(source=source, **SOURCE_MATERIAL)
+
+
+def is_shenzhen_import_batch(product, batch):
+    return (
+        batch is not None
+        and is_shenzhen_daily(product)
+        and batch.product_id == product.pk
+        and batch.profile == PROFILE
+        and not batch.redacted
+        and batch.source_reference_id is not None
+        and shenzhen_references(product.source).filter(pk=batch.source_reference_id).exists()
+    )
+
+
+def shenzhen_receipt_lineage(product):
+    from django.db.models import Q
+
+    return Q(
+        batch__redacted=False,
+        batch__profile=PROFILE,
+        batch__source_reference_id__in=shenzhen_references(product.source).values("pk"),
+        batch__collection_run__isnull=True,
+        collection_item__isnull=True,
+        locator__isnull=True,
+        city_revision__raw_value__isnull=True,
+        city_revision__raw_unit__isnull=True,
+        city_revision__key__city__source_id=product.source_id,
+        city_revision__key__object_code=CITY,
+        city_revision__key__indicator="AQI",
+        city_revision__key__report_kind="daily",
+        city_revision__key__window_definition="local_daily",
+        city_revision__key__standard_series="unknown",
+    )
+
+
+async def preview_request(method, path, limit, *, payload):
+    """The publisher serves JSON as UTF-8 text/plain on both fixed preview endpoints."""
+    import asyncio
+
+    import httpx
+    from collection.adapters.transport import WireError
+
+    method_arguments = {"data" if method == "POST" else "params": payload}
+    try:
+        async with (
+            asyncio.timeout(15),
+            httpx.AsyncClient(
+                trust_env=False,
+                follow_redirects=False,
+                verify=True,
+                timeout=httpx.Timeout(connect=3, read=5, write=5, pool=1),
+            ) as client,
+            client.stream(
+                method,
+                ORIGIN + path,
+                headers={"Accept": "application/json, text/plain", "Accept-Encoding": "identity"},
+                **method_arguments,
+            ) as response,
+        ):
+            if response.status_code != 200:
+                raise WireError("preview_unavailable", responded=True)
+            media_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            if (
+                media_type not in {"application/json", "text/plain"}
+                or response.headers.get("Content-Encoding", "identity").strip().lower()
+                != "identity"
+            ):
+                raise WireError("invalid_preview_document", responded=True)
+            body = bytearray()
+            async for chunk in response.aiter_raw():
+                if len(body) + len(chunk) > limit:
+                    raise WireError("response_too_large", responded=True)
+                body.extend(chunk)
+            return bytes(body), datetime.now(UTC)
+    except (TimeoutError, httpx.TimeoutException):
+        raise WireError("timeout") from None
+    except httpx.TransportError:
+        raise WireError("preview_transport_unavailable") from None
+
+
+def fetch_preview():
+    """Use the publisher's documented preview flow, keeping the response in memory."""
+    import asyncio
+
+    catalogue, _ = asyncio.run(
+        preview_request(
+            "POST",
+            "/data/catalog/selectDataCatalogByResId",
+            2**17,
+            payload={"resId": RESOURCE},
+        )
+    )
+    expected = {
+        "resId": RESOURCE,
+        "officeName": PUBLISHER,
+        "resTitle": RESOURCE_TITLE,
+        "openLevelName": SAMPLE_METADATA["access_classification"],
+        "sourceTableName": TABLE,
+    }
+    try:
+        entry = json.loads(catalogue)
+    except (ValueError, UnicodeError):
+        raise InvalidSnapshot("invalid_source_catalogue") from None
+    validation(
+        isinstance(entry, dict) and all(entry.get(key) == value for key, value in expected.items()),
+        "source_catalogue_changed",
+    )
+    body, captured = asyncio.run(
+        preview_request(
+            "GET",
+            "/data/dataSet/getPreviewData",
+            2**18,
+            payload={"resId": RESOURCE, "tableName": TABLE},
+        )
+    )
+    try:
+        preview = json.loads(body, parse_float=Decimal)
+        validation(isinstance(preview, list) and 0 < len(preview) <= MAX_ROWS, "invalid_preview")
+        rows = []
+        for row in preview:
+            validation(isinstance(row, dict), "invalid_preview")
+            code, name = row.get("CDBM"), row.get("CDMC")
+            if code != CITY and name != CITY_NAME:
+                continue
+            validation((code, name) == (CITY, CITY_NAME), "city_scope_mismatch")
+            aqi = row["AQI"]
+            if isinstance(aqi, str) and aqi.isascii() and 1 <= len(aqi) <= 3 and aqi.isdigit():
+                aqi = int(aqi)
+            validation(
+                (type(aqi) is int and 0 <= aqi <= 500)
+                or (
+                    isinstance(aqi, Decimal)
+                    and aqi.is_finite()
+                    and 0 <= aqi <= 500
+                    and aqi == aqi.to_integral_value()
+                ),
+                "invalid_aqi",
+            )
+            rows.append(
+                {
+                    "city_source_code": code,
+                    "city_source_name": name,
+                    "local_report_date": datetime.fromisoformat(row["JCSJ"]).date().isoformat(),
+                    "source_monitoring_time": row["JCSJ"],
+                    "source_update_time": row["UPDATETIME"],
+                    "aqi": int(aqi),
+                    "source_quality_text": row["KQDJ"],
+                }
+            )
+        sample = SAMPLE_METADATA | {"obtained_at_utc": captured.isoformat(), "rows": rows}
+        return _parse_snapshot(sample)
+    except InvalidSnapshot:
+        raise
+    except (KeyError, ValueError, TypeError, OverflowError, DecimalException):
+        raise InvalidSnapshot("invalid_preview") from None
 
 
 def read_private_sample(path):
@@ -56,42 +256,17 @@ class InvalidSnapshot(ValueError):
 
 def load_sample(contents):
     try:
-        return _parse_snapshot(contents)
+        return _parse_snapshot(json.loads(contents))
     except InvalidSnapshot:
         raise
     except (ValueError, KeyError, TypeError, OverflowError):
         raise InvalidSnapshot("invalid_shenzhen_snapshot") from None
 
 
-def _parse_snapshot(contents):
-    sample = json.loads(contents)
+def _parse_snapshot(sample):
     validation(isinstance(sample, dict), "invalid_input")
     validation(
-        {
-            key: sample.get(key)
-            for key in (
-                "publisher",
-                "source_resource_id",
-                "access_classification",
-                "catalogue_href",
-                "terms_href",
-                "source_tz",
-                "aqi_standard_basis",
-                "http_method",
-                "http_status",
-            )
-        }
-        == {
-            "publisher": PUBLISHER,
-            "source_resource_id": RESOURCE,
-            "access_classification": "无条件开放",
-            "catalogue_href": CATALOGUE,
-            "terms_href": TERMS,
-            "source_tz": ZONE.key,
-            "aqi_standard_basis": None,
-            "http_method": "GET",
-            "http_status": 200,
-        },
+        all(key in sample and sample[key] == value for key, value in SAMPLE_METADATA.items()),
         "unknown_provenance",
     )
     obtained_at = datetime.fromisoformat(sample["obtained_at_utc"])
@@ -148,84 +323,49 @@ def _parse_snapshot(contents):
     return obtained_at, rows
 
 
-def product_id():
-    from observations.models import Product
-
-    return (
-        Product.objects.filter(source__namespace=SOURCE, code=PRODUCT)
-        .values_list("pk", flat=True)
-        .first()
-    )
-
-
-def require_daily_product(product):
-    from observations.policy import Denied
-
-    if (
-        (product.family, product.shape, product.level, product.synthetic)
-        != ("D", "D", "city", False)
-        or product.source_timezone != ZONE.key
-        or product.source.publisher != PUBLISHER
-        or product.evidence != CATALOGUE
-        or not all(text in product.attribution for text in ATTRIBUTION_PARTS)
-    ):
-        raise Denied("product_mismatch")
-
-
 def import_file(operator_id, path, *, date_from, date_until):
-    """Import an authorized city AQI projection through the locked revision service."""
+    """Import a checked, private copy of the publisher's AQI preview projection."""
+    from .policy import Denied, actor
+
+    actor(operator_id, "import_history")
+    if type(date_from) is not date or type(date_until) is not date or date_from >= date_until:
+        raise Denied("invalid_declared_dates")
+    captured, rows = load_sample(read_private_sample(path))
+    if any(not date_from <= day < date_until for day in rows):
+        raise Denied("file_outside_declared_dates")
+    return import_rows(operator_id, captured, rows, reason="verified_daily_source_file")
+
+
+def import_preview(operator_id):
+    from .policy import actor
+
+    actor(operator_id, "import_history")
+    captured, rows = fetch_preview()
+    return import_rows(operator_id, captured, rows, reason="daily_source_preview")
+
+
+def import_rows(operator_id, captured, rows, *, reason):
     from accounts.governance import receipt
     from django.db import transaction
 
-    from observations.catalog import resolve
-    from observations.models import Batch
-    from observations.normalization import BatchContext, ProductProfile, normalize
-    from observations.policy import REQUIRED, Denied, Scope, actor, clock, locked_product
-    from observations.revisions import (
-        Candidate,
-        WriteContext,
-        apply_observation,
-        check,
-        finish,
-        locate,
-    )
+    from .models import Batch
+    from .normalization import BatchContext, ProductProfile, normalize
+    from .policy import Denied, actor, clock
+    from .revisions import Candidate, WriteContext, apply_observation, finish
+    from .shenzhen_catalog import ensure_city, register_product
 
     with transaction.atomic():
         actor(operator_id, "import_history")
-        if type(date_from) is not date or type(date_until) is not date or date_from >= date_until:
-            raise Denied("invalid_declared_dates")
-        product = locked_product(product_id())
-        require_daily_product(product)
-        ctx = WriteContext(
-            product,
-            operator_id,
-            None,
-            list(product.usegrant_set.filter(revoked_at__isnull=True)),
-            set(),
-            issued_at=clock(),
-        )
-        required_uses = (
-            ("acquire_file", {"normalized"}),
-            ("process_local", {"normalized"}),
-            ("retain_normalized", REQUIRED | METADATA),
-        )
-        declared = Scope(GEOGRAPHY, CITY, "AQI", date_from, date_until)
-        for operation, fields in required_uses:
-            check(ctx, operation, declared, fields)
-        check(ctx, "retain_normalized", replace(declared, indicator="*"), {"catalog"})
-        captured, rows = load_sample(read_private_sample(path))
-        if any(not date_from <= day < date_until for day in rows):
-            raise Denied("file_outside_declared_dates")
+        issued = clock()
+        if captured > issued:
+            raise Denied("invalid_acquisition_time")
+        product = register_product()
+        city = ensure_city(product, sorted(rows))
         profile = ProductProfile(
             "D", ZONE.key, "Shenzhen catalogue daily civil date", "local_daily"
         )
-        if captured > ctx.issued_at:
-            raise Denied("invalid_acquisition_time")
         candidates = []
         for day, row in sorted(rows.items()):
-            scope = Scope(GEOGRAPHY, CITY, "AQI", day, day + DAY)
-            for operation, fields in required_uses:
-                check(ctx, operation, scope, fields)
             datum = normalize(
                 profile,
                 {
@@ -238,59 +378,39 @@ def import_file(operator_id, path, *, date_from, date_until):
                 },
                 BatchContext(captured),
             )
-            city, geography = resolve(
-                product,
-                CITY,
-                datum.time.window_start,
-                datum.time.window_start,
-                datum.time.window_end,
-            )
-            if (city.name, geography) != (CITY_NAME, GEOGRAPHY):
-                raise Denied("city_scope_mismatch")
-            # The input has normalized AQI only. Its derived parser fields are not originals.
             datum = replace(datum, raw_value=None, raw_unit=None, row_locator=None)
             candidates.append(Candidate(datum))
-        # The product lock serializes captures. Reuse acquisition provenance as the batch key.
-        batch, created = Batch.objects.get_or_create(
-            product=product,
-            profile=PROFILE,
-            fetched_at=captured,
-            redacted=False,
-            defaults={"source_reference_id": product.source_reference_id},
+        # The source lock serializes captures. Retain the identity of pre-V4 imports on replay.
+        previous = list(
+            Batch.objects.filter(
+                product=product, profile=PROFILE, fetched_at=captured, redacted=False
+            )[:2]
         )
-        ctx.batch = batch
+        if len(previous) > 1:
+            raise Denied("batch_conflict")
+        created = not previous
+        batch = (
+            previous[0]
+            if previous
+            else Batch.objects.create(
+                product=product,
+                profile=PROFILE,
+                fetched_at=captured,
+                identity=f"capture:{captured.isoformat()}",
+                source_reference_id=product.source_reference_id,
+            )
+        )
+        ctx = WriteContext(product, operator_id, batch)
         if created:
             for i, candidate in enumerate(candidates, 1):
                 apply_observation(ctx, candidate, i)
         else:
-            receipts = list(batch.receipts.select_related("city_revision__key").order_by("ordinal"))
-            if len(receipts) != len(candidates):
-                raise Denied("batch_conflict")
-            for candidate, batch_row in zip(candidates, receipts, strict=True):
-                _, identity, _ = locate(ctx, candidate)
-                datum = candidate.data
-                revision = batch_row.city_revision
-                if revision is None or (
-                    revision.key.city_id,
-                    revision.key.local_report_date,
-                    revision.value,
-                    revision.source_description,
-                ) != (
-                    identity["city"].pk,
-                    datum.time.local_report_date,
-                    datum.value,
-                    datum.source_description,
-                ):
-                    raise Denied("batch_conflict")
+            verify_replay(batch, city, candidates)
         finish(ctx)
         if created:
             receipt(
                 operator_id,
-                {
-                    "action": AUDIT_ACTION,
-                    "reason_code": "authorized_daily_source_file",
-                    "request_id": None,
-                },
+                {"action": AUDIT_ACTION, "reason_code": reason, "request_id": None},
                 AUDIT_KIND,
                 batch.pk,
                 "absent",
@@ -300,3 +420,30 @@ def import_file(operator_id, path, *, date_from, date_until):
                 origin="local_management_command",
             )
         return batch, created
+
+
+def verify_replay(batch, city, candidates):
+    from .policy import Denied
+
+    receipts = list(batch.receipts.select_related("city_revision__key").order_by("ordinal"))
+    if len(receipts) != len(candidates):
+        raise Denied("batch_conflict")
+    for ordinal, (candidate, entry) in enumerate(zip(candidates, receipts, strict=True), 1):
+        datum = candidate.data
+        revision = entry.city_revision
+        if revision is None or (
+            entry.ordinal,
+            revision.key.city_id,
+            revision.key.product_id,
+            revision.key.local_report_date,
+            revision.value,
+            revision.source_description,
+        ) != (
+            ordinal,
+            city.pk,
+            batch.product_id,
+            datum.time.local_report_date,
+            datum.value,
+            datum.source_description,
+        ):
+            raise Denied("batch_conflict")

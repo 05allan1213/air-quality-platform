@@ -1,25 +1,29 @@
 """Idempotent, offline CNEMC registration from an operator's bounded private manifest."""
 
 import re
-from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime
 
 from django.db import transaction
+from observations.cnemc_sources import source_material
+from observations.dataset_reads import national_catalog
 from observations.models import (
+    Batch,
     City,
     CityIdentifier,
     Product,
     SiteEpoch,
     Source,
+    SourceReference,
     Station,
     StationIdentifier,
 )
-from observations.policy import OPERATIONS, Denied, Scope, actor, applicable, clock, register_grant
+from observations.policy import Denied, actor, clock
 from psycopg.types.range import Range
 
 from . import cnemc_jobs
 from .adapters import cnemc
 from .admission import validate_limits
+from .models import Job, Run
 from .services import register_job
 
 
@@ -55,70 +59,29 @@ def moment(value):
         raise Denied("invalid_manifest") from None
 
 
-def grant(actor_id, product, value, allocation):
-    required = {
-        "operation",
-        "audience",
-        "geography",
-        "object_code",
-        "indicator",
-        "data_from",
-        "data_until",
-        "fields",
-        "terms",
-        "terms_version",
-        "valid_from",
-    }
-    optional = {
-        "valid_until",
-        "retain_until",
-        "expiry_mode",
-        "restrictions",
-        "effect",
-        "attribution",
-        "collection_limits",
-        "endpoints",
-        "max_total_requests",
-    }
-    schema(value, required, optional)
-    terms = dict(value)
-    for k in ("valid_from", "valid_until", "retain_until"):
-        if k in terms and terms[k] is not None:
-            terms[k] = moment(terms[k])
-    for k in ("data_from", "data_until"):
-        terms[k] = date.fromisoformat(text(terms[k], 10))
-    for k in ("geography", "object_code", "indicator", "terms_version"):
-        text(terms[k])
-    text(terms["terms"], 512)
-    if terms["operation"] not in OPERATIONS or OPERATIONS[terms["operation"]] != terms["audience"]:
-        raise Denied("invalid_grant")
-    if terms["operation"] == "acquire_online":
-        endpoints = sequence(terms.get("endpoints", []), 6)
-        allowed = {cnemc.PRODUCTS[product.code]}
-        if product.code == "station-national-hour":
-            allowed.add("A10")
-        if not endpoints or not all(isinstance(ep, str) and ep in allowed for ep in endpoints):
-            raise Denied("invalid_grant")
-        terms["endpoints"] = sorted(set(endpoints))
-        if terms.get("effect", "allow") == "allow":
-            validate_limits(terms.get("collection_limits"))
-        cap = terms.get("max_total_requests")
-        if cap is not None and (type(cap) is not int or not 1 <= cap <= 2**31 - 1):
-            raise Denied("invalid_grant")
-        if cap is not None:
-            terms["validation_allocation"] = (
-                {"basis": terms["terms_version"], "total": cap}
-                if allocation is None
-                else allocation
+def dataset_reference(product, value):
+    from observations.national_source import check_sample_access, local_sample, publication_material
+
+    schema(value, {"dataset", "version"})
+    value = {k: text(v) for k, v in value.items()}
+    source = product.source
+    endpoint = cnemc.PRODUCTS[product.code]
+    materials = (
+        publication_material().get(source.namespace, ())
+        if endpoint == "A01"
+        else source_material(product, endpoint)
+    )
+    for material in materials:
+        if (material["dataset"], material["version"]) == (value["dataset"], value["version"]):
+            if endpoint == "A01" and local_sample(SourceReference(**value)):
+                check_sample_access()
+            ref, _ = SourceReference.objects.get_or_create(
+                source=source, **value, defaults=material
             )
-    elif any(k in terms for k in ("endpoints", "collection_limits", "max_total_requests")):
-        raise Denied("invalid_grant")
-    matches = list(product.usegrant_set.filter(**terms)[:2])
-    if matches and matches[0].validation_disabled:
-        raise Denied("validation_grant_disabled")
-    if len(matches) > 1 or matches and matches[0].revoked_at:
-        raise Denied("registration_conflict")
-    return matches[0] if matches else register_grant(actor_id, product.pk, **terms)
+            if any(getattr(ref, field) != item for field, item in material.items()):
+                raise Denied("source_material_mismatch")
+            return ref
+    raise Denied("source_scope_unverified")
 
 
 def catalog_period(row):
@@ -127,21 +90,6 @@ def catalog_period(row):
     if hi and hi <= lo:
         raise Denied("invalid_catalog")
     return Range(lo, hi, "[)")
-
-
-def check_catalog(product, code, geography, period, *, coordinates=False):
-    zone = ZoneInfo(cnemc.TIMEZONE)
-    lo = period.lower.astimezone(zone).date()
-    hi = (
-        ((period.upper - timedelta(microseconds=1)).astimezone(zone).date() + timedelta(days=1))
-        if period.upper
-        else date.max
-    )
-    scope = Scope(geography, code, "*", lo, hi)
-    now = clock()
-    applicable(product, "retain_normalized", scope, cnemc_jobs.CATALOG, now)
-    if coordinates:
-        applicable(product, "retain_normalized", scope, {"coordinates"}, now)
 
 
 def identifier(source, code, period, model):
@@ -177,7 +125,14 @@ def catalog(source, products, cities, stations):
             if (code, period.lower) in seen:
                 raise Denied("duplicate_catalog_entry")
             seen.add((code, period.lower))
-            product = products[row["product"]]
+            product = products.get(text(row["product"]))
+            if product is None:
+                raise Denied("invalid_manifest")
+            # A city/station publication is not independent evidence for hand-entered history.
+            if not product.synthetic and not (
+                product.national_publication and product.current_publication
+            ):
+                raise Denied("catalog_requires_independent_evidence")
             if not station:
                 geo = text(row["geography"])
                 if not product.synthetic and not re.fullmatch(r"[0-9]{6}", code):
@@ -186,9 +141,11 @@ def catalog(source, products, cities, stations):
                 if place_id:
                     from observations.national_places import verified_place
 
-                    if product.level != "city" or verified_place(code, name, place_id) is None:
+                    if (
+                        not product.national_publication
+                        or verified_place(code, name, place_id, at=period.lower) is None
+                    ):
                         raise Denied("invalid_map_identity")
-                check_catalog(product, code, geo, period, coordinates=bool(place_id))
                 ident = identifier(source, code, period, CityIdentifier)
                 if ident:
                     if (ident.city.name, ident.city.geography, ident.evidence) != (
@@ -201,7 +158,10 @@ def catalog(source, products, cities, stations):
                         if ident.map_place_id:
                             raise Denied("catalog_conflict")
                         ident.map_place_id = place_id
-                        ident.save(update_fields=["map_place_id"])
+                        ident.map_valid_from = (
+                            period.lower if product.national_publication else None
+                        )
+                        ident.save(update_fields=["map_place_id", "map_valid_from"])
                 else:
                     city = City.objects.create(source=source, name=name, geography=geo)
                     CityIdentifier.objects.create(
@@ -210,7 +170,11 @@ def catalog(source, products, cities, stations):
                         code=code,
                         active_period=period,
                         evidence=evidence,
+                        source_reference_id=product.source_reference_id,
                         map_place_id=place_id,
+                        map_valid_from=period.lower
+                        if product.national_publication and place_id
+                        else None,
                     )
             else:
                 city = (
@@ -225,7 +189,6 @@ def catalog(source, products, cities, stations):
                 )
                 if not city or product.level != "station":
                     raise Denied("identity_unresolved")
-                check_catalog(product, code, city.city.geography, period)
                 ident = identifier(source, code, period, StationIdentifier)
                 if ident:
                     if (
@@ -244,6 +207,7 @@ def catalog(source, products, cities, stations):
                     StationIdentifier.objects.create(
                         source=source,
                         station=st,
+                        source_reference_id=product.source_reference_id,
                         code=code,
                         active_period=period,
                         evidence=evidence,
@@ -251,6 +215,7 @@ def catalog(source, products, cities, stations):
                     SiteEpoch.objects.create(
                         station=st,
                         city=city.city,
+                        source_reference_id=product.source_reference_id,
                         name=name,
                         active_period=period,
                         location_evidence=evidence,
@@ -261,12 +226,13 @@ def catalog(source, products, cities, stations):
 @transaction.atomic
 def install(actor_id, manifest):
     actor(actor_id, "manage_collection")
-    actor(actor_id, "manage_grants")
     schema(
         manifest,
         {"namespace", "collection_limits", "products"},
         {"cities", "stations", "jobs", "validation_allocation"},
     )
+    if "validation_allocation" in manifest:
+        raise Denied("obsolete_validation_allocation")
     namespace = manifest["namespace"]
     if namespace not in ("cnemc", "cnemc.fixture"):
         raise Denied("invalid_manifest")
@@ -280,12 +246,34 @@ def install(actor_id, manifest):
         },
     )
     source = Source.objects.select_for_update().get(pk=source.pk)
-    if source.collection_limits != limits:
+    initialize_limits = source.collection_limits is None
+    if initialize_limits:
+        existing = Product.objects.select_for_update().filter(source=source)
+        placeholder = existing.filter(code="city-list-hour").first()
+        if (
+            namespace != "cnemc"
+            or source.publisher != "CNEMC"
+            or source.collection_pause
+            or source.collection_resume_after
+            or placeholder is None
+            or not national_catalog(placeholder)
+            or placeholder.source_reference_id is not None
+            or placeholder.collection_pause
+            or existing.exclude(pk=placeholder.pk).exists()
+            or SourceReference.objects.filter(source=source).exists()
+            or Job.objects.filter(product__source=source).exists()
+            or Run.objects.filter(window__product__source=source).exists()
+            or Batch.objects.filter(product__source=source).exists()
+        ):
+            raise Denied("registration_conflict")
+    elif source.collection_limits != limits:
         raise Denied("registration_conflict")
-    products, grants, jobs = {}, {}, []
+    products, jobs = {}, []
     for item in sequence(manifest["products"], len(cnemc.PRODUCTS)):
-        schema(item, {"code", "evidence", "attribution", "grants"})
-        code = item["code"]
+        if isinstance(item, dict) and "grants" in item:
+            raise Denied("select_dataset_reference")
+        schema(item, {"code", "evidence", "attribution", "source_reference"})
+        code = text(item["code"])
         if code not in cnemc.PRODUCTS or code in products:
             raise Denied("invalid_manifest")
         contract = cnemc.ENDPOINTS[cnemc.PRODUCTS[code]]
@@ -303,20 +291,15 @@ def install(actor_id, manifest):
         if any(getattr(p, k) != v for k, v in config.items()):
             raise Denied("registration_conflict")
         products[code] = p
-        grants[code] = [
-            grant(actor_id, p, g, manifest.get("validation_allocation"))
-            for g in sequence(item["grants"], 4096)
-        ]
-    bounded = [g for rows in grants.values() for g in rows if g.max_total_requests]
-    if len(bounded) > 1 or "validation_allocation" in manifest:
-        allocation = manifest.get("validation_allocation")
-        schema(allocation, {"basis", "total"})
-        if (
-            not text(allocation["basis"], 240)
-            or type(allocation["total"]) is not int
-            or sum(g.max_total_requests for g in bounded) > allocation["total"]
-        ):
-            raise Denied("invalid_validation_allocation")
+        ref = dataset_reference(p, item["source_reference"])
+        if p.source_reference_id != ref.pk:
+            p.source_reference = ref
+            p.save(update_fields=["source_reference"])
+    if initialize_limits:
+        if "city-list-hour" not in products:
+            raise Denied("registration_conflict")
+        source.collection_limits = limits
+        source.save(update_fields=["collection_limits"])
     catalog(
         source,
         products,
@@ -338,7 +321,9 @@ def install(actor_id, manifest):
                 "validation_terms_version",
             },
         )
-        p = products[spec["product"]]
+        p = products.get(text(spec["product"]))
+        if p is None:
+            raise Denied("invalid_manifest")
         context = cnemc_jobs.due_time(spec["first_due"]) if spec.get("first_due") else clock()
         city_id = None
         if spec.get("city_code"):
@@ -351,16 +336,8 @@ def install(actor_id, manifest):
             if obj is None:
                 raise Denied("identity_unresolved")
             city_id = obj.city_id
-        verification = None
         if "validation_terms_version" in spec:
-            matches = [
-                g
-                for g in grants[p.code]
-                if g.max_total_requests and g.terms_version == spec["validation_terms_version"]
-            ]
-            if len(matches) != 1:
-                raise Denied("validation_grant_required")
-            verification = matches[0].pk
+            raise Denied("obsolete_validation_allocation")
         # Register through the same admission service; repeated manifests reuse the disabled configuration.
         new = register_job(
             actor_id,
@@ -375,7 +352,6 @@ def install(actor_id, manifest):
             selection=spec["selection"],
             standard=spec.get("standard"),
             backfill_policy=spec.get("backfill_policy"),
-            validation_grant_id=verification,
             reuse=True,
         )
         jobs.append(new.pk)

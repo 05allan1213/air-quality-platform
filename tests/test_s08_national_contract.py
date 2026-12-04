@@ -4,11 +4,13 @@ from datetime import timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from legacy_receipts import grant_count
+from observations.models import Batch
 from observations.normalization import STANDARD_2012, STANDARD_2026, UNKNOWN_STANDARD
-from observations.policy import REQUIRED, revoke_grant
-from s02_support import START, allow, candidate, create_product
+from s02_support import START, candidate
 from s07_contract import check_response, validate_schema
 from test_s04_national import URL, call, city, http_client, put, sample
+from v4_collection_f import collection_product
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -20,10 +22,8 @@ pytestmark = pytest.mark.django_db(transaction=True)
 def test_catalog_link_reopens_the_same_l_snapshot(django_user_model, window, standard):
     operator = django_user_model.objects.create_superuser("s08-catalog-operator")
     reader = django_user_model.objects.create_user("s08-catalog-reader")
-    product = create_product("s08-national-discovery", "L")
+    product = collection_product("L")
     entity = city(product, "001")
-    for operation in ("process_local", "retain_normalized", "display"):
-        allow(operator, product, operation, fields=sorted(REQUIRED))
     at = START + timedelta(hours=3)
     evidence = (
         {"standard_basis": "source_stated", "standard_evidence": "F"}
@@ -64,14 +64,9 @@ def test_catalog_link_reopens_the_same_l_snapshot(django_user_model, window, sta
 def test_l_catalog_links_to_the_readable_indicator_and_its_standard(django_user_model, grade_only):
     operator = django_user_model.objects.create_superuser("s08-mixed-l-operator")
     reader = django_user_model.objects.create_user("s08-mixed-l-reader")
-    product = create_product("s08-mixed-l", "L")
+    product = collection_product("L")
     entity = city(product, "001")
-    for operation in ("process_local", "retain_normalized"):
-        allow(operator, product, operation, fields=sorted(REQUIRED))
-    allow(operator, product, "display", fields=sorted(REQUIRED), indicator="COLevel")
-    if not grade_only:
-        allow(operator, product, "display", fields=sorted(REQUIRED), indicator="AQI")
-    put(operator, product, "catalog AQI first", sample(product, "001", 28))
+    put(operator, product, "catalog AQI first", sample(product, "001", 28), withdrawn=grade_only)
     put(
         operator,
         product,
@@ -104,15 +99,8 @@ def test_l_catalog_links_to_the_readable_indicator_and_its_standard(django_user_
 def test_legacy_and_home_national_responses_match_openapi(django_user_model):
     operator = django_user_model.objects.create_superuser("s08-national-contract-operator")
     reader = django_user_model.objects.create_user("s08-national-contract-reader")
-    product = create_product("s08-national-contract", "L")
-    for operation in ("process_local", "retain_normalized"):
-        allow(operator, product, operation, fields=sorted(REQUIRED))
-
+    product = collection_product("L")
     cities = [city(product, code, f"Contract {code}", code) for code in ("001", "002")]
-    fields = sorted(set(REQUIRED) | {"catalog", "overview_summary"})
-    for operation in ("retain_normalized", "process_local"):
-        allow(operator, product, operation, fields=fields)
-    display = allow(operator, product, "display", fields=fields)
     put(
         operator,
         product,
@@ -147,18 +135,18 @@ def test_legacy_and_home_national_responses_match_openapi(django_user_model):
     with pytest.raises(AssertionError):
         validate_schema(leaked, {"$ref": "#/components/schemas/NationalResult"})
 
-    revoke_grant(operator.pk, display.pk, "S08 contract summary-right boundary")
-    allow(operator, product, "display", fields=sorted(set(REQUIRED) | {"catalog"}))
-    limited = call(client, product, home="1", standard_series=STANDARD_2012)
-    validate_schema(limited, {"$ref": "#/components/schemas/NationalResult"})
-    assert limited["summary"] == {"state": "unavailable"}
-    assert limited["ranking"] == {"state": "unavailable", "rows": []}
+    Batch.objects.filter(product=product).update(redacted=True)
+    empty = call(client, product, home="1", standard_series=STANDARD_2012, order="aqi_asc")
+    validate_schema(empty, {"$ref": "#/components/schemas/NationalResult"})
+    assert empty["state"] == "no_data" and empty["results"] == []
+    assert empty["summary"]["covered_city_count"] == 0
+    assert empty["ranking"]["rows"] == []
+    assert grant_count() == 0
 
     denied = client.get(
         URL,
         {
             "product": product.pk,
-            "scope": "synthetic",
             "home": "1",
             "standard_series": STANDARD_2012,
             "order": "aqi_asc",

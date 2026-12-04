@@ -126,13 +126,23 @@ def fresh(p):
     )
     p.equal(
         "V01",
-        "no formal observations or grants on fresh migration",
+        "no formal observations or archived approvals on fresh migration",
         p.sql("""
             SELECT (SELECT count(*) FROM observations_cityobservation),
                    (SELECT count(*) FROM observations_stationobservation),
                    (SELECT count(*) FROM observations_usegrant)
         """),
         "0|0|0",
+    )
+    p.equal(
+        "V01",
+        "no active grant management permission",
+        p.sql("""
+            SELECT count(*) FROM auth_permission p JOIN django_content_type c
+            ON c.id=p.content_type_id
+            WHERE c.app_label='observations' AND p.codename='manage_grants'
+        """),
+        "0",
     )
     p.equal(
         "V01",
@@ -198,7 +208,7 @@ def fresh(p):
         p.record("V01", "isolated reversal reapply", migrate())
         p.equal(
             "V01",
-            "S01 grants and new app table after reapply",
+            "fresh database has no S01 fixture grants or archived approvals after reapply",
             p.compose(
                 *inspect,
                 stdin="""
@@ -206,7 +216,7 @@ def fresh(p):
                        (SELECT count(*) FROM observations_usegrant)
             """,
             ),
-            "3|0",
+            "0|0",
         )
     finally:
         p.sql(f"DROP DATABASE {reverse_db}")
@@ -267,7 +277,7 @@ u.user_permissions.add(Permission.objects.get(codename='run_fixture', content_ty
     p.equal("V01", "S01 value after upgrading", result["results"][0]["value"], "1.250")
     p.equal(
         "V01",
-        "no automatic grant or observation backfill",
+        "no automatic archived approval or observation backfill",
         p.sql("""
             SELECT (SELECT count(*) FROM observations_usegrant),
                    (SELECT count(*) FROM observations_cityobservation)

@@ -1,7 +1,7 @@
 # Use a separate Compose project/queue for real-source jobs (see docs/operations/CNEMC.md).
 name: cnemc-dedicated
 x-cnemc-mode: &mode
-  CNEMC_MODE: ${CNEMC_MODE:?choose off, limited or approved periodic mode}
+  CNEMC_MODE: ${CNEMC_MODE:-off}
 services:
   web:
     environment: *mode

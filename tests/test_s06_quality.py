@@ -1,6 +1,7 @@
 """S06 quality adjudication and research invalidation using live HTTP and PostgreSQL."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from decimal import Decimal
 from queue import Queue
 from threading import Event
@@ -9,18 +10,22 @@ from uuid import uuid4
 import pytest
 from accounts import research_exports as exports
 from accounts.models import ExportTicket, GovernanceAction, SavedQuery
-from accounts.research_exports import export_fields
 from django.db import OperationalError, transaction
+from observations.detail import read_detail
 from observations.models import (
     CandidateClearance,
     Change,
     CityObservation,
     QualityDecision,
     QualityIssue,
+    Receipt,
 )
-from observations.policy import RAW, REQUIRED, clock
-from s02_support import observe_db
-from s05_support import HOUR, START, authorize, candidate, city, grant, ingest, product
+from observations.policy import Denied, clock
+from observations.projection import observation_receipts, publication_receipts
+from observations.quality_events import add_key_issue, source_revision
+from observations.queries import read_current, read_evidence
+from s02_support import observe_db, selector
+from s05_support import HOUR, START, candidate, city, ingest, product
 from s06_witness import witness
 from test_s05_races import blocked_by, in_thread, pid
 from test_s05_selection import DETAIL, parent
@@ -107,9 +112,6 @@ def world(django_user_model, web_clients):
     p = product("quality", "C")
     a = city(p, "101")
     b = city(p, "102")
-    authorize(op, p, detail_fields=export_fields("detail"))
-    grant(op, p, "review", fields=RAW)
-    grant(op, p, "retain_normalized", fields=RAW)
     return op, p, a, b, admin, web
 
 
@@ -279,36 +281,102 @@ def test_v07_substantive_evidence_reopens_review_without_clearing_isolation(worl
     assert reopened["handler"] is None and "correct_source" in reopened["evidence"]
 
 
-def test_v07_mapping_requires_retained_original_and_review(world):
+def mapping_event(key):
+    original = source_revision(key.product, key.revisions.get(is_current=True))
+    return add_key_issue(key, "mapping_review_required", batch=original.batch, receipt=original)
+
+
+def test_v07_mapping_requires_unique_original_and_current_named_permission(world):
     op, p, a, _, admin, _ = world
     ingest_value(world, 10, 1)
     key = CityObservation.objects.get(product=p, city=a)
-    event = QualityIssue.objects.create(product=p, city_key=key, code="mapping_review_required")
+    event = mapping_event(key)
     proof = ask(admin, event)
     assert "correct_mapping" in proof["evidence"]
-    grant(op, p, "review", effect="deny", object_code="101", fields=RAW - REQUIRED)
+    op.user_permissions.add(permission("observations.review_observation"))
+    type(op).objects.filter(pk=op.pk).update(is_superuser=False)
     assert "correct_mapping" not in ask(admin, event)["evidence"]
     assert (
-        action(admin, event, command(proof, "correct_mapping"), 403)["code"]
-        == "mapping_evidence_mismatch"
+        action(admin, event, command(proof, "correct_mapping"), 403)["code"] == "permission_denied"
     )
+    op.user_permissions.add(permission("accounts.adjudicate_quality"))
+    Receipt.objects.create(
+        batch=event.batch,
+        city_revision=event.receipt.city_revision,
+        ordinal=2,
+        rule_version=1,
+        outcome="first",
+    )
+    assert check(admin.get(f"{QUALITY}{event.pk}/"), 404) == {"code": "not_found"}
     assert key.revisions.count() == 1
 
 
 def test_v08_mapping_does_not_restore_an_unretained_original_time(world):
     op, p, a, _, admin, _ = world
-    grant(op, p, "retain_normalized", effect="deny", object_code="101", fields={"source_time"})
-    ingest_value(world, 10, 1)
+    row = candidate(p, "101", value=10, token=1)
+    row = replace(row, data=replace(row.data, time=replace(row.data.time, source_time=None)))
+    ingest(op, p, [row])
     key = CityObservation.objects.get(product=p, city=a)
     initial = key.revisions.get(is_current=True)
     assert initial.provenance["source_time"] is None
-    event = QualityIssue.objects.create(product=p, city_key=key, code="mapping_review_required")
+    event = mapping_event(key)
     result = action(admin, event, command(ask(admin, event), "correct_mapping"))
     decision = QualityDecision.objects.get(action_id=result["action_id"])
     assert decision.city_before == initial
     assert decision.city_after == key.revisions.get(is_current=True)
     assert decision.city_after.provenance["source_time"] is None
     assert decision.city_after.kind == "local_mapping_fix"
+    derived = source_revision(p, decision.city_after)
+    assert derived.outcome == "local_mapping_fix"
+    assert derived.collection_metadata == {"derived_from_receipt": event.receipt_id}
+
+
+@pytest.mark.parametrize("problem", ["other-hour", "duplicate-origin", "duplicate-mapping"])
+def test_mapping_read_requires_a_unique_same_hour_origin(world, problem):
+    op, p, a, _, admin, web = world
+    ingest_value(world, 10, 1, at=START)
+    ingest_value(world, 10, 1, at=START + HOUR)
+    key = CityObservation.objects.get(product=p, city=a, observed_at_utc=START)
+    other = CityObservation.objects.get(product=p, city=a, observed_at_utc=START + HOUR)
+    event = mapping_event(key)
+    action(admin, event, command(ask(admin, event), "correct_mapping"))
+    mapped = source_revision(p, key.revisions.get(is_current=True))
+    by_batch = {"product": str(p.pk), "scope": "synthetic", "batch": str(mapped.batch_id)}
+    readings = {
+        "product": str(p.pk),
+        "scope": "synthetic",
+        "cities": str(a.pk),
+        "indicators": "CO",
+        "mode": "window",
+        "start": START.isoformat(),
+        "end": (START + HOUR).isoformat(),
+        "report_kind": "hourly",
+        "window_definition": "hourly_label_unspecified",
+    }
+    research = parent(p, [a], hours=1, method="statistics")
+    assert read_current(op.pk, selector(p, a, at=START))["count"] == 1
+    (observed,) = read_detail(op.pk, readings)["results"]
+    assert observed["revision"] == mapped.city_revision_id
+    assert observed["fetched_at"] == event.receipt.batch.fetched_at
+    assert check(web.post(STATISTICS, json=research), 200)["columns"][0]["V"] == 1
+    assert read_evidence(op.pk, by_batch)["receipts"][0]["outcome"] == "local_mapping_fix"
+    assert not publication_receipts(p).filter(pk=mapped.pk).exists()
+    if problem == "other-hour":
+        unrelated = source_revision(p, other.revisions.get(is_current=True))
+        mapped.collection_metadata = {"derived_from_receipt": unrelated.pk}
+        mapped.save(update_fields=["collection_metadata"])
+    else:
+        duplicate = event.receipt if problem == "duplicate-origin" else mapped
+        duplicate.pk = None
+        duplicate.ordinal += 1
+        duplicate.save(force_insert=True)
+    assert read_current(op.pk, selector(p, a, at=START))["count"] == 0
+    assert read_current(op.pk, selector(p, a, at=START + HOUR))["count"] == 1
+    assert read_detail(op.pk, readings)["results"] == []
+    assert check(web.post(STATISTICS, json=research), 200)["columns"][0]["V"] == 0
+    with pytest.raises(Denied, match="use_denied"):
+        read_evidence(op.pk, by_batch)
+    assert check(admin.get(f"{QUALITY}{event.pk}/"), 404) == {"code": "not_found"}
 
 
 @pytest.mark.parametrize("first", ["candidate", "governance"])
@@ -456,7 +524,7 @@ def test_v08_v09_mapping_scope_and_exact_read_invalidation(world, destination):
     _, p, a, b, admin, web = world
     ingest_value(world, "100", 7)
     key = CityObservation.objects.get(product=p, city=a)
-    event = QualityIssue.objects.create(product=p, city_key=key, code="mapping_review_required")
+    event = mapping_event(key)
     if destination == "same":
         ingest_value(world, "101", 7)
     elif destination == "collision":
@@ -634,6 +702,10 @@ def test_phase02_visibility_action_reasons_and_evidence_routes(
     )
     for href in detail["evidence_links"].values():
         assert check(admin.get(href), 200)["synthetic"] is True
+    (candidate_evidence,) = check(admin.get(detail["evidence_links"]["batch"]), 200)["receipts"]
+    assert candidate_evidence["outcome"] == "same_version_conflict"
+    assert candidate_evidence["revision"]["candidate"]
+    assert not observation_receipts(product).filter(pk=candidate_evidence["receipt_id"]).exists()
     user = django_user_model.objects.create_user("review-only", password=PASSWORD)
     user.user_permissions.add(permission("observations.review_observation"))
     reader = sign_in(web_clients(), user, PASSWORD)
@@ -646,7 +718,7 @@ def test_phase02_visibility_action_reasons_and_evidence_routes(
     bad = command(detail, "claim", reason_code="review_complete")
     assert check(admin.post(url, json=bad), 400) == {"code": "invalid_request"}
     user.user_permissions.add(permission("accounts.adjudicate_quality"))
-    grant(op, product, "review", effect="deny", object_code="101", fields=REQUIRED)
+    QualityIssue.objects.filter(pk=event.pk).update(batch=None, receipt=None)
     for route in (url, missing):
         for body in (bad, command(detail, evidence_ref="invalid"), {"x": 1}):
             assert check(reader.post(route, json=body), 404) == {"code": "not_found"}
@@ -673,7 +745,7 @@ def test_quality_invalid_json_has_same_response_for_each_object(world):
     for target in (path, missing):
         assert check(reader.post(target, **malformed), 403) == {"code": "permission_denied"}
         assert check(admin.post(target, **malformed), 400) == {"code": "parse_error"}
-    grant(op, product, "review", effect="deny", object_code="101", fields=REQUIRED)
+    QualityIssue.objects.filter(pk=event.pk).update(batch=None, receipt=None)
     assert check(admin.post(path, **malformed), 400) == {"code": "parse_error"}
     event.refresh_from_db()
     assert (event.status, event.event_version, event.last_action_id) == before

@@ -1,14 +1,14 @@
 from dataclasses import asdict
-from datetime import timedelta
 
 import psycopg
 import pytest
 from django.contrib.auth.models import Permission, User
 from django.db import DatabaseError, IntegrityError, connection, transaction
+from django.http import QueryDict
 from django.utils import timezone
-from samples.models import FixtureGrant, FixtureObservation, FixtureRun
+from samples.models import FixtureObservation, FixtureRun
 from samples.normalization import KEY, Rejected, load_fixture, normalize
-from samples.policy import require_uses
+from samples.queries import query_observation
 from samples.services import REASON, consume, store_observation
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -16,20 +16,6 @@ pytestmark = pytest.mark.django_db(transaction=True)
 
 @pytest.fixture
 def actor():
-    # transaction=True flushes the test DB between cases, including migration data.
-    for op in ["process_local", "retain", "display"]:
-        FixtureGrant.objects.update_or_create(
-            product="F",
-            source="local.fixture.v1",
-            geography="synthetic",
-            audience="local_authenticated",
-            operation=op,
-            defaults={
-                "valid_from": timezone.now(),
-                "enabled": True,
-                "basis": "self-authored F test",
-            },
-        )
     user = User.objects.create_user("operator")
     user.user_permissions.add(
         Permission.objects.get(content_type__app_label="samples", codename="run_fixture")
@@ -57,21 +43,24 @@ def test_pg_rejects_duplicate_key():
     assert FixtureObservation.objects.count() == 1
 
 
+@pytest.mark.parametrize("product", ["C", "H", "Other"])
+def test_fixture_read_rejects_other_products(product):
+    with pytest.raises(Rejected, match="use_denied"):
+        query_observation(QueryDict(f"product={product}&observed_at=2001-02-03T00:00:00Z"))
+
+
 @pytest.mark.parametrize(
-    "change",
-    [
-        {"source": "other"},
-        {"audience": "public"},
-        {"geography": "real"},
-        {"valid_from": timezone.now() + timedelta(days=7)},
-        {"valid_until": timezone.now() - timedelta(days=7)},
-        {"enabled": False},
-    ],
+    "other", [{"source": "other"}, {"fixture_key": "other"}, {"entity": "other"}]
 )
-def test_missing_scope_is_denied(actor, change):
-    FixtureGrant.objects.filter(operation="display").update(**change)
-    with transaction.atomic(), pytest.raises(Rejected, match="display_denied"):
-        require_uses("F", "display")
+def test_fixture_read_does_not_substitute_other_synthetic_rows(other):
+    fields = asdict(normalize(load_fixture())) | other
+    FixtureObservation.objects.create(**fields, fetched_at=timezone.now())
+    result = query_observation(QueryDict("product=F&observed_at=2001-02-03T00:00:00Z"))
+    assert (result["count"], result["results"], result["reason"]) == (
+        0,
+        [],
+        "no_observation_at_time",
+    )
 
 
 def test_conflict_never_replaces_first_value(actor):
@@ -115,7 +104,8 @@ def test_pg_failure_after_first_insert_rolls_back_observation_and_link(actor):
             )
 
 
-def test_operator_revoked_while_consumer_waits_for_grants(actor):
+@pytest.mark.parametrize("deactivate", [False, True])
+def test_operator_rechecked_after_worker_gets_run_lock(actor, deactivate):
     import time
     from concurrent.futures import ThreadPoolExecutor
     from queue import Queue
@@ -136,7 +126,7 @@ def test_operator_revoked_while_consumer_waits_for_grants(actor):
 
     with ThreadPoolExecutor(1) as pool:
         with transaction.atomic(), connection.cursor() as cur:
-            cur.execute("SELECT id FROM samples_fixturegrant WHERE operation='retain' FOR UPDATE")
+            FixtureRun.objects.select_for_update().get(pk=run.pk)
             future = pool.submit(consume_in_another_session)
             pid = worker_pid.get(timeout=5)
             until = time.monotonic() + 5
@@ -146,7 +136,10 @@ def test_operator_revoked_while_consumer_waits_for_grants(actor):
                     break
                 time.sleep(0.02)
             else:
-                pytest.fail("consumer did not reach the locked grant")
-            actor.user_permissions.clear()
+                pytest.fail("consumer did not reach the locked run")
+            if deactivate:
+                User.objects.filter(pk=actor.pk).update(is_active=False)
+            else:
+                actor.user_permissions.clear()
         assert future.result(timeout=5) == "permission_denied"
         assert FixtureObservation.objects.count() == 0

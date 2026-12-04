@@ -33,6 +33,12 @@ class Command(BaseCommand):
                 raise ValueError
             result = install(options["actor"], json.loads(body, object_pairs_hook=unique_keys))
         except Denied as exc:
+            if exc.code in {"select_dataset_reference", "obsolete_validation_allocation"}:
+                raise CommandError(
+                    f"{exc.code}. Select products[].source_reference with dataset and version. "
+                    "Remove grants, validation_allocation and validation_terms_version. "
+                    "See docs/operations/CNEMC.md."
+                ) from None
             raise CommandError(exc.code) from None
         except (
             ValueError,

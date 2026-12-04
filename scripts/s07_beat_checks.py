@@ -161,7 +161,6 @@ def instrumented(phase, queue):
 
 def verify_business_window(root, environment, broker, queue, captured):
     """Allow the exact queued IDs to reach a real Worker and a loopback F origin."""
-    from datetime import date
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
@@ -171,7 +170,7 @@ def verify_business_window(root, environment, broker, queue, captured):
     from django.utils import timezone
     from observations.models import City, CityIdentifier, Source
     from psycopg.types.range import TimestamptzRange
-    from s02_support import START, allow, create_product, observe_db
+    from s02_support import START, create_product, observe_db
     from s03_runtime import LIMITS, city_packet
 
     slot = timezone.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
@@ -179,7 +178,7 @@ def verify_business_window(root, environment, broker, queue, captured):
     user.user_permissions.add(
         *Permission.objects.filter(
             content_type__app_label="observations",
-            codename__in=("manage_grants", "manage_collection", "run_collection"),
+            codename__in=("manage_collection", "run_collection"),
         )
     )
     source = Source.objects.create(
@@ -207,17 +206,6 @@ def verify_business_window(root, environment, broker, queue, captured):
         next_due_at=slot,
         cadence_seconds=86_400,
     )
-    for operation in ("acquire_online", "retain_normalized", "process_local"):
-        options = {"collection_limits": LIMITS} if operation == "acquire_online" else {}
-        allow(
-            user,
-            product,
-            operation,
-            data_from=date.min,
-            data_until=date.max,
-            fields=["*"],
-            **options,
-        )
     packet = json.dumps(city_packet(slot, "123")).encode()
     requests = []
 

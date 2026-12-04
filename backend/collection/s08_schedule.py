@@ -1,10 +1,9 @@
 """Host templates and transactional schedule controls for the management workspace."""
 
 from copy import deepcopy
-from datetime import date, timedelta
+from datetime import timedelta
 from hashlib import sha256
 from json import dumps
-from zoneinfo import ZoneInfo
 
 from accounts.assigned_permissions import CONFIGURE_SCHEDULE, has_assigned_permission
 from accounts.governance import command, receipt
@@ -16,7 +15,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.views.decorators.cache import never_cache
 from observations.models import Source
-from observations.policy import Denied, Scope, actor, applicable, clock, locked_product
+from observations.policy import Denied, actor, clock, locked_product
 from observations.queries import pk as parse_pk
 from observations.s04_http import decode_cursor, encode_cursor, params
 from rest_framework.decorators import api_view
@@ -24,7 +23,7 @@ from rest_framework.response import Response
 
 from . import cnemc_jobs, control
 from . import schedule_segments as slots
-from .admission import LEDGER, bounds, budget, is_fixture_profile
+from .admission import budget, is_fixture_profile
 from .models import ControlEvent, Job, ScheduleTemplate, ScheduleTemplateRevision
 from .services import validate_job_registration, wake_scanner
 from .views import reject
@@ -151,19 +150,7 @@ def review(job, now, anchor=None):
 
 
 def review_takeover(job, boundary, now):
-    # A conflict can be any existing window in the open-ended ledger partition,
-    # including a different code/selection and T's earlier hours. Prove the
-    # encompassing scope independently of the existence or contents of rows.
-    start, _ = bounds(job, boundary)
-    use = Scope(
-        job.city.geography if job.city_id else "*",
-        "*",
-        "*",
-        start.astimezone(ZoneInfo(job.product.source_timezone)).date(),
-        date.max,
-    )
-    for operation in ("retain_normalized", "review"):
-        applicable(job.product, operation, use, LEDGER, now)
+    control.review_job(job, now, target=boundary)
 
 
 def date_value(stamp):

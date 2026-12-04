@@ -1,33 +1,28 @@
 """S08 operational health enhancement and first-valid-write proof."""
 
 import json
-from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
-from collection import adapters, services
+from accounts.research_session import SessionCheck
+from collection import adapters, services, writer
 from collection.models import Run
 from django.contrib.auth.models import Permission
 from observations.models import (
-    CandidateClearance,
     CityObservation,
     CityRevision,
-    QualityDecision,
     QualityIssue,
     Receipt,
     Source,
 )
-from observations.policy import clock, revoke_grant
-from s02_support import BOUNDARY, observe_db
+from observations.policy import clock
+from s02_support import BOUNDARY
 from s05_http import loopback
-from s05_support import candidate, ingest
-from test_s06_quality import action, ask, command
 from test_s07_operations import account, seed_windows, success
 
 from tests.collection.test_collection_postgres import (
     LIMITS,
     city_packet,
-    grant,
     make_job,
     request,
     station_packet,
@@ -132,13 +127,33 @@ def collect(django_user_model, monkeypatch, settings):
     )
     monkeypatch.setattr(services, "publish", lambda _run_id: None)
 
-    def run(job, packet):
-        for operation in ("acquire_online", "process_local", "retain_normalized", "review"):
-            grant(operator, job.product, operation)
+    def run(job, packet, *, reason="manual", token=None):
+        prior = clock() - timedelta(minutes=2)
+        Run.objects.filter(job=job, reserved_at__isnull=False).update(
+            reserved_at=prior, occupied_until=prior
+        )
         payload = json.dumps(packet).encode()
         monkeypatch.setattr(adapters, "fetch", lambda *_: (payload, clock()))
-        attempt = services.submit(operator.pk, request(job))
-        services.execute(attempt.pk)
+        attempt = services.submit(operator.pk, request(job, reason=reason))
+        # S03 wire packets carry no provider sequence. Inject synthetic ordered
+        # candidates here and exercise the real writer, Run, Batch and Receipt.
+        original = writer.revisions.Candidate
+        with monkeypatch.context() as patch:
+            if token is not None:
+                # Emulate an adapter with verified order for the history algorithm.
+                # Production S03 deliberately rejects sequence-bearing candidates.
+                trusted = writer.revisions.is_authored_fixture
+                patch.setattr(
+                    writer.revisions,
+                    "is_authored_fixture",
+                    lambda product: product.pk == job.product_id or trusted(product),
+                )
+                patch.setattr(
+                    writer.revisions,
+                    "Candidate",
+                    lambda data: original(data, token=token, scheme="sequence"),
+                )
+            services.execute(attempt.pk)
         attempt.refresh_from_db()
         return attempt
 
@@ -154,19 +169,17 @@ def missing_co(collect):
     initial = Receipt.objects.get(batch_id=run.batch_id, collection_item__indicator="CO")
     assert initial.collection_item.accepted and initial.outcome == "first"
     assert initial.city_revision.quality == "missing"
-    return operator, job.product, run, initial.city_revision.key
-
-
-def ordered_write(operator, product, indicator, value, token):
-    row = candidate(product, "123", BOUNDARY, value, indicator=indicator, token=token)
-    # Match the timezone evidence stored by the unversioned F collector for the same label.
-    revised = replace(row.data, time=replace(row.data.time, timezone_basis="fixture_source_label"))
-    ingest(operator, product, [replace(row, data=revised)])
+    return operator, execute, run, initial.city_revision.key
 
 
 @pytest.mark.parametrize("disputed", [False, True])
 def test_first_valid_write_uses_the_first_eligible_transition(missing_co, disputed):
-    operator, product, run, key = missing_co
+    operator, execute, run, key = missing_co
+
+    def write(value, token):
+        result = execute(run.job, city_packet() | {"CO": value}, reason="review", token=token)
+        assert result.status == "finished", (result.status, result.error_code)
+
     with loopback(operator) as (web, _):
 
         def health():
@@ -175,92 +188,59 @@ def test_first_valid_write_uses_the_first_eligible_transition(missing_co, disput
         initial = health()
         assert_first(initial, "none", None)
         assert initial["coverage"]["O"] == 1 and initial["coverage"]["V"] == 0
-        ordered_write(operator, product, "CO", "NA", 1)
-        assert key.revisions.count() == 1  # Same value advanced the watermark only.
+        write("NA", 1)
+        assert key.revisions.count() == 1
         if disputed:
-            ordered_write(operator, product, "CO", 10, 1)
-            ordered_write(operator, product, "CO", 11, 1)
-            event = QualityIssue.objects.get(city_key=key, code="same_version_conflict")
+            write(10, 1)
+            write(11, 1)
             assert key.revisions.filter(candidate=True, quality="valid").count() == 2
-            assert_first(health(), "none", None)
-            action(web, event, command(ask(web, event), "close"))
+            event = QualityIssue.objects.get(city_key=key, code="same_version_conflict")
+            detail = success(web.get(f"/api/v1/admin/quality-issues/{event.pk}/"))
+            assert "correct_source" not in detail.get("evidence", {})
             assert_first(health(), "none", None)
 
-        ordered_write(operator, product, "CO", 0, 2)
+        write(0, 2)
         head = key.revisions.get(is_current=True)
         assert head.quality == "valid" and head.value == 0
         assert key.observed_at_utc == BOUNDARY < run.fetched_at < head.created_at
-        if disputed:
-            assert_first(health(), "none", None)
-            corrected = action(web, event, command(ask(web, event)))
-            decision = QualityDecision.objects.get(action_id=corrected["action_id"])
-            assert decision.city_before_id == decision.city_after_id == head.pk
-            expected = decision.action.created_at
-            assert expected > head.created_at
-            assert CandidateClearance.objects.filter(action=decision.action).count() == 2
-        else:
-            with observe_db() as db, db.cursor() as sql:
-                sql.execute(
-                    """SELECT r.created_at FROM observations_cityrevision r
-                         JOIN observations_receipt t ON t.city_revision_id=r.id
-                        WHERE r.key_id=%s AND r.quality='valid' AND r.value=0
-                          AND NOT r.candidate AND t.outcome='content_changed'""",
-                    [key.pk],
-                )
-                [(expected,)] = sql.fetchall()
-        assert_first(health(), "known", expected)
+        expected = None if disputed else head.created_at
+        state = "none" if disputed else "known"
+        assert_first(health(), state, expected)
         for token in (2, 3, 1):
-            ordered_write(operator, product, "CO", 0, token)
-        receipts = Receipt.objects.filter(city_revision=head)
-        assert set(receipts.values_list("outcome", flat=True)) >= {
+            write(0, token)
+        assert set(
+            Receipt.objects.filter(city_revision=head).values_list("outcome", flat=True)
+        ) >= {
             "duplicate",
             "watermark_advanced",
             "late",
         }
-        ordered_write(operator, product, "CO", 1, 4)
+        write(1, 4)
         assert key.revisions.get(is_current=True).pk != head.pk
-        assert_first(health(), "known", expected)
-        if disputed:
-            clearance = CandidateClearance.objects.filter(action=decision.action).first()
-            clearance.delete()
-            assert_first(health(), "unavailable", None)
+        assert_first(health(), state, expected)
 
 
-def test_first_valid_write_ignores_writes_to_unreviewable_fields(missing_co):
-    operator, product, run, _ = missing_co
-    ordered_write(operator, product, "CO", "NA", 1)
-    ordered_write(operator, product, "CO", 0, 2)
-    broad = product.usegrant_set.get(operation="review")
-    grant(operator, product, "review", object_code="123", indicator="AQI")
-    revoke_grant(operator.pk, broad.pk, "F audit restricted to AQI")
-    key = CityObservation.objects.get(product=product, indicator="AQI")
+def test_first_valid_write_ignores_writes_outside_selected_indicator(missing_co):
+    operator, execute, run, _ = missing_co
     with loopback(operator) as (web, _):
         selectors = {"object_code": "123", "indicator": "AQI"}
         before = evidence(web, run.window_id, **selectors)
-        assert before["state"] == "partially_authorized"
-        assert_first(before, "known", key.revisions.get().created_at)
-        assert before["latest_visible_fetched_at"] is None and before["visible_errors"] == []
-        ordered_write(operator, product, "CO", 1, 3)
+        key = CityObservation.objects.get(product=run.job.product, indicator="AQI")
+        expected = key.revisions.get().created_at
+        assert_first(before, "known", expected)
+        execute(run.job, city_packet() | {"CO": "NA"}, reason="review", token=1)
+        execute(run.job, city_packet() | {"CO": 0}, reason="review", token=2)
         after = evidence(web, run.window_id, **selectors)
-        assert after["coverage"].pop("observation_age_seconds") >= before["coverage"].pop(
-            "observation_age_seconds"
+        assert_first(after, "known", expected)
+        assert (after["coverage"]["O"], after["coverage"]["V"]) == (1, 1)
+        co = evidence(web, run.window_id, object_code="123", indicator="CO")
+        assert_first(
+            co, "known", CityRevision.objects.get(key__indicator="CO", is_current=True).created_at
         )
-        assert after == before
-        denied = web.get(
-            HEALTH,
-            params={
-                "window": run.window_id,
-                "include": "first_valid_write",
-                **(selectors | {"indicator": "CO"}),
-            },
-        )
-        assert denied.status_code == 403 and denied.json() == {"code": "use_denied"}
 
 
 @pytest.mark.parametrize("truncated", [False, True])
 def test_health_rechecks_original_run_page_at_session_finish(collect, monkeypatch, truncated):
-    from collection import queries
-
     operator, source, execute = collect
     if truncated:
         codes = [f"A{i:03}" for i in range(8)]
@@ -269,22 +249,22 @@ def test_health_rechecks_original_run_page_at_session_finish(collect, monkeypatc
         selectors = {}
     else:
         job = make_job(operator, source, "C")
-        run = execute(job, [city_packet()])
+        run = execute(job, city_packet())
         selectors = {"object_code": "123", "indicator": "AQI"}
-        grant(operator, job.product, "review", **selectors)
 
     with loopback(operator) as (web, _):
         params = {"window": run.window_id, "include": "first_valid_write", **selectors}
         before = success(web.get(HEALTH, params=params))["window"]
         assert before["latest_visible_fetched_at"] is not None
         assert before["first_valid_write_page_truncated"] is truncated
-        # Only the initial page reads at the earlier PG instant. Session.finish uses
-        # the live database clock, by which time the broad review grant has expired.
-        page_time = clock()
-        monkeypatch.setattr(queries, "clock", lambda: page_time)
-        job.product.usegrant_set.filter(operation="review", object_code="*").update(
-            valid_until=clock()
-        )
+        finish = SessionCheck.finish
+
+        def loses_ledger(session, relations):
+            now = finish(session, relations)
+            type(run.batch).objects.filter(pk=run.batch_id).update(redacted=True)
+            return now
+
+        monkeypatch.setattr(SessionCheck, "finish", loses_ledger)
         denied = web.get(HEALTH, params=params)
         assert denied.status_code == 403 and denied.json() == {"code": "use_denied"}
 

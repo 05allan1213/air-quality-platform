@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""V15 static checks, guarded A suite and R restoration-node reconciliation."""
+"""V15 static checks, guarded A suite and guarded R full-suite verification."""
 
 import argparse
 import json
@@ -19,9 +19,7 @@ from s07_compose_runtime import applications
 from verify_s07 import ComposeRun, source_digest
 from verify_s07_admin import prepare_test_database, verify_test_database
 
-RECOVERY_FILES = {"tests/test_s06_backup.py", "tests/test_s06_backup_preparation.py"}
 A_SKIP_REASONS = {
-    "use s06_restore_verify.py": "requires the independently owned R restoration targets",
     "requires an owned S05 or S06 verification cluster": "volume fixtures require the R socket guard",
 }
 
@@ -204,6 +202,7 @@ def r_suite(run):
         and guard["guard"] == guard["result"] == "PASS"
         and guard["cleanup"]
         and not guard["remaining_containers"]
+        and guard["action_exit"] == 0
         and outcome["exit_code"] == 0
         and guard["source_before"] == outcome["source"],
         "unverified_r_suite",
@@ -212,27 +211,18 @@ def r_suite(run):
     require(
         len(nodes) == len(outcome["cases"]) and "pytest_session" not in nodes, "r_node_identity"
     )
-    require(not outcome["summary"]["FAIL"], "failed_r_tests")
     return guard, outcome, nodes
 
 
-def reconcile(full_run, restore_run):
+def reconcile(full_run):
     general, full, full_nodes = r_suite(full_run)
-    restore, exclusive, exclusive_nodes = r_suite(restore_run)
-    require(general["source_before"] == restore["source_before"], "r_suite_baseline_mismatch")
     require(full["selectors"] == ["tests"] and general["action"] == "pytest", "not_full_suite")
     require(
-        set(exclusive["selectors"]) == RECOVERY_FILES
-        and restore["restore_target"]["target_count"] == 2,
-        "not_restoration_suite",
+        full_nodes and all(state == "PASS" for state in full_nodes.values()), "r_suite_not_passed"
     )
-    recovered = {node for node, state in exclusive_nodes.items() if state == "PASS"}
-    skipped = {node for node, state in full_nodes.items() if state == "NOT RUN"}
     require(
-        len(recovered) == len(exclusive_nodes) == 33
-        and skipped == recovered
-        and all(node.split("::")[0] in RECOVERY_FILES for node in skipped),
-        "r_restore_set_mismatch",
+        full["summary"] == {"PASS": len(full_nodes), "FAIL": 0, "NOT RUN": 0},
+        "r_summary_mismatch",
     )
     print(
         json.dumps(
@@ -242,17 +232,7 @@ def reconcile(full_run, restore_run):
                 "status": "PASS",
                 "source": full["source"],
                 "full": {"run": full_run, "counts": full["summary"]},
-                "restore": {"run": restore_run, "counts": exclusive["summary"]},
                 "covered": len(full_nodes),
-                "skip_resolution": [
-                    {
-                        "nodeid": node,
-                        "reason": A_SKIP_REASONS["use s06_restore_verify.py"],
-                        "restore_evidence": restore_run,
-                    }
-                    for node in sorted(skipped)
-                ],
-                "unmatched_nodes": [],
             },
             indent=2,
         ),
@@ -266,7 +246,9 @@ def main():
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--compose", action="store_true")
     action.add_argument("--static", action="store_true")
-    action.add_argument("--reconcile", nargs=2, metavar=("FULL_RUN", "RESTORE_RUN"))
+    action.add_argument(
+        "--reconcile", metavar="FULL_RUN", help="verify a full R receipt with no skips"
+    )
     action.add_argument("--inside", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.static:
@@ -274,7 +256,12 @@ def main():
     if args.compose:
         return compose()
     if args.reconcile:
-        return reconcile(*args.reconcile)
+        try:
+            return reconcile(args.reconcile)
+        except IsolationError as error:
+            parser.exit(1, f"R verification failed: {error}\n")
+        except (OSError, ValueError, KeyError, TypeError):
+            parser.exit(1, "R verification failed: unreadable or malformed receipt\n")
     try:
         compose_inside(args.inside)
     except Exception as error:

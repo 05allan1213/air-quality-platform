@@ -1,20 +1,19 @@
 """Cross-endpoint V09 noninterference and V11 detail limits against PostgreSQL."""
 
 import secrets
-from datetime import date, timedelta
+from datetime import timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
 from django.core.cache import cache
 from django.core.signing import loads
+from django.db import transaction
 from observations.models import City, CityIdentifier, StationIdentifier
 from observations.normalization import INDICATORS, STANDARD_2012
-from observations.policy import revoke_grant
 from psycopg.types.range import TimestamptzRange
 from s02_support import (
     START,
-    allow,
     candidate,
     create_product,
     create_site,
@@ -29,7 +28,6 @@ FAVORITES = "/api/v1/me/favorites/"
 DETAIL = "/api/v1/observations/query/"
 HOUR = timedelta(hours=1)
 SYNTHETIC = {"scope": "synthetic"}
-PUBLIC_FIELDS = ["normalized", "provenance", "catalog", "source_time", "source_description"]
 
 
 @pytest.fixture
@@ -106,7 +104,7 @@ def make_observation(product, code, at, value, token=1):
 
 
 def put(operator, product, label, *rows):
-    ingest_fixture(operator.pk, product.pk, label, "s04-noninterference-v1", rows)
+    return ingest_fixture(operator.pk, product.pk, label, "s04-noninterference-v1", rows)[0]
 
 
 def hidden_rows(products):
@@ -151,26 +149,24 @@ def test_v09_hidden_revisions_leave_other_routes_and_favorite_summaries_unchange
     add_city_code(site.city, "001")
     add_city_code(site.city, "002")
     products = (city_product, trend, stations)
-    display = []
-    terms = {"data_until": date.max}
+    hidden_origins = {}
     for product in products:
-        for operation in ("process_local", "retain_normalized"):
-            allow(operator, product, operation, fields=["*"], **terms)
-        display.append(
-            allow(operator, product, "display", object_code="001", fields=PUBLIC_FIELDS, **terms)
-        )
-        withdrawn = allow(
-            operator, product, "display", object_code="002", fields=PUBLIC_FIELDS, **terms
-        )
         put(
             operator,
             product,
-            "before",
+            "visible",
             make_observation(product, "001", START, "10"),
             make_observation(product, "001", START + HOUR, "20"),
+        )
+        hidden = put(
+            operator,
+            product,
+            "hidden-before",
             make_observation(product, "002", START + 2 * HOUR, "30"),
         )
-        revoke_grant(operator.pk, withdrawn.pk, "V09 synthetic display withdrawal")
+        hidden.redacted = True
+        hidden.save(update_fields=["redacted"])
+        hidden_origins[product.pk] = hidden
 
     intents = {}
     for kind, target, product in (
@@ -229,13 +225,21 @@ def test_v09_hidden_revisions_leave_other_routes_and_favorite_summaries_unchange
 
     assert all(rows == [(START + 2 * HOUR, 30)] for rows in hidden_rows(products).values())
     for product in products:
-        put(
-            operator,
-            product,
-            "after",
-            make_observation(product, "002", START + 2 * HOUR, "88", token=2),
-            make_observation(product, "002", START + 3 * HOUR, "99"),
-        )
+        origin = hidden_origins[product.pk]
+        # The writer checks existing lineage. The reader only sees committed, redacted batches.
+        with transaction.atomic():
+            origin.redacted = False
+            origin.save(update_fields=["redacted"])
+            hidden = put(
+                operator,
+                product,
+                "after",
+                make_observation(product, "002", START + 2 * HOUR, "88", token=2),
+                make_observation(product, "002", START + 3 * HOUR, "99"),
+            )
+            hidden.redacted = origin.redacted = True
+            hidden.save(update_fields=["redacted"])
+            origin.save(update_fields=["redacted"])
     assert all(
         rows == [(START + 2 * HOUR, 88), (START + 3 * HOUR, 99)]
         for rows in hidden_rows(products).values()
@@ -245,8 +249,9 @@ def test_v09_hidden_revisions_leave_other_routes_and_favorite_summaries_unchange
     assert snapshot(read(web, DETAIL, detail | {"cursor": detail_cursor})) == snapshot(before_tail)
     assert snapshot(read(web, FAVORITES, favorite_tail)) == snapshot(before_favorite_tail)
 
-    for grant in display:
-        revoke_grant(operator.pk, grant.pk, "V09 synthetic product display withdrawal")
+    for product in products:
+        product.source_reference = None
+        product.save(update_fields=["source_reference"])
     for path, params in [*endpoints.values(), (DETAIL, detail | {"cursor": detail_cursor})]:
         assert read(web, path, params, 403) == {"code": "use_denied"}
     placeholders = [
@@ -271,8 +276,6 @@ def test_v11_detail_accepts_each_exact_limit_and_rejects_overflow(session):
         city = City.objects.create(source=product.source, name=f"F {code}", geography="F")
         add_city_code(city, str(code))
         cities.append(str(city.pk))
-    for operation in ("process_local", "retain_normalized", "display"):
-        allow(operator, product, operation, data_until=(START + timedelta(days=31)).date())
     put(operator, product, "limits", make_observation(product, "1", START, "25"))
     day_30 = START + timedelta(days=30)
     q = scoped(

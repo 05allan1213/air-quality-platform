@@ -1,4 +1,4 @@
-"""Private intent, competing PostgreSQL transactions, and directory disposition."""
+"""Private intent, competing PostgreSQL transactions, and directory provenance."""
 
 import secrets
 from concurrent.futures import ThreadPoolExecutor
@@ -17,16 +17,22 @@ from django.contrib.sessions.models import Session
 from django.db import connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import Client
+from observations.authored_fixture import MATERIAL
 from observations.catalog import relocate
-from observations.disposition import dispose_due
-from observations.models import City, CityIdentifier, SiteEpoch, Source, Station, StationIdentifier
-from observations.policy import revoke_grant
+from observations.models import (
+    City,
+    CityIdentifier,
+    SiteEpoch,
+    SourceReference,
+    Station,
+    StationIdentifier,
+)
 from observations.queries import read_current
 from psycopg.types.range import TimestamptzRange
 from s02_support import (
+    BOUNDARY,
     END,
     START,
-    allow,
     candidate,
     create_product,
     create_site,
@@ -40,7 +46,6 @@ from test_s04_accounts import loopback as loopback
 
 FAVORITES = "/api/v1/me/favorites/"
 SYNTHETIC = "?scope=synthetic"
-FIELDS = ["normalized", "provenance", "catalog"]
 pytestmark = pytest.mark.django_db(transaction=True)
 
 
@@ -52,12 +57,6 @@ def setup():
     other = users.create_user("other-owner", password=password)
     operator = users.create_user("intent-operator", password=password, is_superuser=True)
     return owner, other, operator, password
-
-
-def register_product(operator, product, **terms):
-    keep = allow(operator, product, fields=FIELDS, **terms)
-    display = allow(operator, product, "display", fields=FIELDS, **terms)
-    return keep, display
 
 
 def city_in_product(product, *, period=(START, None), code="CITY"):
@@ -82,8 +81,6 @@ def test_favorite_http_owner_domains_pagination_and_preference(setup, loopback):
     city = city_in_product(product)
     site = create_site(same_name)
     other_site = create_site(other_source)
-    for item in (product, alternative, foreign, same_name, other_source):
-        register_product(operator, item, data_until=datetime.max.date())
 
     def body(kind, target, selected):
         return {"kind": kind, "target_id": target, "product": selected, "scope": "synthetic"}
@@ -178,7 +175,6 @@ def test_competing_creates_one_intent(setup):
     owner, _, operator, _ = setup
     product = create_product("competing-favorites", shape="C")
     city = city_in_product(product)
-    register_product(operator, product, data_until=datetime.max.date())
     pids = Queue()
 
     def create():
@@ -210,10 +206,10 @@ def test_competing_creates_one_intent(setup):
         ).fetchone() == (1,)
 
 
-def test_station_revisit_and_actual_source_disposition(setup):
+def test_station_revisit_and_missing_dataset_provenance(setup):
     owner, _, operator, _ = setup
-    source = Source.objects.create(namespace="cnemc.fixture", publisher="Self-made F")
-    stations = create_product("station-city-hour", source=source)
+    stations = create_product("station-city-hour")
+    source = stations.source
     cities = create_product("city-live-hour", "C", source=source)
     now = datetime.now(UTC).replace(second=0, microsecond=0)
     start = min(START, now - timedelta(days=2))
@@ -235,9 +231,6 @@ def test_station_revisit_and_actual_source_disposition(setup):
         evidence="F",
         active_period=TimestamptzRange(start, None),
     )
-    keep, display = register_product(operator, stations, data_until=datetime.max.date())
-    city_keep, city_display = register_product(operator, cities, data_until=datetime.max.date())
-    allow(operator, stations, "process_local")
     ingest_fixture(operator.pk, stations.pk, "favorites", "F", [candidate(stations)])
     row, _ = create_item(owner.pk, True, "station", station.pk, stations.pk)
     key = row["results"][0]["key"]
@@ -275,23 +268,19 @@ def test_station_revisit_and_actual_source_disposition(setup):
     follow = get_item(owner.pk, row["id"], True)
     assert follow["target_id"] == station.pk and follow["state"] == "select_epoch"
     assert key is not None and follow["results"] == []
-    revoke_grant(operator.pk, display.pk, "F display withdrawn")
-    dispose_due(stations.pk)
+    for product in (stations, cities):
+        product.source_reference = None
+        product.save(update_fields=["source_reference"])
     assert get_item(owner.pk, row["id"], True) == {
         "id": row["id"],
         "kind": "station",
         "state": "unavailable",
     }
     assert Station.objects.filter(pk=station.pk).exists()
-    revoke_grant(operator.pk, keep.pk, "F retention withdrawn")
-    revoke_grant(operator.pk, city_keep.pk, "F retention withdrawn")
-    revoke_grant(operator.pk, city_display.pk, "F display withdrawn")
-    dispose_due(stations.pk)
-    assert not Station.objects.filter(pk=station.pk).exists()
-    assert Favorite.objects.get(pk=row["id"]).station_id is None
+    assert Favorite.objects.get(pk=row["id"]).station_id == station.pk
     city.refresh_from_db()
     assert Job.objects.get(pk=job.pk).city_id == city.pk
-    assert (city.name, city.geography) == ("", "")
+    assert (city.name, city.geography) == ("F City", "F")
     assert get_item(owner.pk, city_row["id"], True) == {
         "id": city_row["id"],
         "kind": "city",
@@ -300,7 +289,7 @@ def test_station_revisit_and_actual_source_disposition(setup):
     assert list_items(owner.pk, {})["results"] == []
 
 
-def test_favorite_migration_preserves_existing_session_observations_and_window(setup):
+def test_favorite_migration_preserves_session_and_unattributed_legacy_data(setup):
     owner, _, operator, _ = setup
     rollback = [("accounts", None)]
     executor = MigrationExecutor(connection)
@@ -309,11 +298,11 @@ def test_favorite_migration_preserves_existing_session_observations_and_window(s
     # ledger first; inspect the identical stored inputs on both sides of migration.
     product = create_product("favorite-migration")
     site = create_site(product)
-    allow(operator, product)
-    allow(operator, product, "display")
-    allow(operator, product, "process_local")
     try:
-        ingest_fixture(operator.pk, product.pk, "favorites-migration", "F", [candidate(product)])
+        batch, _ = ingest_fixture(
+            operator.pk, product.pk, "favorites-migration", "F", [candidate(product)]
+        )
+        receipt_id = batch.receipts.get().pk
         job = Job.objects.create(product=product, executor=operator, profile="s04-upgrade")
         window = WorkWindow.objects.create(
             product=product,
@@ -344,10 +333,19 @@ def test_favorite_migration_preserves_existing_session_observations_and_window(s
         assert MigrationExecutor(connection).migration_plan(leaves) == []
         assert not Favorite.objects.exists()
         assert Session.objects.filter(pk=cookie).exists()
-        assert read_current(owner.pk, selection) == before
+        # Going back before dataset versions models the unattributed legacy F ledger.
+        # Upgrading preserves the rows and Session without inventing provenance.
+        from observations.models import Batch, Receipt
+
+        assert Batch.objects.get(pk=batch.pk).source_reference_id is None
+        receipt = Receipt.objects.select_related("station_revision").get(pk=receipt_id)
+        assert receipt.station_revision_id == before["results"][0]["revision_id"]
+        assert str(receipt.station_revision.value) == before["results"][0]["value"]
         assert WorkWindow.objects.get(pk=window.pk).result == "pending"
+        session = client.get("/api/v1/me/")
+        assert session.status_code == 200 and session.json()["username"] == owner.username
         response = client.get("/api/v1/observations/current/", selection)
-        assert response.status_code == 200 and response.json()["count"] == 1
+        assert response.status_code == 403 and response.json() == {"code": "use_denied"}
     finally:
         MigrationExecutor(connection).migrate(leaves)
 
@@ -357,9 +355,6 @@ def test_city_summaries_respect_hourly_and_l_aqi_anchors(setup):
     city_product = create_product("favorite-hourly", shape="C")
     national = create_product("favorite-levels", shape="L", source=city_product.source)
     city = city_in_product(city_product)
-    for product in (city_product, national):
-        register_product(operator, product, data_until=datetime.max.date())
-        allow(operator, product, "process_local")
     late = START + timedelta(hours=12)
     ingest_fixture(
         operator.pk,
@@ -428,8 +423,9 @@ def test_station_favorite_requires_catalog_to_select_current_epoch(setup, loopba
     StationIdentifier.objects.filter(station=current.station).update(
         active_period=TimestamptzRange(START, None)
     )
-    for operation in ("retain_normalized", "display", "process_local"):
-        allow(operator, product, operation, fields=FIELDS[:2])
+    StationIdentifier.objects.filter(station__in=(current.station, closed.station)).update(
+        active_period=TimestamptzRange(START, BOUNDARY)
+    )
     ingest_fixture(
         operator.pk,
         product.pk,
@@ -469,7 +465,7 @@ def test_station_favorite_requires_catalog_to_select_current_epoch(setup, loopba
             assert tuple(listed[row["id"]][field] for field in projected) == expected
 
 
-def test_city_favorite_uses_authorized_non_anchor_readings_as_identity(setup, loopback):
+def test_city_favorite_uses_verified_non_anchor_readings_as_identity(setup, loopback):
     owner, _, operator, password = setup
     national = create_product("favorite-only-level", shape="L")
     local = create_product("favorite-only-rolling", shape="C", source=national.source)
@@ -490,17 +486,6 @@ def test_city_favorite_uses_authorized_non_anchor_readings_as_identity(setup, lo
         ),
         (withhold, "PM2.5Level", {"unit": "grade", "value": "2"}),
     ):
-        for operation in ("retain_normalized", "process_local"):
-            allow(operator, product, operation, fields=FIELDS[:2], indicator=indicator)
-        if product != withhold:
-            allow(
-                operator,
-                product,
-                "display",
-                fields=FIELDS[:2],
-                indicator=indicator,
-                object_code="CITY",
-            )
         ingest_fixture(
             operator.pk,
             product.pk,
@@ -511,6 +496,13 @@ def test_city_favorite_uses_authorized_non_anchor_readings_as_identity(setup, lo
                 for code in ("CITY", "HIDDEN")
             ],
         )
+
+    wrong_edition = SourceReference.objects.create(
+        source=national.source, **(MATERIAL | {"version": "unverified-favorite-directory"})
+    )
+    hidden.cityidentifier_set.update(source_reference=wrong_edition)
+    withhold.source_reference = None
+    withhold.save(update_fields=["source_reference"])
 
     with httpx.Client(base_url=loopback, trust_env=False) as client:
         headers = login(client, owner.username, password)
@@ -526,7 +518,8 @@ def test_city_favorite_uses_authorized_non_anchor_readings_as_identity(setup, lo
         summary = created.json()
         assert summary["state"] == "no_data"
         assert summary["results"] == []
-        assert all(summary[field] is None for field in ("name", "snapshot_at", "link"))
+        assert summary["name"] == city.name
+        assert summary["snapshot_at"] is None and summary["link"] is None
         assert add().status_code == 200
         detail = f"{FAVORITES}{summary['id']}/{SYNTHETIC}"
         assert (

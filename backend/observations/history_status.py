@@ -1,16 +1,14 @@
-"""A minimal import-attempt status, fenced by current account and source-use rights."""
+"""A minimal import-attempt status, visible only to its operator or a reviewer."""
 
 from accounts.research_session import SessionCheck, lock_users_and_groups, request_transaction
 from django.db.models import Q
 
-from .disposition import PACKAGE_SCOPE
 from .history import source_product
 from .import_uci import PROFILE
 from .models import ImportAttempt
-from .normalization import CONCENTRATIONS
-from .policy import REQUIRED, Denied, Scope, actor, applicable
+from .policy import Denied, actor
 from .s04_http import decode_cursor, encode_cursor, instant, page_size, params
-from .uci_catalog import STATIONS, WINDOWS
+from .uci_source import is_uci_product
 
 ROUTE = "history-imports"
 
@@ -25,18 +23,9 @@ def may_read(user):
     return user
 
 
-def permit(product, now):
-    grants = list(
-        product.usegrant_set.filter(revoked_at=None, operation__in=("retain_normalized", "review"))
-    )
-    applicable(product, "retain_normalized", PACKAGE_SCOPE, {"batch_identity"}, now, grants)
-    # One status describes the complete fixed historical selection.
-    for station in STATIONS:
-        for start, end in WINDOWS:
-            for indicator in CONCENTRATIONS:
-                scope = Scope("beijing", station, indicator, start, end)
-                for operation in ("retain_normalized", "review"):
-                    applicable(product, operation, scope, REQUIRED, now, grants)
+def permit(product):
+    if not is_uci_product(product):
+        raise Denied("product_mismatch")
 
 
 def project(attempt):
@@ -63,7 +52,7 @@ def read(request, attempt_id=None):
         rows = ImportAttempt.objects.filter(product=product)
         if not can_review(user):
             rows = rows.filter(actor_id=user_id)
-        permit(product, auth.now)
+        permit(product)
         if attempt_id is not None:
             attempt = rows.filter(pk=attempt_id).first()
             if attempt is None:
@@ -85,7 +74,7 @@ def read(request, attempt_id=None):
                 "results": [project(row) for row in page[:size]],
                 "page": {"page_size": size, "next_cursor": continuation},
             }
-        permit(product, auth.finish(()))
+        auth.finish(())
         return result
 
 
@@ -115,5 +104,6 @@ def lookup_submission(request, target, command):
     )
     if attempt is None:
         raise Denied("not_found")
-    permit(product, session.finish(()))
+    permit(product)
+    session.finish(())
     return {"attempt_id": str(attempt)}

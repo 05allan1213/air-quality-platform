@@ -6,7 +6,7 @@ from django.conf import settings
 from django.db import models
 from django.db.models import F, Q
 from django.utils import timezone
-from observations.models import Batch, City, Product, SourceReference, UseGrant, text
+from observations.models import Batch, City, Product, SourceReference, text
 
 USER = settings.AUTH_USER_MODEL
 
@@ -22,9 +22,8 @@ class Job(models.Model):
     standard = models.JSONField(default=dict, blank=True)
     backfill_policy = models.JSONField(default=dict, blank=True)
     backfill_cursor = models.DateTimeField(null=True)
-    validation_grant = models.ForeignKey(
-        UseGrant, null=True, on_delete=models.PROTECT, related_name="+"
-    )
+    # Frozen historical allocation ID. New jobs and runs cannot set it.
+    validation_grant_id = models.BigIntegerField(null=True, editable=False, db_index=True)
     disposed = models.BooleanField(default=False)
     cadence_seconds = models.PositiveIntegerField(default=3600)
     next_due_at = models.DateTimeField(null=True, db_index=True)
@@ -200,9 +199,8 @@ class Run(models.Model):
     owner = models.UUIDField(null=True)
     generation = models.PositiveBigIntegerField(default=0)
     endpoint = text(4, blank=True)
-    validation_grant = models.ForeignKey(
-        UseGrant, null=True, on_delete=models.PROTECT, related_name="+"
-    )
+    # Frozen historical allocation ID. New jobs and runs cannot set it.
+    validation_grant_id = models.BigIntegerField(null=True, editable=False, db_index=True)
     request_state = text(16, default="unsent")
     source_reference = models.ForeignKey(SourceReference, null=True, on_delete=models.PROTECT)
     reserved_at = models.DateTimeField(null=True, db_index=True)
@@ -246,7 +244,7 @@ class Run(models.Model):
                 | (
                     Q(
                         request_state="disposed",
-                        validation_grant=None,
+                        validation_grant_id=None,
                         reserved_at=None,
                         occupied_until=None,
                     )

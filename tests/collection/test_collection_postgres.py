@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from pathlib import Path
@@ -14,13 +14,12 @@ from queue import Queue
 from uuid import uuid4
 
 import pytest
-from collection import adapters, queries, services, writer
+from collection import adapters, services, writer
 from collection.adapters import transport
 from collection.models import ControlEvent, Job, Run, RunItem, WorkWindow
 from collection.queries import read_window
 from django.contrib.auth.models import Permission
 from django.db import IntegrityError, connection, transaction
-from observations.disposition import dispose_due
 from observations.models import (
     Batch,
     City,
@@ -36,20 +35,17 @@ from observations.models import (
     StationIdentifier,
     StationObservation,
 )
-from observations.policy import Denied, clock, revoke_grant
-from observations.queries import read_current
+from observations.policy import Denied, clock
 from psycopg.types.range import TimestamptzRange
 
 from tests.s02_support import (
     BOUNDARY,
     END,
     START,
-    allow,
     create_product,
     in_db_session,
     observe_db,
     reject_observation_write,
-    selector,
     sql_copy,
     wait_for_block,
 )
@@ -73,7 +69,6 @@ def operator(django_user_model):
                 "run_collection",
                 "manage_collection",
                 "review_observation",
-                "manage_grants",
             ],
         )
     )
@@ -85,13 +80,6 @@ def source():
     return Source.objects.create(
         namespace="s03.fixture", publisher="S03 PostgreSQL fixture", collection_limits=LIMITS
     )
-
-
-def grant(operator, product, operation, **kwargs):
-    terms = dict(data_from=date.min, data_until=date.max, fields=["*"])
-    if operation == "acquire_online":
-        terms["collection_limits"] = LIMITS
-    return allow(operator, product, operation, **(terms | kwargs))
 
 
 def make_job(operator, source, shape="C", **kwargs):
@@ -131,10 +119,7 @@ def request(job, *, target=BOUNDARY, reason="manual", token=None):
 
 @pytest.fixture
 def job(operator, source):
-    result = make_job(operator, source)
-    for operation in ("acquire_online", "retain_normalized", "process_local", "review", "display"):
-        grant(operator, result.product, operation)
-    return result
+    return make_job(operator, source)
 
 
 @pytest.fixture(autouse=True)
@@ -284,45 +269,52 @@ def test_v08_v09_expired_possible_request_requires_new_run_and_fences_old_owner(
     assert not job.product.source.collection_pause
 
 
-@pytest.mark.parametrize("phase", ["queued", "claimed", "in_flight"])
-def test_v15_withdraw_acquisition_authorization_at_every_access_boundary(operator, job, phase):
+@pytest.mark.parametrize("phase", ["queued", "claimed", "in_flight", "manifest"])
+def test_v15_pause_collection_at_every_access_boundary(operator, job, phase):
     run = services.submit(operator.pk, request(job))
     owner = None
     if phase != "queued":
         owner = services.claim(run.pk)
         assert owner
-    if phase == "in_flight":
+    if phase in ("in_flight", "manifest"):
         services.reserve(run.pk, owner)
-    permission = job.product.usegrant_set.get(operation="acquire_online")
-    revoke_grant(operator.pk, permission.pk, "withdraw before next access boundary")
+    if phase == "manifest":
+        services.mark_response(run.pk, owner, clock())
+    Product.objects.filter(pk=job.product_id).update(collection_pause="operator_pause")
     if phase == "queued":
         assert services.claim(run.pk) is None
     elif phase == "claimed":
-        with pytest.raises(Denied, match="use_denied"):
+        with pytest.raises(Denied, match="collection_paused"):
             services.reserve(run.pk, owner)
-    else:
-        with pytest.raises(Denied, match="use_denied"):
+    elif phase == "in_flight":
+        with pytest.raises(Denied, match="collection_paused"):
             services.mark_response(run.pk, owner, clock())
+    else:
+        with pytest.raises(Denied, match="collection_paused"):
+            writer.manifest(run.pk, owner, None)
     run.refresh_from_db()
-    assert run.request_state == ("possible" if phase == "in_flight" else "unsent")
-    assert (run.reserved_at is not None) == (phase == "in_flight")
-    assert run.fetched_at is None
+    assert run.request_state == {"in_flight": "possible", "manifest": "responded"}.get(
+        phase, "unsent"
+    )
+    assert (run.reserved_at is not None) == (phase in ("in_flight", "manifest"))
+    assert (run.fetched_at is not None) == (phase == "manifest")
     assert run.batch_id is None
     assert not RunItem.objects.filter(run=run).exists()
 
 
-def test_v15_revoke_serializes_against_waiting_access_reservation(operator, job):
+def test_v15_pause_serializes_against_waiting_access_reservation(operator, job):
     run = services.submit(operator.pk, request(job))
     owner = services.claim(run.pk)
-    permission = job.product.usegrant_set.get(operation="acquire_online")
     pid = Queue()
     with ThreadPoolExecutor(max_workers=1) as pool:
         with transaction.atomic():
-            Product.objects.select_for_update().get(pk=job.product_id)
+            Source.objects.select_for_update().get(pk=job.product.source_id)
             future = pool.submit(in_db_session, pid, lambda: services.reserve(run.pk, owner))
             wait_for_block(pid.get(timeout=5))
-            revoke_grant(operator.pk, permission.pk, "withdraw while access reservation waits")
-        with pytest.raises(Denied, match="use_denied"):
+            Source.objects.filter(pk=job.product.source_id).update(
+                collection_pause="operator_pause"
+            )
+        with pytest.raises(Denied, match="collection_paused"):
             future.result(timeout=5)
     run.refresh_from_db()
     assert run.request_state == "unsent"
@@ -330,20 +322,13 @@ def test_v15_revoke_serializes_against_waiting_access_reservation(operator, job)
 
 
 @pytest.mark.parametrize("shape", ["L", "S", "T"])
-def test_v16_has_to_authorize_actual_batch_scope(operator, source, shape):
+def test_v16_has_to_register_actual_fixture_profile_without_uses(operator, source, shape, settings):
     job = make_job(operator, source, shape, expected_codes=None)
-    narrow = {
-        "L": {"geography": "fixture-city"},
-        "S": {"object_code": "station-01"},
-        "T": {"data_from": BOUNDARY.date(), "data_until": END.date()},
-    }[shape]
-    grant(operator, job.product, "acquire_online", **narrow)
-    grant(operator, job.product, "process_local")
-    grant(operator, job.product, "retain_normalized")
-    with pytest.raises(Denied, match="use_denied"):
+    settings.S03_FIXTURE_HTTP = False
+    with pytest.raises(Denied, match="unregistered_profile"):
         services.submit(operator.pk, request(job))
     assert not Run.objects.exists()
-    grant(operator, job.product, "acquire_online")
+    settings.S03_FIXTURE_HTTP = True
     assert services.submit(operator.pk, request(job)).status == "pending"
 
 
@@ -352,8 +337,6 @@ def test_v16_source_budget_is_shared_across_products_and_keeps_failed_reservatio
     source.collection_limits = LIMITS | {"max_requests": 1}
     source.save(update_fields=["collection_limits"])
     other_job = make_job(operator, source, "L", expected_codes=None)
-    for operation in ("acquire_online", "retain_normalized", "process_local"):
-        grant(operator, other_job.product, operation)
     first = services.submit(operator.pk, request(job))
     second = services.submit(operator.pk, request(other_job))
     first_owner, second_owner = services.claim(first.pk), services.claim(second.pk)
@@ -379,7 +362,6 @@ def test_f01_quota_wait_reuses_unsent_run_and_recovers_without_http_retry(
     }
     source.save(update_fields=["collection_limits"])
     other_job = make_job(operator, source, "L", expected_codes=None)
-    allow_collection(operator, other_job)
 
     calls = []
     started = threading.Event()
@@ -470,7 +452,6 @@ def test_f01_quota_wait_on_last_attempt_still_allows_exactly_three_http_503(
     limits = LIMITS | {"min_interval_seconds": 0, "max_requests": 2}
     source.collection_limits = limits
     source.save(update_fields=["collection_limits"])
-    job.product.usegrant_set.filter(operation="acquire_online").update(collection_limits=limits)
     with ThreadingHTTPServer(("127.0.0.1", 0), Unavailable) as server:
         monkeypatch.setattr(transport, "ORIGIN", f"http://127.0.0.1:{server.server_port}")
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -576,7 +557,7 @@ def test_f01_legacy_exhausted_quota_is_reconciled(operator, job, upstream, last_
         ("source", "paused", "collection_paused"),
         ("actor", "paused", "permission_denied"),
         ("executor", "paused", "permission_denied"),
-        ("grant", "paused", "use_denied"),
+        ("product", "paused", "collection_paused"),
         ("disposed", "paused", "window_disposed"),
         ("closed", "coalesced", ""),
     ],
@@ -586,17 +567,16 @@ def test_f01_quota_wake_rechecks_admission(
 ):
     requester = django_user_model.objects.create_user("fixture-requester", is_staff=True)
     requester.user_permissions.add(Permission.objects.get(codename="run_collection"))
-    # The permission boundary is earlier than the next rolling slot.
-    permission = job.product.usegrant_set.get(operation="acquire_online")
-    permission.valid_until = clock() + timedelta(seconds=40)
-    permission.collection_limits = LIMITS | {"max_requests": 1}
-    permission.save(update_fields=["valid_until", "collection_limits"])
+    Source.objects.filter(pk=job.product.source_id).update(
+        collection_limits=LIMITS | {"max_requests": 1}
+    )
     first = services.submit(operator.pk, request(job))
     services.reserve(first.pk, services.claim(first.pk))
     waiting = services.submit(requester.pk, request(job, target=BOUNDARY + timedelta(hours=1)))
     services.execute(waiting.pk)
     waiting.refresh_from_db()
-    assert waiting.next_retry_at == permission.valid_until
+    first.refresh_from_db()
+    assert waiting.next_retry_at == first.reserved_at + timedelta(seconds=60)
     match change:
         case "job":
             Job.objects.filter(pk=job.pk).update(enabled=False)
@@ -607,8 +587,8 @@ def test_f01_quota_wake_rechecks_admission(
         case "actor" | "executor":
             who = requester if change == "actor" else operator
             django_user_model.objects.filter(pk=who.pk).update(is_active=False)
-        case "grant":
-            revoke_grant(operator.pk, permission.pk, "F quota wait revocation")
+        case "product":
+            Product.objects.filter(pk=job.product_id).update(collection_pause="operator_pause")
         case "disposed":
             WorkWindow.objects.filter(pk=waiting.window_id).update(disposed=True)
         case "closed":
@@ -637,10 +617,6 @@ def test_f01_tightened_limits_choose_first_available_slot(operator, job, period,
         period_seconds=period, min_interval_seconds=interval, max_concurrent=2, max_requests=2
     )
     job.product.source.save(update_fields=["collection_limits"])
-    # Only the source limits are binding here.
-    job.product.usegrant_set.filter(operation="acquire_online").update(
-        collection_limits=LIMITS | {"max_concurrent": 32}
-    )
     run = services.submit(operator.pk, request(job, target=BOUNDARY + timedelta(hours=3)))
     services.execute(run.pk)
     run.refresh_from_db()
@@ -654,7 +630,6 @@ def test_f01_wait_respects_latest_window_end(operator, source, job, upstream, mo
     first = services.submit(operator.pk, request(job))
     services.reserve(first.pk, services.claim(first.pk))
     latest = make_job(operator, source, "L", profile="f-latest-v1", expected_codes=None)
-    allow_collection(operator, latest)
     at = clock().replace(minute=0, second=0, microsecond=0)
     run = services.submit(operator.pk, request(latest, target=at))
     services.execute(run.pk)
@@ -672,36 +647,28 @@ def test_f01_wait_respects_latest_window_end(operator, source, job, upstream, mo
     assert run.attempt == 1 and run.reserved_at is None and not upstream[0]
 
 
-def test_f01_rights_transition_during_quota_refusal_preserves_wait(
-    operator, job, upstream, monkeypatch
-):
+def test_f01_blocked_reservation_keeps_source_budget_timer(operator, job, upstream, monkeypatch):
     first = services.submit(operator.pk, request(job))
     services.reserve(first.pk, services.claim(first.pk))
     run = services.submit(operator.pk, request(job, target=BOUNDARY + timedelta(hours=1)))
-    starts = clock() + timedelta(seconds=2)
-    grant(
-        operator,
-        job.product,
-        "acquire_online",
-        valid_from=starts,
-        collection_limits=LIMITS | {"max_requests": 1},
+    first.refresh_from_db()
+    blocked_until = first.occupied_until
+    Source.objects.filter(pk=job.product.source_id).update(
+        collection_limits=LIMITS | {"max_requests": 1}
     )
     budget = services.budget
 
-    def cross_boundary(*args):
+    def inspect_refusal(*args):
         try:
             budget(*args)
-        except services.BudgetExhausted:
-            wait_for_pg_time(starts)
+        except services.BudgetExhausted as exc:
+            assert exc.check_at >= blocked_until
             raise
 
-    monkeypatch.setattr(services, "budget", cross_boundary)
+    monkeypatch.setattr(services, "budget", inspect_refusal)
     services.execute(run.pk)
     run.refresh_from_db()
-    assert (run.status, run.request_state, run.next_retry_at) == ("pending", "unsent", starts)
-    services.reconcile_due()
-    first.refresh_from_db()
-    run.refresh_from_db()
+    assert (run.status, run.request_state) == ("pending", "unsent")
     assert run.next_retry_at == first.reserved_at + timedelta(seconds=60)
     assert run.attempt == 1 and run.reserved_at is None and not upstream[0]
 
@@ -722,7 +689,6 @@ def test_f01_early_slot_release_wakes_latest_before_window_end(
     owner = services.claim(first.pk)
     services.reserve(first.pk, owner)
     latest = make_job(operator, source, "L", profile="f-latest-v1", expected_codes=None)
-    allow_collection(operator, latest)
     waiting = services.submit(operator.pk, request(latest, target=at))
     services.execute(waiting.pk)
     waiting.refresh_from_db()
@@ -786,11 +752,6 @@ def upstream(monkeypatch):
     return calls, responses
 
 
-def allow_collection(operator, job):
-    for operation in ("acquire_online", "process_local", "retain_normalized", "review", "display"):
-        grant(operator, job.product, operation)
-
-
 def committed_facts(run):
     """Count recognizable facts through an independent PostgreSQL connection."""
     with observe_db() as conn, conn.cursor() as cur:
@@ -829,7 +790,6 @@ def test_v10_v14_committed_chunk_survives_and_retry_uses_fresh_batch(
             for city, code in zip(cities, codes, strict=True)
         ]
     )
-    allow_collection(operator, job)
     calls, responses = upstream
     packet = [
         {
@@ -933,7 +893,6 @@ def test_v13_two_station_roster_is_not_inferred_from_response(operator, source, 
     packet = station_packet(job, source)
     packet[1]["CO"] = None
     del packet[1]["SO2"]
-    allow_collection(operator, job)
     calls, responses = upstream
     responses.append(packet)
     run = services.submit(operator.pk, request(job))
@@ -1010,9 +969,8 @@ def test_v14_latest_only_historical_backfill_is_a_gap_without_network(operator, 
     assert {k: coverage[k] for k in ("E", "O", "V")} == {"E": 7, "O": 0, "V": 0}
 
 
-def test_v17_display_withdrawal_and_retention_disposition_have_different_effects(
-    operator, job, upstream
-):
+def test_v17_pausing_collection_preserves_existing_fixture_evidence(operator, source, upstream):
+    job = make_job(operator, source)
     calls, responses = upstream
     detail = "F optional source text unfaltering-shoal"
     responses.append(city_packet() | {"Quality": detail, "AqiLevel": 1})
@@ -1029,58 +987,21 @@ def test_v17_display_withdrawal_and_retention_disposition_have_different_effects
     )
     assert read_window(operator.pk, first.window_id)["coverage"]["V"] == 7
 
-    display = job.product.usegrant_set.get(operation="display")
-    revoke_grant(operator.pk, display.pk, "withdraw display only")
-    dispose_due(job.product_id)
+    services.change_job(operator.pk, job.pk, "pause")
     assert Batch.objects.filter(pk=batch_id).exists()
     assert first.items.filter(accepted=True).count() == 7
     assert read_window(operator.pk, first.window_id)["coverage"]["V"] == 7
-    with pytest.raises(Denied, match="use_denied"):
-        read_current(operator.pk, selector(job.product, job.city, at=BOUNDARY))
-
-    broad = job.product.usegrant_set.get(operation="retain_normalized")
-    narrower = grant(
-        operator,
-        job.product,
-        "retain_normalized",
-        fields=["normalized", "provenance", "collection_ledger"],
-    )
-    revoke_grant(operator.pk, broad.pk, "withdraw optional fields")
-    dispose_due(job.product_id)
-    assert Batch.objects.filter(pk=batch_id).exists()
-    assert first.items.filter(accepted=True).count() == 7
-    assert not Receipt.objects.filter(batch_id=batch_id).exclude(collection_metadata=None).exists()
     assert (
         not CityRevision.objects.filter(key__product=job.product).exclude(raw_value=None).exists()
     )
-    assert read_window(operator.pk, first.window_id)["coverage"]["V"] == 7
-
-    revoke_grant(operator.pk, narrower.pk, "withdraw normalized retention")
-    dispose_due(job.product_id)
-    first.refresh_from_db()
-    assert first.window.disposed and first.window.expected is None
-    assert first.manifest_count is None and first.batch_id is None
-    assert not first.items.exists()
-    assert not Batch.objects.filter(pk=batch_id).exists()
-    assert not Receipt.objects.filter(batch_id=batch_id).exists()
-    assert not CityObservation.objects.filter(product=job.product).exists()
-    with pytest.raises(Denied, match="use_denied"):
-        read_window(operator.pk, first.window_id)
-    grant(operator, job.product, "retain_normalized")
-    assert read_window(operator.pk, first.window_id) == {
-        "window_id": first.window_id,
-        "state": "disposed",
-        "coverage": None,
-    }
-    services.execute(first.pk)
-    with pytest.raises(Denied, match="window_disposed"):
+    assert Receipt.objects.filter(batch_id=batch_id).count() == 7
+    with pytest.raises(Denied, match="collection_paused"):
         services.submit(operator.pk, request(job, reason="backfill"))
     assert len(calls) == 1
 
 
 def test_l2_01_resume_is_limited_to_the_recorded_scope(operator, source, job):
     national = make_job(operator, source, "L", expected_codes=None)
-    allow_collection(operator, national)
     services.change_job(operator.pk, national.pk, "pause")
     Source.objects.filter(pk=source.pk).update(
         collection_pause="upstream_rate_limited",
@@ -1117,33 +1038,33 @@ def test_l2_01_resume_is_limited_to_the_recorded_scope(operator, source, job):
     ]
 
 
-def test_l2_02_grant_expiring_during_budget_check_cannot_open_http(
+def test_l2_02_inactive_executor_during_budget_check_cannot_open_http(
     operator, job, upstream, monkeypatch
 ):
-    permission = job.product.usegrant_set.get(operation="acquire_online")
-    expires = clock() + timedelta(seconds=2)
-    type(permission).objects.filter(pk=permission.pk).update(valid_until=expires)
     real_budget = services.budget
     checks = []
 
-    def wait_for_expiry(job, caps, now):
-        assert now < expires
+    def disable_executor(job, caps, now):
         real_budget(job, caps, now)
-        wait_for_pg_time(expires)
+        type(operator).objects.filter(pk=operator.pk).update(is_active=False)
         checks.append(now)
 
-    monkeypatch.setattr(services, "budget", wait_for_expiry)
+    monkeypatch.setattr(services, "budget", disable_executor)
     run = services.submit(operator.pk, request(job))
     services.execute(run.pk)
     run.refresh_from_db()
     assert len(checks) == 1 and upstream[0] == []
-    assert (run.status, run.request_state, run.error_code) == ("paused", "unsent", "use_denied")
+    assert (run.status, run.request_state, run.error_code) == (
+        "paused",
+        "unsent",
+        "permission_denied",
+    )
     assert run.reserved_at is None and run.batch_id is None
     assert run.window.owner is None
 
 
 @pytest.mark.parametrize("stage", ["queued", "manifest"])
-def test_l2_03_disposition_erases_roster_and_manifest_even_without_batch(
+def test_l2_03_historical_disposed_window_cannot_resume_even_without_batch(
     operator, job, upstream, stage
 ):
     run = services.submit(operator.pk, request(job))
@@ -1169,16 +1090,19 @@ def test_l2_03_disposition_erases_roster_and_manifest_even_without_batch(
         assert run.manifest_count == 7
     assert run.batch_id is None
 
-    g = job.product.usegrant_set.get(operation="retain_normalized")
-    revoke_grant(operator.pk, g.pk, "withdraw collection evidence retention before Batch")
-    dispose_due(job.product_id)
+    # Model the pre-upgrade terminal state; new acquisition must not recreate it.
+    WorkWindow.objects.filter(pk=run.window_id).update(
+        disposed=True, expected=None, roster_basis="", owner=None, lease_until=None
+    )
+    Run.objects.filter(pk=run.pk).update(status="paused", manifest_count=None, fetched_at=None)
     run.refresh_from_db()
     assert run.window.disposed and run.window.expected is None and not run.window.roster_basis
     assert not run.window.owner and run.status == "paused"
     assert run.manifest_count is None and run.fetched_at is None and run.batch_id is None
     assert not run.items.exists()
-    grant(operator, job.product, "retain_normalized")
     assert read_window(operator.pk, run.window_id)["coverage"] is None
+    with pytest.raises(Denied, match="window_disposed"):
+        services.submit(operator.pk, request(job, reason="backfill"))
     services.execute(run.pk)
     assert upstream[0] == []
 
@@ -1259,13 +1183,6 @@ def test_l2_06_whole_packet_acquisition_and_selective_processing_are_separate(
             active_period=TimestamptzRange(START, END),
             evidence="F roster",
         )
-    for operation in ("acquire_online", "process_local", "retain_normalized", "review"):
-        grant(operator, job.product, operation, geography="f-123", object_code="123")
-    with pytest.raises(Denied, match="use_denied"):
-        services.submit(operator.pk, request(job))
-    assert Run.objects.count() == 0 and upstream[0] == []
-
-    grant(operator, job.product, "acquire_online")
     upstream[1].append(
         [
             {
@@ -1284,7 +1201,7 @@ def test_l2_06_whole_packet_acquisition_and_selective_processing_are_separate(
     assert run.status == "finished" and run.batch_id and run.reserved_at
     assert run.manifest_count == 7 and len(upstream[0]) == 1
     assert set(run.items.values_list("object_code", flat=True)) == {"123"}
-    assert not QualityIssue.objects.filter(batch_id=run.batch_id).exists()
+    assert set(run.quality_issues.values_list("code", flat=True)) == {"outside_roster"}
     assert set(
         CityObservation.objects.filter(product=job.product).values_list(
             "city__geography", flat=True
@@ -1370,7 +1287,6 @@ def test_f02_response_classification_and_coverage(operator, source, upstream, sh
         body += [
             valid | {"TimePoint": (BOUNDARY - timedelta(hours=h)).isoformat()} for h in range(1, 24)
         ]
-    allow_collection(operator, job)
     calls, responses = upstream
     responses.append(body)
     run = services.submit(operator.pk, request(job))
@@ -1445,7 +1361,6 @@ def test_f02_response_classification_and_coverage(operator, source, upstream, sh
 def test_f02_later_response_preserves_window_evidence(operator, source, upstream, case):
     job = make_job(operator, source, "S", expected_codes=["A001", "B002"])
     valid, _ = station_packet(job, source)
-    allow_collection(operator, job)
     upstream[1].append([valid])
     first = services.submit(operator.pk, request(job))
     services.execute(first.pk)
@@ -1481,27 +1396,21 @@ def test_f02_later_response_preserves_window_evidence(operator, source, upstream
     assert len(output["receipts"]) == (14 if disputed else 7)
 
 
-def test_f02_unscoped_issue_is_classified_without_retaining_ungranted_detail(
-    operator, source, upstream
-):
+def test_f02_unresolved_identity_does_not_create_an_observation(operator, source, upstream):
     job = make_job(operator, source, "S", expected_codes=["A001"])
     (valid,) = station_packet(job, source, codes=("A001",))
-    grant(operator, job.product, "acquire_online")
-    for operation in ("process_local", "retain_normalized", "review"):
-        grant(operator, job.product, operation, geography=job.city.geography, object_code="A001")
     upstream[1].append([valid | {"PositionName": "Unverified station"}])
     run = services.submit(operator.pk, request(job))
     services.execute(run.pk)
     run.refresh_from_db()
-    assert run.result == "quality_only" and run.batch_id is None
-    assert not QualityIssue.objects.filter(product=job.product).exists()
+    assert run.result == "quality_only" and run.batch_id is not None
+    assert run.quality_issues.filter(code="station_mismatch", batch=run.batch).exists()
+    assert not StationObservation.objects.filter(product=job.product).exists()
     coverage = read_window(operator.pk, run.window_id)["coverage"]
     assert (coverage["E"], coverage["O"], coverage["V"]) == (7, 0, 0)
 
 
-def test_l2_followup_02_newly_effective_quota_rechecks_prior_reservation(
-    operator, job, upstream, monkeypatch
-):
+def test_l2_followup_02_tightened_source_budget_counts_prior_reservation(operator, job, upstream):
     calls, packets = upstream
     packets.append(city_packet())
     first = services.submit(operator.pk, request(job))
@@ -1510,101 +1419,45 @@ def test_l2_followup_02_newly_effective_quota_rechecks_prior_reservation(
     assert first.status == "finished" and len(calls) == 1
     Run.objects.filter(pk=first.pk).update(reserved_at=clock() - timedelta(seconds=2))
 
-    new_starts = clock() + timedelta(seconds=2)
-    grant(
-        operator,
-        job.product,
-        "acquire_online",
-        valid_from=new_starts,
-        collection_limits=LIMITS | {"max_requests": 1},
-    )
     second = services.submit(operator.pk, request(job, target=BOUNDARY + timedelta(hours=1)))
-    real_budget = services.budget
-    checked = []
-
-    def activate_after_budget(job, caps, now):
-        if not checked:
-            assert now < new_starts
-            real_budget(job, caps, now)
-            checked.append(now)
-            wait_for_pg_time(new_starts)
-        else:
-            real_budget(job, caps, now)
-
-    monkeypatch.setattr(services, "budget", activate_after_budget)
+    Source.objects.filter(pk=job.product.source_id).update(
+        collection_limits=LIMITS | {"max_requests": 1}
+    )
     packets.append(city_packet(at=BOUNDARY + timedelta(hours=1)))
     services.execute(second.pk)
     second.refresh_from_db()
-    assert checked and len(calls) == 1
+    assert len(calls) == 1
     assert second.request_state == "unsent" and second.reserved_at is None
     assert second.batch_id is None and not second.items.exists()
     assert Run.objects.filter(reserved_at__isnull=False).count() == 1
 
 
-def test_l2_followup_02_optional_metadata_expiry_during_final_tally(
-    operator, job, upstream, monkeypatch
+def test_l2_followup_02_normalized_receipt_metadata_does_not_require_use_grants(
+    operator, source, upstream
 ):
-    broad = job.product.usegrant_set.get(operation="retain_normalized")
-    grant(
-        operator,
-        job.product,
-        "retain_normalized",
-        fields=["normalized", "provenance", "collection_ledger"],
-    )
-    revoke_grant(operator.pk, broad.pk, "replace broad evidence grant")
-    dispose_due(job.product_id)
-    expires = clock() + timedelta(seconds=2)
-    metadata_fields = {"source_description", "primary_pollutant", "source_grade"}
-    grant(
-        operator,
-        job.product,
-        "retain_normalized",
-        fields=sorted(metadata_fields),
-        valid_until=expires,
-        expiry_mode="recoverable",
-        indicator="AQI",
-    )
+    job = make_job(operator, source)
     run = services.submit(operator.pk, request(job))
     upstream[1].append(
         city_packet() | {"Quality": "F metadata", "AqiLevel": 2, "PrimaryPollutant": "PM2.5"}
     )
-    real_tally = queries.tally
-    checked = []
-
-    def expire_during_tally(window, *args):
-        summary = real_tally(window, *args)
-        if not checked:
-            before = Receipt.objects.get(
-                collection_item__run=run, collection_item__indicator="AQI"
-            ).collection_metadata
-            assert before is not None and set(before) == metadata_fields
-            assert clock() < expires
-            checked.append(before)
-            wait_for_pg_time(expires)
-        return summary
-
-    monkeypatch.setattr(queries, "tally", expire_during_tally)
     services.execute(run.pk)
     run.refresh_from_db()
-    assert len(checked) == len(upstream[0]) == 1
+    assert run.status == "finished" and len(upstream[0]) == 1
     receipts = Receipt.objects.filter(collection_item__run=run)
-    for details in receipts.values_list("collection_metadata", flat=True):
-        assert not (set(details or {}) & metadata_fields)
-    if run.status == "finished":
-        assert receipts.count() == 7 and run.items.filter(accepted=True).count() == 7
-    else:
-        assert not receipts.exists() and not run.items.exists()
-        assert not run.window.closed_at and not run.batch_id
-        assert not CityObservation.objects.filter(product=job.product).exists()
+    assert receipts.count() == 7 and run.items.filter(accepted=True).count() == 7
+    details = receipts.get(collection_item__indicator="AQI").collection_metadata
+    assert details["source_description"] == "F metadata"
+    assert (
+        not CityRevision.objects.filter(key__product=job.product).exclude(raw_value=None).exists()
+    )
 
 
-def test_l2_followup_03_partial_station_withdrawal_preserves_other_station(
+def test_l2_followup_03_disposed_window_never_exposes_partial_station_evidence(
     operator, source, upstream
 ):
     job = make_job(operator, source, "S", expected_codes=["A001", "B002"])
     packet = station_packet(job, source)
     packet[0]["Quality"] = "F station A only marker"
-    allow_collection(operator, job)
     upstream[1].append(packet)
     run = services.submit(operator.pk, request(job))
     services.execute(run.pk)
@@ -1617,79 +1470,20 @@ def test_l2_followup_03_partial_station_withdrawal_preserves_other_station(
     )
     assert len(original_b) == 7
 
-    broad = job.product.usegrant_set.get(operation="retain_normalized")
-    grant(
-        operator,
-        job.product,
-        "retain_normalized",
-        object_code="B002",
-        fields=["normalized", "provenance", "collection_ledger"],
+    WorkWindow.objects.filter(pk=run.window_id).update(
+        disposed=True, expected=None, roster_basis=""
     )
-    revoke_grant(operator.pk, broad.pk, "withdraw station A evidence and whole packet provenance")
-    dispose_due(job.product_id)
-    run.refresh_from_db()
-    assert run.manifest_count is None and run.fetched_at is None
-    assert run.batch_id == batch_id
-    assert not run.items.filter(object_code="A001").exists()
-    assert (
-        set(run.items.filter(object_code="B002", accepted=True).values_list("pk", flat=True))
-        == original_b
-    )
-    assert (
-        set(Receipt.objects.filter(batch_id=batch_id).values_list("collection_item_id", flat=True))
-        == original_b
-    )
-    assert not Receipt.objects.filter(batch_id=batch_id).exclude(collection_metadata=None).exists()
-    assert StationObservation.objects.filter(product=job.product).count() == 7
-    current_b = read_window(operator.pk, run.window_id, {"object_code": "B002"})
-    assert (
-        current_b["coverage"]["O"]
-        == current_b["coverage"]["V"]
-        == current_b["coverage"]["accepted"]
-        == 7
-    )
-    assert current_b["coverage"]["E"] is None
-    assert {cell["object_code"] for cell in current_b["cells"]} == {"B002"}
-    assert current_b["state"] == "disposed" and current_b["runs"] == []
-    assert {item["id"] for item in current_b["items"] if item["accepted"]} == original_b
-    assert {item["batch_id"] for item in current_b["items"]} == {batch_id}
-    assert {receipt["item_id"] for receipt in current_b["receipts"]} == original_b
-    assert {receipt["batch_id"] for receipt in current_b["receipts"]} == {batch_id}
-    assert all("metadata" not in receipt for receipt in current_b["receipts"])
-    with pytest.raises(Denied, match="use_denied"):
-        read_window(operator.pk, run.window_id)
-    with pytest.raises(Denied, match="use_denied"):
-        read_window(operator.pk, run.window_id, {"object_code": "A001"})
-
-    grant(operator, job.product, "retain_normalized")
-    all_visible = read_window(operator.pk, run.window_id)
-    assert all_visible["coverage"]["V"] == 7 and all_visible["coverage"]["E"] is None
-    assert all_visible["runs"] == [] and "A001" not in json.dumps(all_visible, default=str)
+    for filters in ({}, {"object_code": "A001"}, {"object_code": "B002"}, {"object_code": "C003"}):
+        assert read_window(operator.pk, run.window_id, filters) == {
+            "window_id": run.window_id,
+            "state": "disposed",
+            "coverage": None,
+        }
     services.execute(run.pk)
     with pytest.raises(Denied, match="window_disposed"):
         services.submit(operator.pk, request(job, reason="backfill"))
-    assert len(upstream[0]) == 1 and not run.items.filter(object_code="A001").exists()
-
-
-def test_disposed_empty_station_does_not_reveal_other_survivors(operator, source, upstream):
-    codes = ["A001", "B002", "C003"]
-    job = make_job(operator, source, "S", expected_codes=codes)
-    upstream[1].append(station_packet(job, source, codes)[:2])  # C exists only in the roster.
-    allow_collection(operator, job)
-    run = services.submit(operator.pk, request(job))
-    services.execute(run.pk)
-    broad = job.product.usegrant_set.get(operation="retain_normalized")
-    b = grant(operator, job.product, "retain_normalized", object_code="B002")
-    grant(operator, job.product, "retain_normalized", object_code="C003")
-    revoke_grant(operator.pk, broad.pk, "withdraw A")
-    dispose_due(job.product_id)
-    assert run.items.filter(object_code="B002", accepted=True).count() == 7
-    projection = read_window(operator.pk, run.window_id, {"object_code": "C003"})
-    assert projection == {"window_id": run.window_id, "state": "disposed", "coverage": None}
-    revoke_grant(operator.pk, b.pk, "withdraw B")
-    dispose_due(job.product_id)
-    assert not run.items.exists()
-    assert read_window(operator.pk, run.window_id, {"object_code": "C003"}) == projection
+    assert len(upstream[0]) == 1 and run.items.filter(object_code="A001").count() == 7
+    assert Receipt.objects.filter(batch_id=batch_id, collection_item_id__in=original_b).count() == 7
 
 
 @pytest.mark.parametrize("filled_before_claim", [False, True])
@@ -1752,11 +1546,8 @@ def test_l2_followup_04_closed_backfill_successor_checks_gap_and_original_role(
     assert read_window(operator.pk, first.window_id)["coverage"]["V"] == 7
 
 
-def test_l2_followup_06_t_needs_processing_and_retention_only_for_aqi(operator, source, upstream):
+def test_l2_followup_06_t_writes_only_aqi_without_use_grants(operator, source, upstream):
     job = make_job(operator, source, "T")
-    grant(operator, job.product, "acquire_online")
-    for operation in ("process_local", "retain_normalized", "review"):
-        grant(operator, job.product, operation, indicator="AQI")
     upstream[1].append([city_packet()])
     run = services.submit(operator.pk, request(job))
     services.execute(run.pk)

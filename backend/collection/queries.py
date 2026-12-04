@@ -6,18 +6,45 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Q, TextField, Value
+from django.db.models.functions import Concat
 from observations.catalog import resolve
+from observations.cnemc_sources import endpoint_for as source_endpoint
+from observations.cnemc_sources import publication_runs
 from observations.models import CityIdentifier, QualityIssue, Receipt, SiteEpoch, StationIdentifier
 from observations.normalization import INDICATORS
-from observations.policy import Denied, Scope, actor, applicable, clock, locked_product
-from observations.quality_events import check_detail
+from observations.policy import Denied, Scope, actor, clock, locked_product
+from observations.quality_events import issue_linkage
 from observations.queries import params_once
-from observations.revisions import tables
+from observations.revisions import key_scope, tables
 
 from . import cnemc_jobs, control
-from .admission import LEDGER, data_scope, selected_scopes, selected_use
+from .admission import data_scope, fixture_runs, is_fixture_product, is_fixture_profile
 from .models import WorkWindow
+
+
+def uses_publication_ledger(product):
+    # A legacy A03 exact observation does not authorize an operations ledger.
+    return product.national_publication or source_endpoint(product) is not None
+
+
+def ledger_runs(product):
+    if is_fixture_product(product):
+        return fixture_runs(product)
+    return publication_runs(product).filter(
+        Q(batch__isnull=True) | Q(batch__profile=F("window__profile")),
+        Q(endpoint__in=("A01", "A07"), job__city__isnull=True, window__scope_key="national")
+        | Q(
+            endpoint__in=("A03", "A04", "A05"),
+            job__city__source_id=product.source_id,
+            window__scope_key=Concat(Value("city:"), F("job__city_id"), output_field=TextField()),
+        ),
+        job__disposed=False,
+        job__validation_grant_id=None,
+        job__profile=cnemc_jobs.PROFILE,
+        window__profile=F("job__profile"),
+        executor_id=F("job__executor_id"),
+    )
 
 
 def tally(
@@ -28,9 +55,10 @@ def tally(
     allowed=None,
     full=True,
     indicators=None,
-    detail_allowed=None,
 ):
-    expected = window.expected
+    runs, mixed = window_attempts(window)
+    publication = uses_publication_ledger(window.product)
+    expected = None if mixed else window.expected
 
     def included(code, ind):
         return (not object_code or code == object_code) and (not indicator or ind == indicator)
@@ -48,7 +76,7 @@ def tally(
         for k, (code, at, ind) in (expected or {}).items()
         if included(code, ind) and (allowed is None or k in allowed)
     }
-    items = window.items.all()
+    items = window.items.filter(run__in=runs)
     if object_code:
         items = items.filter(object_code=object_code)
     if indicator:
@@ -78,26 +106,42 @@ def tally(
             ),
         )
         if i["status"] == "rejected":
-            detail = i["reason"]
-            if detail and detail_allowed is not None and not detail_allowed(i):
-                detail = ""
-            cell.update(received=True, reason=detail or "invalid_field")
+            cell.update(received=True, reason=i["reason"] or "invalid_field")
         elif i["status"] == "absent" and not cell["received"]:
             cell["reason"] = "missing_key"
     obs, _, _, _, rf = tables(window.product.level)
     fields = ("collection_item__item_key", rf + "__key_id")
-    links = dict(
-        Receipt.objects.filter(
-            collection_item__in=items.filter(accepted=True), **{rf + "__isnull": False}
-        ).values_list(*fields)
+    contributing_items = (
+        items.filter(status__in=("accepted", "reread")) if mixed else items.filter(accepted=True)
     )
+    receipts = Receipt.objects.filter(
+        collection_item__in=contributing_items, **{rf + "__isnull": False}
+    )
+    receipts = receipts.filter(
+        batch_id=F("collection_item__run__batch_id"), batch__product_id=window.product_id
+    )
+    links = dict(receipts.values_list(*fields))
+    keys = obs.objects.filter(
+        product_id=window.product_id, pk__in=set(links.values()), revisions__is_current=True
+    )
+    if publication:
+        from observations.projection import publication_receipts
+
+        keys = keys.filter(
+            revisions__pk__in=publication_receipts(window.product)
+            .filter(**{rf + "__is_current": True})
+            .values(rf)
+        )
     current = {
         pk: (disputed, retired, quality)
-        for pk, disputed, retired, quality in obs.objects.filter(
-            product_id=window.product_id, pk__in=set(links.values()), revisions__is_current=True
-        ).values_list("pk", "disputed", "retired", "revisions__quality")
+        for pk, disputed, retired, quality in keys.values_list(
+            "pk", "disputed", "retired", "revisions__quality"
+        )
     }
     for k, pk in links.items():
+        # A receipt is evidence of arrival even if the current revision cannot be attributed.
+        if publication:
+            cells[k].update(received=True, accepted=True, reason="insufficient_evidence")
         if pk not in current:
             continue
         disputed, retired, quality = current[pk]
@@ -128,9 +172,7 @@ def tally(
     received = sum(c["received"] for c in covered.values())
     valid = sum(c["valid"] for c in covered.values())
     causes = (
-        set(window.runs.exclude(error_code="").values_list("error_code", flat=True))
-        if full
-        else set()
+        set(runs.exclude(error_code="").values_list("error_code", flat=True)) if full else set()
     )
     for c in cells.values():
         if c["reason"] == "insufficient_evidence" and causes.intersection(
@@ -224,71 +266,62 @@ def catalogue_scopes(product, entries):
     return result
 
 
-def selection_covers_code(window, job, code, indicator, readable):
-    """The all-selector also covers authorized directory cells outside the E roster."""
-    fields = (indicator,) if indicator else INDICATORS[window.product.shape]
-    zone = ZoneInfo(window.product.source_timezone)
+def selection_covers_code(window, job, code):
+    """The all-selector also covers directory cells outside the E roster."""
     at = window.target_start
     while at < window.target_end:
         try:
-            _, geography, _ = cnemc_jobs.resolved(job, [code], at)[code]
+            cnemc_jobs.resolved(job, [code], at)
         except Denied as exc:
             if exc.code != "identity_unresolved":
                 raise
         else:
-            day = at.astimezone(zone).date()
-            for field in fields:
-                try:
-                    readable(Scope(geography, code, field, day, day + timedelta(days=1)))
-                except Denied:
-                    continue
-                return True
+            return True
         at += cnemc_jobs.HOUR
     return False
 
 
-def project_window(window, job, grant_rows, now, requested_code, indicator, *, match_object):
-    """Authorize the frozen projection and return only individually readable cells."""
+def window_attempts(window):
+    """A business window can straddle two materials; its stored totals span both."""
+    runs = ledger_runs(window.product).filter(window=window)
+    return runs, window.runs.exclude(pk__in=runs).exists()
+
+
+def project_window(window, job, requested_code, indicator, *, match_object):
+    """Project only verified runs and cells in the frozen processing selection."""
     selection = window.selection
     objects = selection.get("objects", {})
     mode = selection.get("mode")
-    entries = dict(window.expected or {})
+    runs, mixed = window_attempts(window)
+    if not runs.exists():
+        raise Denied()
+    entries = {} if mixed else dict(window.expected or {})
     if mode == "include":
         entries = {
             k: value for k, value in entries.items() if value[2] in objects.get(value[0], ())
         }
     elif mode != "all":
         raise Denied()
-    for k, code, at, ind in window.items.values_list(
+    items = window.items.filter(run__in=runs)
+    for k, code, at, ind in items.values_list(
         "item_key", "object_code", "observed_at", "indicator"
     ):
         if mode == "all" or ind in objects.get(code, ()):
             entries[k] = (code, at, ind)
     scopes = catalogue_scopes(window.product, entries)
 
-    def readable(scope):
-        for op in ("review", "retain_normalized"):
-            applicable(window.product, op, scope, LEDGER, now, grant_rows)
-
-    allowed = set()
-    for key, scope in scopes.items():
-        try:
-            readable(scope)
-        except Denied:
-            continue
-        allowed.add(key)
+    allowed = set(scopes)
 
     indicators = set(INDICATORS[window.product.shape])
     full = False
     if not window.disposed:
         try:
             if mode == "all":
-                readable(data_scope(job, window.target_start, window.target_end))
+                data_scope(job, window.target_start, window.target_end)
             else:
                 frozen = copy(job)
                 frozen.selection = selection
-                for scope in cnemc_jobs.scopes(frozen, window.target_start, window.target_end):
-                    readable(scope)
+                cnemc_jobs.scopes(frozen, window.target_start, window.target_end)
             full = len(allowed) == len(entries)
         except Denied:
             pass
@@ -319,36 +352,39 @@ def project_window(window, job, grant_rows, now, requested_code, indicator, *, m
             and (indicator is None or scope.indicator == indicator)
             for scope in scopes.values()
         )
-        and not selection_covers_code(window, job, requested_code, indicator, readable)
+        and not selection_covers_code(window, job, requested_code)
     ):
         raise Denied()
-    return full, allowed, indicators
+    return full and not mixed, allowed, indicators
 
 
-def window_permission(window, job, grants, now, code=None, indicator=None, *, match_object=False):
+def window_permission(window, job, code=None, indicator=None, *, match_object=False):
     """Use the same evidence authorization for a window and every aggregate of it."""
-    if cnemc_jobs.managed(job):
-        return project_window(window, job, grants, now, code, indicator, match_object=match_object)
-    try:
-        for op in ("review", "retain_normalized"):
-            selected_use(job, window.target_start, window.target_end, op, LEDGER, now, grants)
-        return True, None, None
-    except Denied:
-        if not code or (job.expected_codes is not None and code not in job.expected_codes):
-            raise
-    selection = copy(job)
-    selection.expected_codes = [code]
-    scopes = [
-        scope
-        for scope in selected_scopes(selection, window.target_start, window.target_end)
-        if scope.object_code == code and (not indicator or scope.indicator == indicator)
-    ]
-    if not scopes:
+    if window.disposed or job.disposed or job.product_id != window.product_id:
         raise Denied()
-    for scope in scopes:
-        for op in ("review", "retain_normalized"):
-            applicable(window.product, op, scope, LEDGER, now, grants)
-    return False, None, None
+    if not ledger_runs(window.product).filter(window=window, job=job).exists():
+        raise Denied()
+    if uses_publication_ledger(window.product) and cnemc_jobs.managed(job):
+        return project_window(window, job, code, indicator, match_object=match_object)
+    if not is_fixture_profile(job):
+        raise Denied()
+    runs, mixed = window_attempts(window)
+    if code and not window.items.filter(run__in=runs, object_code=code).exists():
+        if window.expected is None:
+            entity, _ = resolve(window.product, code, window.target_end - timedelta(microseconds=1))
+            if job.city_id and job.city_id != (
+                entity.city_id if window.product.level == "station" else entity.pk
+            ):
+                raise Denied()
+        elif not any(code == row[0] for row in window.expected.values()):
+            raise Denied()
+    if mixed:
+        return (
+            False,
+            set(window.items.filter(run__in=runs).values_list("item_key", flat=True)),
+            None,
+        )
+    return True, None, None
 
 
 @transaction.atomic
@@ -369,10 +405,18 @@ def read_window(actor_id, window_id, params=None, *, rechecks=None):
     product = locked_product(pid)
     window = WorkWindow.objects.get(pk=window_id)
     window.product = product
-    first = window.runs.select_related("job__city", "job__product").order_by("created_at").first()
+    if (
+        window.disposed
+        and fixture_runs(product, include_disposed=True).filter(window=window).exists()
+    ):
+        # A disposed fixture can report its terminal state, never its former scope or rows.
+        return dict(window_id=window.pk, state="disposed", coverage=None)
+    visible_runs, mixed = window_attempts(window)
+    if run_id and not visible_runs.filter(pk=run_id).exists():
+        raise Denied()
+    first = visible_runs.select_related("job__city", "job__product").order_by("created_at").first()
     if first is None:
         raise Denied()
-    grant_rows = list(product.usegrant_set.filter(revoked_at=None))
 
     indicator = params.get("indicator")
     requested_code = params.get("object_code")
@@ -381,49 +425,20 @@ def read_window(actor_id, window_id, params=None, *, rechecks=None):
 
     def permit(now):
         actor(actor_id, "review_observation")
-        return window_permission(window, first.job, grant_rows, now, requested_code, indicator)
+        return window_permission(window, first.job, requested_code, indicator)
 
     projection = permit(clock())
     full, allowed, indicators = projection
-    optional_checks = set()
-    detail_checks = set()
 
     def confirm_projection(now):
         if permit(now) != projection:
             raise Denied()
-        for scope in detail_checks:
-            check_detail(product, scope, now, grant_rows, review=True)
-        for scope, field in optional_checks:
-            for op in ("review", "retain_normalized"):
-                applicable(product, op, scope, {field}, now, grant_rows)
 
     # A composed read must recheck the exact page it used, under the same product lock.
     if rechecks is not None:
         rechecks.append(confirm_projection)
-    if window.disposed:
-        survivors = window.items.all()
-        if requested_code:
-            survivors = survivors.filter(object_code=requested_code)
-        if indicator:
-            survivors = survivors.filter(indicator=indicator)
-        if not survivors.exists():
-            return dict(window_id=window.pk, state="disposed", coverage=None)
     if indicator and indicator not in INDICATORS[product.shape]:
         return dict(window_id=window.pk, state="not_applicable", coverage=None)
-    read_at = clock()
-
-    def allow_detail(item):
-        at = item["observed_at"]
-        day = at.astimezone(ZoneInfo(product.source_timezone)).date()
-        try:
-            _, geo = resolve(product, item["object_code"], at)
-            scope = Scope(geo, item["object_code"], item["indicator"], day, day + timedelta(days=1))
-            check_detail(product, scope, read_at, grant_rows, review=True)
-        except Denied:
-            return False
-        detail_checks.add(scope)
-        return True
-
     coverage, cells = tally(
         window,
         requested_code,
@@ -431,15 +446,10 @@ def read_window(actor_id, window_id, params=None, *, rechecks=None):
         allowed=allowed,
         full=full,
         indicators=indicators,
-        detail_allowed=allow_detail,
     )
     # A mixed batch may survive partial erasure. Never project its original counts or
     # fetch history to a caller who may only see a subset of its item lineage.
-    runs = (
-        window.runs.order_by("created_at", "pk")
-        if full and not window.disposed
-        else window.runs.none()
-    )
+    runs = visible_runs.order_by("created_at", "pk")
     runs = runs.filter(pk=run_id) if run_id else runs
     entries = list(
         runs.values(
@@ -466,7 +476,11 @@ def read_window(actor_id, window_id, params=None, *, rechecks=None):
         )[run_offset : run_offset + 51]
     )
     keys = sorted(cells)[offset : offset + 51]
-    subset = window.items.filter(item_key__in=keys[:50]).order_by("id")
+    subset = window.items.filter(item_key__in=keys[:50], run__in=visible_runs).order_by("id")
+    if mixed:
+        for entry in entries:
+            # The predecessor and stored result may reflect attempts outside this material.
+            entry.update(predecessor_id=None, result="")
     if run_id:
         subset = subset.filter(run_id=run_id)
     details = list(
@@ -484,17 +498,14 @@ def read_window(actor_id, window_id, params=None, *, rechecks=None):
         )[:101]
     )
     for row in details:
-        if row["reason"] and not allow_detail(row):
-            row["reason"] = ""
         for field in ("object_code", "observed_at", "indicator"):
             del row[field]
     page_items = [item["id"] for item in details[:100]]
     receipts = []
-    for receipt in (
-        Receipt.objects.filter(collection_item_id__in=page_items)
-        .select_related("collection_item")
-        .order_by("pk")[:101]
-    ):
+    page_receipts = Receipt.objects.filter(
+        collection_item_id__in=page_items, batch_id=F("collection_item__run__batch_id")
+    )
+    for receipt in page_receipts.select_related("collection_item").order_by("pk")[:101]:
         entry = dict(
             id=receipt.pk,
             item_id=receipt.collection_item_id,
@@ -506,22 +517,14 @@ def read_window(actor_id, window_id, params=None, *, rechecks=None):
             },
         )
         if receipt.collection_metadata:
-            item = receipt.collection_item
-            day = item.observed_at.astimezone(ZoneInfo(product.source_timezone)).date()
-            try:
-                _, geo = resolve(product, item.object_code, item.observed_at)
-            except Denied:
-                geo = None
-            if geo is not None:
-                scope = Scope(geo, item.object_code, item.indicator, day, day + timedelta(days=1))
-                for field, value in receipt.collection_metadata.items():
-                    try:
-                        for op in ("review", "retain_normalized"):
-                            applicable(product, op, scope, {field}, read_at, grant_rows)
-                    except Denied:
-                        continue
-                    entry.setdefault("metadata", {})[field] = value
-                    optional_checks.add((scope, field))
+            from observations.projection import OPTIONAL
+
+            if metadata := {
+                name: receipt.collection_metadata[name]
+                for name in OPTIONAL
+                if name in receipt.collection_metadata
+            }:
+                entry["metadata"] = metadata
         receipts.append(entry)
     confirm_projection(clock())
     return dict(
@@ -583,21 +586,37 @@ def read_run(request, run_id):
     return projection
 
 
+def management_issue_scope(event, product, key):
+    from observations.quality_governance import checks
+
+    if not source_endpoint(product):
+        return checks(event, product, key)
+    issue_linkage(event)
+    if event.product_id != product.pk or (key is not None and key.product_id != product.pk):
+        raise Denied()
+    run = event.run or getattr(event.batch, "collection_run", None)
+    if not (
+        run
+        and (event.batch_id is None or event.batch_id == run.batch_id)
+        and ledger_runs(product).filter(pk=run.pk).exists()
+    ):
+        raise Denied()
+    return key_scope(key) if key else Scope.from_issue(event.scope)
+
+
 def read_run_issues(run, projection):
-    from observations.quality_governance import checks, event_result
+    from observations.quality_governance import event_result
 
     product = run.job.product
     items = {entry["id"] for entry in projection["items"]}
     issues = QualityIssue.objects.filter(run=run, run_item_id__in=items)
     if projection["runs"]:
         issues |= QualityIssue.objects.filter(run=run, run_item__isnull=True)
-    grants = list(product.usegrant_set.filter(revoked_at=None))
     result = []
     for issue in issues.select_related("city_key", "station_key").order_by("pk")[:50]:
         key = issue.city_key or issue.station_key
         try:
-            now = clock()
-            scope = checks(issue, product, key, grants, now)
+            scope = management_issue_scope(issue, product, key)
         except Denied:
             continue
         result.append(event_result(issue, product, key, scope))

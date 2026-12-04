@@ -30,6 +30,59 @@ EXPORTS = PREFIX + "me/exports/"
 SAVED = PREFIX + "me/saved-queries/"
 SCOPE = "?scope=synthetic"
 MARK = re.compile(r"[0-9a-f]{64}")
+FROZEN_TESTS = ".contract-tests"
+S05_CORE_TABLES = {
+    "accounts_exportticket",
+    "accounts_exportticket_products",
+    "accounts_savedquery",
+    "accounts_savedquerytarget",
+    "auth_user",
+    "django_session",
+    "observations_batch",
+    "observations_cityobservation",
+    "observations_cityrevision",
+    "observations_product",
+    "observations_receipt",
+    "observations_usegrant",
+}
+
+
+def copy_contract_helpers(backend):
+    target = backend / FROZEN_TESTS
+    target.mkdir()
+    for member in ("s05_support.py", "s05_http.py"):
+        shutil.copyfile(backend.parent / "tests" / member, target / member)
+
+
+def frozen_environment(env, backend):
+    return env | {
+        "DJANGO_SETTINGS_MODULE": "config.settings",
+        "PYTHONPATH": os.pathsep.join(
+            map(str, (backend, backend / FROZEN_TESTS, ROOT / "scripts"))
+        ),
+    }
+
+
+def assert_frozen_imports():
+    import config.settings
+    import s05_http
+    import s05_support
+
+    require(
+        Path(config.settings.__file__).resolve().is_relative_to(BASELINE_MOUNT)
+        and all(
+            Path(helper.__file__).resolve().is_relative_to(BASELINE_MOUNT / FROZEN_TESTS)
+            for helper in (s05_http, s05_support)
+        ),
+        "wrong_frozen_contract_code",
+    )
+
+
+@contextmanager
+def baseline(root, receipt):
+    with verify_s06.baseline_code(root, receipt) as backend:
+        copy_contract_helpers(backend)
+        yield backend
 
 
 @contextmanager
@@ -112,14 +165,10 @@ def diagnostic(exc):
 def prepare_old(password):
     import django
     from django.core.management import call_command
+    from s07_regression_upgrade import database_snapshot, migration_state, table_columns
 
     django.setup()
-    import config.settings
-
-    require(
-        Path(config.settings.__file__).resolve().is_relative_to(BASELINE_MOUNT),
-        "wrong_s05_settings",
-    )
+    assert_frozen_imports()
     call_command("migrate", interactive=False, verbosity=0)
     from accounts.models import ExportTicket
     from accounts.research_exports import export_fields
@@ -184,6 +233,13 @@ def prepare_old(password):
             research = query | {"input_version": summary["input_version"]}
             first = parse(client.post(DETAILS, json=research | {"page_size": 1}), 200, "s05_page")
             require(first["page"]["next_cursor"], "s05_cursor")
+            continuation = research | {"page_size": 1, "cursor": first["page"]["next_cursor"]}
+            second = parse(client.post(DETAILS, json=continuation), 200, "s05_continuation")
+            require(
+                second["input_version"] == research["input_version"]
+                and second["results"][0]["key"] != first["results"][0]["key"],
+                "s05_continuation_advanced",
+            )
             ticket = parse(
                 client.post(EXPORTS, json={"kind": "detail", "groups": [research], "fields": []}),
                 201,
@@ -201,25 +257,176 @@ def prepare_old(password):
                     "exact": exact,
                     "row": exact_rows[0],
                     "cursor": first["page"]["next_cursor"],
-                    "first_key": first["results"][0]["key"],
                     "ticket": ticket,
                     "download": file_receipt,
-                    "saved_id": saved["id"],
+                    "saved": saved,
                     "operator": operator.pk,
                 }
             )
+    columns = table_columns()
+    old["reference"] = {
+        "columns": {table: columns[table] for table in sorted(S05_CORE_TABLES)},
+        "metadata_max_id": {},
+        "retired_permission_ids": [],
+    }
+    old["preserved"] = database_snapshot(reference=old["reference"], before_upgrade=True)
+    old["migrations"] = migration_state()
     return old
 
 
-def accepted_upgrade(old):
+def reject_source(response, label):
+    require(parse(response, 403, label) == {"code": "use_denied"}, f"{label}_code")
+    require("Content-Disposition" not in response.headers, f"{label}_attachment")
+
+
+def private_items(client, saved, ticket):
+    saved_url = f"{SAVED}{saved['id']}/{SCOPE}"
+    ticket_url = f"{EXPORTS}{ticket['id']}/{SCOPE}"
+    for url, original in ((saved_url, saved), (ticket_url, ticket)):
+        actual = parse(client.get(url), 200, "old_private_metadata")
+        require(actual == original, "old_private_metadata_changed")
+    with session() as outsider:
+        password = secrets.token_urlsafe(24)
+        username = new_account(password)
+        csrf(outsider)
+        parse(
+            outsider.post(
+                PREFIX + "auth/login/", json={"username": username, "password": password}
+            ),
+            200,
+            "outsider_login",
+        )
+        for endpoint in (
+            saved_url,
+            ticket_url,
+            f"{EXPORTS}{ticket['id']}/download/{SCOPE}",
+        ):
+            require(
+                parse(outsider.get(endpoint), 404, "other_owner") == {"code": "not_found"},
+                "old_private_wrong_owner",
+            )
+    return {
+        "saved_metadata_http": 200,
+        "ticket_metadata_http": 200,
+        "other_owner_http": 404,
+    }
+
+
+def new_account(password):
+    from django.contrib.auth import get_user_model
+
+    username = "upgrade-outsider-" + secrets.token_hex(4)
+    get_user_model().objects.create_user(username, password=password)
+    return username
+
+
+def unavailable_research(client, *, page, saved, ticket):
+    result = private_items(client, saved, ticket)
+    reject_source(client.post(DETAILS, json=page), "old_research_cursor")
+    reject_source(client.post(f"{SAVED}{saved['id']}/run/{SCOPE}"), "old_saved_run")
+    return result | {
+        "detail_cursor_http": 403,
+        "saved_query_run_http": 403,
+        "export_download": rejected_v1_download(client, ticket),
+    }
+
+
+def current_research(client, data, label):
+    from accounts.models import ExportTicket
+    from accounts.research_exports import FORMAT
+    from django.contrib.auth import get_user_model
+    from s05_support import HOUR, START, candidate, city, ingest, product
+
+    # Independent authored input: do not attach a new reference to the old rows.
+    operator = get_user_model().objects.get(pk=data["operator"])
+    item = product(label, "C")
+    target = city(item)
+    rows = [candidate(item, at=START + i * HOUR, token=1, value=str(i + 10)) for i in range(3)]
+    ingest(operator, item, rows)
+    exact = data["exact"] | {"product": item.pk, "city": target.pk}
+    projected = parse(client.get(EXACT, params=exact), 200, "current_exact")["results"]
+    require(
+        len(projected) == 1 and projected[0]["value"] == data["row"]["value"], "current_exact_value"
+    )
+    mark = projected[0]["input_version"]
+    require(isinstance(mark, str) and MARK.fullmatch(mark), "current_exact_mark")
+    query = {key: value for key, value in data["query"].items() if key != "input_version"}
+    query["selection"] = query["selection"] | {
+        "product": item.pk,
+        "source": item.source.namespace,
+        "cities": [target.pk],
+    }
+    summary = parse(client.post(STATISTICS, json=query), 200, "current_summary")
+    page = query | {"input_version": summary["input_version"], "page_size": 1}
+    first = parse(client.post(DETAILS, json=page), 200, "current_first_page")
+    cursor = first["page"]["next_cursor"]
+    require(cursor, "current_cursor_missing")
+    continuation = page | {"cursor": cursor}
+    second = parse(client.post(DETAILS, json=continuation), 200, "current_next_page")
+    require(second["results"][0]["key"] != first["results"][0]["key"], "current_cursor_stuck")
+    saved = parse(client.post(SAVED, json=query | {"title": label}), 201, "current_saved")
+    rerun = parse(client.post(f"{SAVED}{saved['id']}/run/{SCOPE}"), 200, "current_saved_run")
+    require(rerun["result"]["input_version"] == summary["input_version"], "current_saved_version")
+    ticket = parse(
+        client.post(
+            EXPORTS,
+            json={
+                "kind": "detail",
+                "groups": [query | {"input_version": summary["input_version"]}],
+                "fields": [],
+            },
+        ),
+        201,
+        "current_ticket",
+    )
+    persisted = ExportTicket.objects.get(pk=ticket["id"])
+    download = csv_download(client, ticket)
+    require(
+        persisted.format_version == FORMAT and download["sha256"] == persisted.data_sha256,
+        "current_csv_format_or_digest",
+    )
+    mixed = parse(client.post(DETAILS, json=page | {"input_version": mark}), 409, "mixed_version")
+    require(mixed == {"code": "input_changed"}, "mixed_version_code")
+    ingest(operator, item, [candidate(item, token=2, value="12")])
+    stale = parse(client.post(DETAILS, json=continuation), 409, "current_stale")
+    require(stale == {"code": "input_changed"}, "current_stale_code")
+    changed = parse(client.get(EXACT, params=exact), 200, "current_exact_changed")["results"]
+    require(
+        len(changed) == 1
+        and changed[0]["input_version"] != mark
+        and changed[0]["value"] == "12.000000",
+        "new_exact_mark",
+    )
+    return {
+        "next_page_http": 200,
+        "saved_query_run_http": 200,
+        "export_download": download,
+        "stale_cursor_http": 409,
+        "exact_mark_in_details_http": 409,
+        "exact_reread_changed": True,
+    }
+
+
+def accepted_upgrade(old, result):
     import django
     from django.core.management import call_command
+    from s07_regression_upgrade import database_snapshot, migration_state
 
     django.setup()
+    require(not old["migrations"]["pending"], "s05_pending_migrations")
+    result["s05"] = old["migrations"]
+    before = result["before"] = migration_state()
+    require(before["pending"] and all(not step[-1] for step in before["pending"]), "s05_forward")
     call_command("migrate", interactive=False, verbosity=0)
-    from django.contrib.auth import get_user_model
-    from observations.models import Product
-    from s05_support import candidate, ingest
+    first = result["first"] = migration_state()
+    require(not first["pending"], "current_pending_migrations")
+    snapshot = database_snapshot()
+    call_command("migrate", interactive=False, verbosity=0)
+    result["second"] = migration_state()
+    require(result["second"] == first and database_snapshot() == snapshot, "second_migration_drift")
+    preserved = database_snapshot(reference=old["reference"])
+    require(preserved == old["preserved"], "s05_core_table_contents_changed")
+    result["preserved"] = {table: row[0] for table, row in preserved.items()}
 
     evidence = []
     with session() as client:
@@ -228,53 +435,26 @@ def accepted_upgrade(old):
         require(user["username"] == "compat-reader", "old_session_identity")
         csrf(client)
         for data in old["products"]:
-            query, exact = data["query"], data["exact"]
-            rows = parse(client.get(EXACT, params=exact), 200, "s07_exact")["results"]
-            require(len(rows) == 1, "s07_exact_row")
-            row = rows[0]
-            mark = row.pop("input_version")
-            require(isinstance(mark, str) and MARK.fullmatch(mark), "s07_exact_mark")
-            require(row == data["row"], "s05_exact_projection_changed")
-            page = query | {"page_size": 1, "cursor": data["cursor"]}
-            second = parse(client.post(DETAILS, json=page), 200, "s05_cursor_continued")
-            require(
-                second["input_version"] == query["input_version"]
-                and second["results"][0]["key"] != data["first_key"],
-                "s05_cursor_result",
+            reject_source(client.get(EXACT, params=data["exact"]), "old_exact")
+            cases = unavailable_research(
+                client,
+                page=data["query"] | {"page_size": 1, "cursor": data["cursor"]},
+                saved=data["saved"],
+                ticket=data["ticket"],
             )
-            saved = parse(
-                client.post(f"{SAVED}{data['saved_id']}/run/{SCOPE}"), 200, "s05_saved_run"
-            )
-            require(saved["state"] in {"current", "baseline_unavailable"}, "s05_saved_state")
-            require(saved["result"]["input_version"] == query["input_version"], "s05_saved_version")
-            file_receipt = rejected_v1_download(client, data["ticket"])
-            mixing = parse(
-                client.post(DETAILS, json=query | {"input_version": mark}), 409, "c02_mixed"
-            )
-            require(mixing == {"code": "input_changed"}, "c02_mixed_diagnostic")
-            if data["role"] == "changing":
-                p = Product.objects.get(pk=query["selection"]["product"])
-                operator = get_user_model().objects.get(pk=data["operator"])
-                ingest(operator, p, [candidate(p, token=2, value="99")])
-                stale = parse(client.post(DETAILS, json=query), 409, "s05_changed_version")
-                require(stale == {"code": "input_changed"}, "s05_version_diagnostic")
-                response = client.get(f"{EXPORTS}{data['ticket']['id']}/download/{SCOPE}")
-                denial = parse(response, 409, "s05_changed_ticket")
-                require(denial == {"code": "method_changed"}, "s05_ticket_diagnostic")
-                require("Content-Disposition" not in response.headers, "s05_denial_csv_header")
             evidence.append(
                 {
                     "role": data["role"],
-                    "exact_projection_unchanged": True,
-                    "new_exact_version": "opaque_sha256",
-                    "old_cursor_continued": True,
-                    "old_saved_query_state": saved["state"],
-                    "csv": file_receipt,
-                    "exact_mark_in_research_status": 409,
-                    "changed_ticket_reject_status": 409 if data["role"] == "changing" else None,
+                    "old_exact_before_http": 200,
+                    "old_exact_after_http": 403,
+                    "old_cursor_before_http": 200,
+                    "old_csv_before": data["download"],
+                    **cases,
                 }
             )
-        rejected_v1_download(client, old["products"][0]["ticket"])
+        evidence.append(
+            {"current_source": current_research(client, old["products"][0], "s07-current-contract")}
+        )
     return evidence
 
 
@@ -295,16 +475,10 @@ def sandbox():
     result = {"baseline": verify_s06.BASELINE, "origin": "F", "status": "FAIL"}
     try:
         child = subprocess.run(
-            [sys.executable, "-B", __file__, "--old"],
+            [sys.executable, "-BP", __file__, "--old"],
             cwd=old_dir,
-            env=env
-            | {
-                "DJANGO_SETTINGS_MODULE": "config.settings",
-                "PYTHONPATH": os.pathsep.join(
-                    map(str, (old_dir, ROOT / "scripts", ROOT / "tests"))
-                ),
-                "S07_COMPAT_PASSWORD": secrets.token_urlsafe(30),
-            },
+            env=frozen_environment(env, old_dir)
+            | {"S07_COMPAT_PASSWORD": secrets.token_urlsafe(30)},
             check=False,
             capture_output=True,
             text=True,
@@ -315,7 +489,7 @@ def sandbox():
             if old_failure.is_file():
                 result["old_failure"] = json.loads(old_failure.read_text())
             require(False, "s05_compat_seed_failed")
-        result["cases"] = accepted_upgrade(json.loads(child.stdout))
+        result["cases"] = accepted_upgrade(json.loads(child.stdout), result)
         result["status"] = "PASS"
     except Exception as exc:
         result["error"] = diagnostic(exc)
@@ -333,7 +507,7 @@ def run():
     try:
         with (
             verify_s06.freeze_source(root) as (snapshot, digest),
-            verify_s06.baseline_code(root, receipt) as old,
+            baseline(root, receipt) as old,
             verify_s06.cluster(env, receipt) as (container, image),
         ):
             receipt["source_before"] = digest

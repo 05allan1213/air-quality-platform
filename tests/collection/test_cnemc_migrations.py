@@ -69,7 +69,6 @@ def test_pending_s03_run_and_grants_survive_upgrade_and_disposable_rollback():
         )
         MigrationExecutor(connection).migrate(leaves)
         from collection.models import Run
-        from observations.models import UseGrant
 
         recovered = Run.objects.select_related("job", "window").get(pk=run.pk)
         assert (
@@ -83,14 +82,15 @@ def test_pending_s03_run_and_grants_survive_upgrade_and_disposable_rollback():
             recovered.window.selection == recovered.job.selection == {}
             and not recovered.job.disposed
         )
-        old_grant = UseGrant.objects.get(pk=grant.pk)
-        assert (
-            old_grant.max_total_requests is None
-            and old_grant.endpoints == []
-            and old_grant.terms_version == "1"
-        )
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT max_total_requests, endpoints, terms_version FROM observations_usegrant WHERE id=%s",
+                [grant.pk],
+            )
+            assert cursor.fetchone() == (None, "[]", "1")
         MigrationExecutor(connection).migrate(old)
         assert model("collection.Run").objects.get(pk=run.pk).request_id == uid
+        grant.delete()  # Dispose the test-owned V3 row before freezing the archive again.
         with connection.cursor() as cursor:
             cursor.execute("SELECT pg_get_functiondef('s03_freeze_job'::regproc)")
             assert "NEW.disposed" not in cursor.fetchone()[0]

@@ -95,7 +95,7 @@ def fetch(endpoint, city_code, city_name, target, *, synthetic):
         raise WireError("unregistered_profile")
     if synthetic is True and settings.CNEMC_FIXTURE_HTTP:
         origin = transport.ORIGIN
-    elif synthetic is False and settings.CNEMC_MODE in {"limited", "periodic"}:
+    elif synthetic is False and settings.CNEMC_MODE == "periodic":
         origin = ORIGIN
     else:
         raise WireError("unregistered_profile")
@@ -246,9 +246,14 @@ def parse(
     selected = []
     issues = set()
     trend_slots = set()
-    for raw in payload:
+    rejected = []
+    for ordinal, raw in enumerate(payload, 1):
         if not isinstance(raw, dict):
-            raise WireError("invalid_row", responded=True)
+            if contract.exact or contract.shape == "C":
+                raise WireError("invalid_row", responded=True)
+            issues.add("invalid_row")
+            rejected.append((ordinal, "invalid_row"))
+            continue
         # Check every exact-response timestamp, including rows outside our local process right.
         # Finish validation before handing any observation to the writer.
         if contract.exact:
@@ -266,6 +271,7 @@ def parse(
                 raise WireError(exc.code, responded=True) from None
             if included is None:
                 issues.add(exc.code)
+                rejected.append((ordinal, exc.code))
             continue
         indicators = contract.indicators if included is None else included.get(code, ())
         if not indicators and contract.shape not in {"C", "T"}:
@@ -285,6 +291,7 @@ def parse(
             if contract.shape == "C" or contract.exact:
                 raise WireError(exc.code, responded=True) from None
             issues.add(exc.code)
+            rejected.append((ordinal, exc.code))
             continue
         at = observed.observed_at_utc
         if contract.shape == "T":
@@ -295,13 +302,13 @@ def parse(
             issues.add("outside_target")
             continue
         if indicators:
-            selected.append((identity, stamp, observed, raw, indicators))
+            selected.append((ordinal, identity, stamp, observed, raw, indicators))
 
     rows = []
     unverified = replace(
         profile, standard_series="unknown", standard_basis="unknown", standard_evidence=""
     )
-    for identity, stamp, observed, raw, indicators in selected:
+    for ordinal, identity, stamp, observed, raw, indicators in selected:
         row_profile = profile
         if (
             standard_period
@@ -338,7 +345,15 @@ def parse(
                 )
             )
         rows.append(
-            wire.Row(*identity, observed, tuple(fields), description or "", grade, pollutant or "")
+            wire.Row(
+                *identity,
+                observed,
+                tuple(fields),
+                description or "",
+                grade,
+                pollutant or "",
+                ordinal,
+            )
         )
     rows.sort(key=lambda row: (row.time.observed_at_utc, row.object_code))
-    return wire.Parsed(tuple(rows), tuple(sorted(issues)))
+    return wire.Parsed(tuple(rows), tuple(sorted(issues)), tuple(rejected))

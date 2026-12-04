@@ -4,6 +4,7 @@ import fcntl
 import io
 import os
 import stat
+from dataclasses import replace
 from datetime import timedelta
 from uuid import UUID
 
@@ -14,21 +15,17 @@ from kombu.exceptions import OperationalError
 from samples.normalization import Rejected
 
 from .controlled_storage import bound_directory, register_volume
-from .disposition import PACKAGE_SCOPE, clear_stage, private_dir
-from .import_uci import MAX_ARCHIVE_BYTES, PROFILE, read_archive, validate_archive
-from .loss import require_continuous
+from .import_uci import MAX_ARCHIVE_BYTES, PRODUCT, PROFILE, SOURCE, read_archive, validate_archive
 from .models import ImportAttempt, Product, StagedInput
-from .normalization import CONCENTRATIONS
-from .policy import REQUIRED, Denied, Scope, actor, applicable, clock, locked_product
+from .policy import Denied, actor, clock, locked_product
 from .revisions import Candidate, ingest_batch
-from .uci_catalog import NAMESPACE, STATIONS, WINDOWS
+from .stage_storage import clear_stage, private_dir
+from .uci_source import is_uci_product, is_uci_stage, uci_references
 
 
 def source_product():
     pk = (
-        Product.objects.filter(
-            source__namespace=NAMESPACE, code="uci501", family="H", synthetic=False
-        )
+        Product.objects.filter(source__namespace=SOURCE, code=PRODUCT, family="H", synthetic=False)
         .values_list("pk", flat=True)
         .first()
     )
@@ -37,29 +34,20 @@ def source_product():
 
 def check_import(product, actor_id, *, stage=None, now=None):
     actor(actor_id, "import_history")
+    if not is_uci_product(product):
+        raise Denied("product_mismatch")
+    if stage is None:
+        if not uci_references(product.source).filter(pk=product.source_reference_id).exists():
+            raise Denied("source_reference_required")
+        return
     now = now or clock()
-    if stage is not None and (
-        stage.volume_generation is None or not stage.created_at <= now < stage.expires_at
+    if (
+        stage.owner_id != actor_id
+        or stage.volume_generation is None
+        or not stage.created_at <= now < stage.expires_at
+        or not is_uci_stage(product, stage)
     ):
         raise Denied("invalid_stage")
-    grants = list(product.usegrant_set.filter(revoked_at__isnull=True))
-
-    def require(operation, scope, fields):
-        applicable(product, operation, scope, fields, now, grants)
-        if stage is not None and operation in {"retain_raw", "retain_normalized"}:
-            require_continuous(product, operation, scope, fields, now, since=stage.created_at)
-
-    for operation in ("acquire_file", "process_local", "retain_raw"):
-        require(operation, PACKAGE_SCOPE, {"archive"})
-    require("retain_normalized", PACKAGE_SCOPE, {"batch_identity"})
-    for station in STATIONS:
-        for start, end in WINDOWS:
-            for offset in range((end - start).days):
-                day = start + timedelta(days=offset)
-                for indicator in CONCENTRATIONS:
-                    scope = Scope("beijing", station, indicator, day, day + timedelta(days=1))
-                    require("retain_normalized", scope, REQUIRED)
-                    require("process_local", scope, {"normalized"})
 
 
 def stage_uci(actor_id, stream):
@@ -128,31 +116,11 @@ def expire_stages(batch_size=200):
     cutoff = clock()
     pending = (
         StagedInput.objects.exclude(state="cleared")
-        .filter(
-            Q(expires_at__lte=cutoff)
-            | Q(state="cleanup_pending")
-            | Q(product__source__namespace=NAMESPACE)
-        )
+        .filter(Q(expires_at__lte=cutoff) | Q(state="cleanup_pending"))
         .order_by("expires_at", "pk")
     )
     failed = False
-    for stage_id, product_id, expires_at, state, created_at in pending.values_list(
-        "pk", "product_id", "expires_at", "state", "created_at"
-    ).iterator(chunk_size=batch_size):
-        if expires_at > cutoff and state != "cleanup_pending":
-            # Unexpired legacy UCI uploads can lose their raw-file basis before the local TTL.
-            with transaction.atomic():
-                product = locked_product(product_id)
-                now = clock()
-                try:
-                    applicable(product, "retain_raw", PACKAGE_SCOPE, {"archive"}, now)
-                    require_continuous(
-                        product, "retain_raw", PACKAGE_SCOPE, {"archive"}, now, since=created_at
-                    )
-                except Denied:
-                    pass
-                else:
-                    continue
+    for stage_id in pending.values_list("pk", flat=True).iterator(chunk_size=batch_size):
         try:
             cleanup(stage_id)
         except OSError:
@@ -282,12 +250,16 @@ def consume(attempt_id):
                 return "redelivery"
             if run.stage.state != "claimed":
                 raise Denied("invalid_stage")
+            check_import(product, run.actor_id, stage=run.stage)
             batch, created = ingest_batch(
                 run.actor_id,
                 product.pk,
                 selection.digest,
                 PROFILE,
-                (Candidate(r) for r in selection.rows),
+                (
+                    Candidate(replace(row, raw_value=None, raw_unit=None, row_locator=None))
+                    for row in selection.rows
+                ),
                 stage_id=run.stage_id,
             )
             check_import(product, run.actor_id, stage=run.stage)

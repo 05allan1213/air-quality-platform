@@ -122,14 +122,12 @@ def migration_check():
 
 
 def check_storage(values, root, *, serve_static):
-    from observations.backup_authority import authority_root
-    from observations.backup_models import BackupSegment
     from observations.controlled_storage import bound_directory
-    from observations.disposition import private_dir
     from observations.models import StagedInput
+    from observations.stage_storage import private_dir
 
     paths = {}
-    for key in ("AQ_STATIC_ROOT", "S02_STAGE_DIR", "S06_BACKUP_DIR", "S06_AUTHORITY_DIR"):
+    for key in ("AQ_STATIC_ROOT", "S02_STAGE_DIR"):
         if values.get(key):
             path = Path(values[key])
             require(path != root and path.is_relative_to(root), f"outside_host_root_{key}")
@@ -180,20 +178,6 @@ def check_storage(values, root, *, serve_static):
                     pass
         except OSError:
             raise StartupError("stage_storage_unavailable") from None
-    segments = BackupSegment.objects.exclude(state=BackupSegment.State.REMOVED)
-    generations = list(
-        segments.order_by().values_list("volume_generation", flat=True).distinct()[:2]
-    )
-    if "S06_AUTHORITY_DIR" in paths:
-        require("S06_BACKUP_DIR" in paths, "backup_storage_required")
-        authority_root()
-    if generations:
-        require(
-            "S06_BACKUP_DIR" in paths and "S06_AUTHORITY_DIR" in paths, "backup_storage_required"
-        )
-        for generation in generations:
-            with bound_directory(paths["S06_BACKUP_DIR"], generation):
-                pass
 
 
 def launch(values, backend, action, development):

@@ -32,8 +32,6 @@ CONFIG_KEYS = (
         "S03_FIXTURE_HTTP",
         "AQ_S08_FIXTURE_SCHEDULE",
         "S02_STAGE_DIR",
-        "S06_BACKUP_DIR",
-        "S06_AUTHORITY_DIR",
         "AQ_BEAT_LOCK_FILE",
     }
 )
@@ -94,7 +92,14 @@ def config_values(environment, selected=None):
         if (
             key.startswith(("PG", "GUNICORN_"))
             or key.upper().endswith("_PROXY")
-            or key in {"DJANGO_SETTINGS_MODULE", "DATABASE_URL", "CELERY_RESULT_BACKEND"}
+            or key
+            in {
+                "DJANGO_SETTINGS_MODULE",
+                "DATABASE_URL",
+                "CELERY_RESULT_BACKEND",
+                "S06_BACKUP_DIR",
+                "S06_AUTHORITY_DIR",
+            }
             or (key.startswith(("CELERY_", "CNEMC_")) and key not in CONFIG_KEYS)
         ):
             raise StartupError(f"unsupported_environment_{key}")

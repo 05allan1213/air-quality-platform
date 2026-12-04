@@ -17,14 +17,16 @@ from time import perf_counter, sleep
 import httpx
 import pytest
 from accounts.models import ExportTicket
-from accounts.research_exports import export_fields
 from django.db import connection, transaction
-from observations.models import Product
+from observations import research_api
+from observations.analysis_query import Relation, build_relation, parse_spec
+from observations.models import Batch, Product
 from observations.normalization import CONCENTRATIONS
 from s02_support import wait_for_block
 from s05_http import TRACE_HEADER, RequestTrace, loopback
-from s05_support import authorize, city, grant, product
+from s05_support import START, city, product
 from s05_volume import add_rows, coordinates, require_owned_database
+from s07_performance_diagnostics import analysis_select
 from test_s05_selection import parent
 
 pytestmark = [
@@ -52,8 +54,33 @@ def identities(django_user_model):
 
 
 def make_cities(op, p, codes):
-    authorize(op, p)
     return [city(p, code) for code in codes]
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_analysis_slots_are_private_to_the_transaction(identities, rollback):
+    op, user = identities
+    p = product("cost-private-slots", "C")
+    target = make_cities(op, p, ["101"])[0]
+    add_rows(op, p, coordinates(["101"], ("CO",), range(2)))
+    spec = parse_spec(parent(p, [target], hours=2, method="statistics"))
+
+    def private_slots():
+        with connection.cursor() as cur:
+            cur.execute("""SELECT relname FROM pg_class WHERE relnamespace=pg_my_temp_schema()
+                AND starts_with(relname, 'research_slots_')""")
+            return {name for (name,) in cur.fetchall()}
+
+    assert not private_slots()
+    with transaction.atomic():
+        relation = build_relation(user.pk, spec)
+        assert len(private_slots()) == 1
+        assert relation.query("SELECT count(*) AS n FROM slots WHERE key_id IS NOT NULL") == [
+            {"n": 2}
+        ]
+        relation.after()
+        transaction.set_rollback(rollback)
+    assert not private_slots()
 
 
 def evidence(subdir, filename, data):
@@ -147,20 +174,22 @@ def nodes(plan):
 
 def explain(queries):
     plans = []
-    grant_index = next(
-        i for i, (sql, _, _) in enumerate(queries) if 'FROM "observations_usegrant"' in sql
-    )
+    assert all('"observations_usegrant"' not in sql for sql, _, _ in queries)
     with connection.cursor() as cursor:
         for index, (sql, params, _) in enumerate(queries):
-            if not sql.lstrip().startswith("WITH cols AS"):
+            sql = analysis_select(sql)
+            if sql is None:
                 continue
-            assert grant_index < index
+            assert "selected AS MATERIALIZED" in sql
+            assert 'JOIN "observations_sourcereference"' in sql
+            assert "JOIN LATERAL (" in sql and "(selected.revision)" in sql
+            # These authored volumes contain only original contributions.
+            assert "derived_from_receipt" not in params
             cursor.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params)
             plan = cursor.fetchone()[0][0]
             plans.append(
                 {
                     "statement_index": index,
-                    "grant_statement_index": grant_index,
                     "planning_ms": plan["Planning Time"],
                     "execution_ms": plan["Execution Time"],
                     "nodes": list(nodes(plan["Plan"])),
@@ -343,14 +372,21 @@ def test_v17_research_and_drilldown_cost(identities):
         assert large[name]["warm"]["max_sql_count"] <= small[name]["warm"]["max_sql_count"] + 2
 
 
-def test_v12_json_response_budget_is_independent_of_candidate_cells(identities):
+def test_v12_json_response_budget_is_independent_of_candidate_cells(identities, monkeypatch):
     op, user = identities
     p = product("cost-json", "C")
     target = make_cities(op, p, ["101"])[0]
-    p.attribution = "合成署名" * 1024
-    p.save(update_fields=["attribution"])
     add_rows(op, p, coordinates(["101"], ("CO",), range(100)))
     query = parent(p, [target], hours=100)
+    read_details = research_api.detail_rows
+
+    def large_details(*args, **kwargs):
+        rows = read_details(*args, **kwargs)
+        for row in rows:
+            row["source_description"] = "源说明" * 1300
+        return rows
+
+    monkeypatch.setattr(research_api, "detail_rows", large_details)
     with loopback(user) as (web, records):
         baseline, _, _ = call(web, records, "POST", DETAIL, query | {"page_size": 1})
         response, sample, _ = call(web, records, "POST", DETAIL, query | {"page_size": 100})
@@ -395,12 +431,12 @@ def verify_csv(response, ticket, expected_rows):
 
 def test_v12_csv_rows_hidden_records_and_new_input(identities, record_property):
     op, user = identities
-    p = product("v12-rows", "C")
+    p = product("r", "C")
     cities = make_cities(op, p, ["101", "102", "103"])
-    for code in ("101", "102"):
-        grant(op, p, "export", object_code=code, fields=export_fields("detail"))
     cells = list(coordinates(["101", "102"], INDICATORS, range(720)))
     add_rows(op, p, cells[:9999])
+    # Keep the byte and row ceilings independent with compact, deterministic fixture data.
+    Batch.objects.filter(product=p).update(fetched_at=START)
     query = parent(p, cities[:2], hours=720, indicators=INDICATORS)
     report = {"candidate_cells": len(cells), "responses": {}}
 
@@ -435,7 +471,7 @@ def test_v12_csv_rows_hidden_records_and_new_input(identities, record_property):
             previous = download_path(ticket.pk)
             if size == 10000:
                 # 24 real current rows raise PG cardinality above the limit but are outside the
-                # frozen two-city scope and have no export grant. The existing ticket still works.
+                # frozen two-city selection. The existing ticket still works.
                 add_rows(op, p, coordinates(["103"], ("CO",), range(24)))
                 assert (
                     export_body(web, records, query, observe=observe("hidden_version", size))
@@ -464,11 +500,10 @@ def test_v12_csv_rows_hidden_records_and_new_input(identities, record_property):
     evidence("V12", "export-row-and-cell-bounds.json", report)
 
 
-def test_v12_csv_byte_budget_at_low_row_count(identities):
+def test_v12_csv_byte_budget_at_low_row_count(identities, monkeypatch):
     op, user = identities
     p = product("v12-bytes", "C")
     target = make_cities(op, p, ["101"])[0]
-    grant(op, p, "export", fields=export_fields("detail"))
     add_rows(op, p, coordinates(["101"], ("CO",), range(100)))
     with loopback(user) as (web, records):
         payload = export_body(web, records, parent(p, [target], hours=100))
@@ -476,15 +511,15 @@ def test_v12_csv_byte_budget_at_low_row_count(identities):
         assert accepted.status_code == 201
         path = download_path(accepted.json()["id"])
         assert call(web, records, "GET", path)[0].status_code == 200
-        p.attribution = "项目合成" * 4096
-        p.save(update_fields=["attribution"])
+        credit = "项目合成" * 4096
+        monkeypatch.setattr(Relation, "attributions", property(lambda _rel: [credit]))
         rejected, sample, trace = call(web, records, "POST", EXPORT, payload)
         assert_rejection(rejected, "query_too_large", 400)
         assert any("lineage AS" in sql for sql, _, _ in trace)
         download, download_sample, trace = call(web, records, "GET", path)
         assert_rejection(download, "query_too_large", 400)
         assert any("lineage AS" in sql for sql, _, _ in trace)
-        assert 100 * len(p.attribution.encode()) > 4 * 1024 * 1024
+        assert 100 * len(credit.encode()) > 4 * 1024 * 1024
         assert ExportTicket.objects.count() == 1
     evidence(
         "V12",
@@ -500,15 +535,15 @@ def test_v12_csv_byte_budget_at_low_row_count(identities):
 
 def test_v17_detail_csv_cost(identities):
     op, user = identities
-    p = product("cost-csv", "C")
+    p = product("c", "C")
     cities = make_cities(op, p, ["101", "102"])
-    grant(op, p, "export", fields=export_fields("detail"))
     cells = list(coordinates(["101", "102"], INDICATORS, range(720)))
     query = parent(p, cities, hours=720, indicators=INDICATORS)
     report = {"machine": machine(), "tiers": {}}
     with loopback(user) as (web, records):
         for tier, rows, total in [("small", cells[:280], 280), ("large", cells[280:10000], 10000)]:
             add_rows(op, p, rows)
+            Batch.objects.filter(product=p).update(fetched_at=START)
             analyze_volume()
             payload = export_body(web, records, query)
             prepared, prep, trace = call(web, records, "POST", EXPORT, payload)

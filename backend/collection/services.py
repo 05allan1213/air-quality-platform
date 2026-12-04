@@ -6,22 +6,22 @@ from uuid import UUID, uuid4
 
 from django.conf import settings
 from django.db import DatabaseError, transaction
-from django.db.models import BooleanField, Q
+from django.db.models import BooleanField
 from django.db.models.expressions import RawSQL
 from django_celery_beat.models import IntervalSchedule, PeriodicTask
 from kombu.exceptions import OperationalError
-from observations.policy import Denied, actor, applicable, clock
-from observations.quality_events import check_detail, record_run_issue
+from observations.policy import Denied, actor, clock
+from observations.quality_events import record_run_issue
 
 from . import cnemc_jobs, control, schedule_segments
 from .admission import (
     HOUR,
-    LEDGER,
     BudgetExhausted,
     admission,
     bounds,
     budget,
     can_fetch,
+    check_sample_trigger,
     data_scope,
     expected,
     lock_job,
@@ -117,6 +117,7 @@ def register(job, actor_id, target, reason, *, request_id=None, scheduled_for=No
     admission(job, actor_id, start, end, endpoint=endpoint)
     if reason == "review":
         actor(actor_id, "review_observation")
+    check_sample_trigger(endpoint, job.product.source_reference, reason, scheduled_for)
     now = clock()
     if schedule_segments.handoff_pause_pending(job, now):
         raise Denied("collection_paused")
@@ -167,20 +168,9 @@ def register(job, actor_id, target, reason, *, request_id=None, scheduled_for=No
         if prior:
             return prior
     previous = window.runs.filter(reserved_at__isnull=False).order_by("-reserved_at").first()
-    if endpoint == "A10":
-        from .recovery import missing
-
-        if (
-            window.runs.filter(endpoint="A10")
-            .exclude(request_state="unsent", error_code="backfill_unavailable")
-            .exists()
-        ):
-            raise Denied("backfill_already_attempted")
-        if can_fetch(job, end, clock(), endpoint) and not missing(window):
-            raise Denied("no_eligible_gap")
     run = Run.objects.create(
         endpoint=endpoint,
-        validation_grant_id=job.validation_grant_id,
+        source_reference_id=job.product.source_reference_id if endpoint else None,
         window=window,
         job=job,
         actor_id=actor_id,
@@ -191,7 +181,7 @@ def register(job, actor_id, target, reason, *, request_id=None, scheduled_for=No
         scheduled_for=scheduled_for,
         dispatch_due=clock(),
     )
-    if not can_fetch(job, end, clock(), endpoint):
+    if not can_fetch(job, end, clock()):
         terminal(run, "failed", "backfill_unavailable")
     elif window.closed_at and not allows_closed(window, reason):
         terminal(run, "coalesced")
@@ -265,6 +255,10 @@ def locked(run_id):
 def authorized(run):
     if run.window.disposed:
         raise Denied("window_disposed")
+    if run.validation_grant_id:
+        raise Denied("obsolete_validation_allocation")
+    if run.endpoint and run.source_reference_id != run.job.product.source_reference_id:
+        raise Denied("source_reference_changed")
     if schedule_segments.handoff_pause_pending(run.job, clock()):
         raise Denied("collection_paused")
     if intent(run) == "review":
@@ -274,7 +268,8 @@ def authorized(run):
     caps = admission(
         run.job, run.actor_id, run.window.target_start, run.window.target_end, endpoint=run.endpoint
     )
-    run.rights_boundary = caps[2]
+    check_sample_trigger(run.endpoint, run.source_reference, run.reason, run.scheduled_for)
+    run.rights_boundary = caps[1]
     return caps
 
 
@@ -334,7 +329,7 @@ def claim(run_id):
             recover_owner(w, now)
         terminal(run, "coalesced")
         return None
-    if not can_fetch(run.job, w.target_end, now, run.endpoint):
+    if not can_fetch(run.job, w.target_end, now):
         terminal(run, "failed", "backfill_unavailable")
         return None
     if w.closed_at and not allows_closed(w, intent(run)):
@@ -398,21 +393,24 @@ def reserve(run_id, owner):
     now = clock()
     w = run.window
     job = run.job
-    if not can_fetch(job, w.target_end, now, run.endpoint):
+    if run.endpoint == "A01" and not job.product.synthetic:
+        from observations.national_source import check_sample_attempt
+
+        check_sample_attempt(run)
+    if not can_fetch(job, w.target_end, now):
         raise Denied("backfill_unavailable")
     try:
-        cnemc_jobs.check_total(job)
         if run.endpoint and w.runs.filter(reserved_at__isnull=False).count() >= 2 * MAX_ATTEMPTS:
             raise Denied("window_budget_exhausted")
         budget(job, caps, now)
         code = target_code(job, w.target_end - HOUR)
         final_caps = authorized(run)
         now = clock()
-        if final_caps[:2] != caps[:2]:
+        if final_caps != caps:
             budget(job, final_caps, now)
     except BudgetExhausted as wait:
         # Atomically release this ownership without reserving or failing the window.
-        # No source use here. A crossed rights boundary schedules immediate re-admission.
+        # No source use here. Re-admit when the source budget or window changes.
         guard_update(run, owner, check_rights=False, owner=None, lease_until=None)
         run.owner = None
         run.status = "pending"
@@ -420,7 +418,7 @@ def reserve(run_id, owner):
         run.next_retry_at = quota_check_at(run, wait.check_at)
         run.save(update_fields=["owner", "status", "error_code", "next_retry_at"])
         return None
-    if not can_fetch(job, w.target_end, now, run.endpoint):
+    if not can_fetch(job, w.target_end, now):
         raise Denied("backfill_unavailable")
     run.source_reference_id = job.product.source_reference_id
     run.request_state = "possible"
@@ -520,15 +518,9 @@ def record_failure(run_id, owner, code, *, action="fail", responded=False, retry
         run.request_state = "responded"
         release_slot(run, now)
         run.save(update_fields=["request_state", "occupied_until"])
-    event = None
     if action != "deny" and responded and code in WIRE_QUALITY_CODES:
-        try:
-            scope = data_scope(run.job, w.target_start, w.target_end)
-            applicable(run.job.product, "retain_normalized", scope, LEDGER, clock())
-        except Denied:
-            pass
-        else:
-            event = record_run_issue(run, code, scope, rule=1)
+        scope = data_scope(run.job, w.target_start, w.target_end)
+        record_run_issue(run, code, scope, rule=1)
     if action in {"source", "product"}:
         target = run.job.product.source if action == "source" else run.job.product
         before = control.state(action, target)
@@ -553,11 +545,7 @@ def record_failure(run_id, owner, code, *, action="fail", responded=False, retry
             code,
             run=run,
         )
-    if (
-        action == "retry"
-        and run.attempt < MAX_ATTEMPTS
-        and can_fetch(run.job, w.target_end, now, run.endpoint)
-    ):
+    if action == "retry" and run.attempt < MAX_ATTEMPTS and can_fetch(run.job, w.target_end, now):
         run.next_retry_at = retry_time(run, now)
         run.save(update_fields=["next_retry_at"])
     guard_update(
@@ -570,15 +558,10 @@ def record_failure(run_id, owner, code, *, action="fail", responded=False, retry
         else ("partial" if w.items.filter(accepted=True).exists() else "failed"),
     )
     terminal(run, "paused" if action in {"source", "product", "deny"} else "failed", code)
-    if event is not None:
-        try:
-            check_detail(run.job.product, scope, clock())
-        except Denied:
-            event.delete()
 
 
 def quota_check_at(run, available_at):
-    if run.job.profile == "f-latest-v1" or run.endpoint and run.endpoint != "A10":
+    if run.job.profile == "f-latest-v1" or run.endpoint:
         return min(available_at, run.window.target_end)
     return available_at
 
@@ -588,13 +571,12 @@ def resume_quota_wait(run):
     try:
         caps = authorized(run)
         now = clock()
-        if not can_fetch(run.job, w.target_end, now, run.endpoint):
+        if not can_fetch(run.job, w.target_end, now):
             terminal(run, "failed", "backfill_unavailable")
             return
         if w.closed_at and not allows_closed(w, intent(run)):
             terminal(run, "coalesced")
             return
-        cnemc_jobs.check_total(run.job)
         budget(run.job, caps, now)
     except BudgetExhausted as wait:
         run.next_retry_at = quota_check_at(run, wait.check_at)
@@ -636,14 +618,20 @@ def retry_due(run_id):
         return
     if run.status not in ("failed", "expired"):
         return
-    if w.disposed or run.attempt >= MAX_ATTEMPTS:
+    if w.disposed or run.attempt >= MAX_ATTEMPTS or run.validation_grant_id:
         return
     # A later ordinary completion supersedes work left by an older generation.
     if w.closed_at and (not run.started_at or w.closed_at >= run.started_at):
         return
+    try:
+        if run.endpoint != cnemc_jobs.endpoint_for(run.job, "manual"):
+            return
+        check_sample_trigger(run.endpoint, run.source_reference, "retry")
+    except Denied:
+        return
     new = Run.objects.create(
         endpoint=run.endpoint,
-        validation_grant_id=run.validation_grant_id,
+        source_reference_id=run.source_reference_id if run.endpoint else None,
         job=run.job,
         window=w,
         actor_id=run.actor_id,
@@ -655,7 +643,7 @@ def retry_due(run_id):
     )
     try:
         authorized(new)
-        if not can_fetch(run.job, w.target_end, now, run.endpoint):
+        if not can_fetch(run.job, w.target_end, now):
             raise Denied("backfill_unavailable")
     except Denied as exc:
         terminal(new, "failed", exc.code)
@@ -734,21 +722,6 @@ def reconcile_due():
         .values_list("pk", flat=True)[:PAGE]
     ):
         scheduled(pk)
-    from .recovery import scan_gaps
-
-    for pk in (
-        Job.objects.filter(
-            profile=cnemc_jobs.PROFILE,
-            enabled=True,
-            disposed=False,
-        )
-        .filter(Q(next_due_at__isnull=False) | Q(plan_state="active", effective_from__lte=now))
-        .filter(Q(effective_until=None) | Q(effective_until__gt=now - 25 * HOUR))
-        .exclude(backfill_policy={})
-        .order_by("pk")
-        .values_list("pk", flat=True)[:PAGE]
-    ):
-        scan_gaps(pk)
     for pk in Run.objects.filter(status="running", window__lease_until__lte=now).values_list(
         "pk", flat=True
     )[:PAGE]:
@@ -808,7 +781,6 @@ def change_job(actor_id, job_id, action, *, request=None, data=None):
     modern = data["request_id"] is not None
     if action != "pause":
         caps = authorize_resume(job)
-        cnemc_jobs.check_total(job)
     elif modern:
         control.review_job(job, now)
 
@@ -978,9 +950,8 @@ def execute(run_id):
 def authorize_delivery(run):
     caps = authorized(run)
     now = clock()
-    if not can_fetch(run.job, run.window.target_end, now, run.endpoint):
+    if not can_fetch(run.job, run.window.target_end, now):
         raise Denied("backfill_unavailable")
-    cnemc_jobs.check_total(run.job)
     return caps, now
 
 
@@ -1053,7 +1024,6 @@ def register_job(
     selection=None,
     standard=None,
     backfill_policy=None,
-    validation_grant_id=None,
     reuse=False,
 ):
     from observations.models import City, Product, Source
@@ -1091,7 +1061,6 @@ def register_job(
         selection={} if selection is None else selection,
         standard={} if standard is None else standard,
         backfill_policy={} if backfill_policy is None else backfill_policy,
-        validation_grant_id=validation_grant_id,
         roster_basis=basis,
         next_due_at=due,
         changed_by_id=actor_id,

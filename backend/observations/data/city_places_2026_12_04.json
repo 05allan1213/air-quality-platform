@@ -1,0 +1,84 @@
+{
+  "version": "city-places-2026-12-04",
+  "crs": "OGC:CRS84",
+  "coordinate_order": [
+    "longitude",
+    "latitude"
+  ],
+  "bounds": [
+    73,
+    3,
+    136,
+    54
+  ],
+  "files": {
+    "places": {
+      "name": "city_places_2026_12_04.csv",
+      "rows": 340,
+      "sha256": "e647ec643da1d8300cf06ca14a5e9f67d2498735ef88bfa24aade9df7331fca9"
+    },
+    "a01_bindings": {
+      "name": "city_places_a01_bindings_2026_12_04.csv",
+      "rows": 21,
+      "sha256": "fef2807124a9ea33d5879d29a1b8916dd8ec63c49e2b78e98f7ed532680ea361"
+    }
+  },
+  "sources": {
+    "natural_earth": {
+      "title": "Natural Earth 1:10m Populated Places",
+      "version": "5.1.2",
+      "attribution": "Natural Earth",
+      "license": "Public Domain",
+      "license_url": "https://www.naturalearthdata.com/about/terms-of-use/",
+      "data_url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_10m_populated_places.geojson",
+      "data_sha256": "9b8e3de09048ef00dfc70357dbb9fa324493f214b5e0ae4daf1aa79a8d10116b",
+      "rows": 235,
+      "changes": "筛选中国城市代表点。按省份、中文名称及民政部行政代码核对，另沿用已核对的西宁和哈密。坐标沿用原始几何数值。",
+      "prior_review": "docs/backend-remediation/evidence/GEO_CITY_IDENTITY.json"
+    },
+    "geonames": {
+      "title": "GeoNames Gazetteer CN country extract",
+      "version": "2026-12-04",
+      "attribution": "GeoNames",
+      "attribution_url": "https://www.geonames.org/",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "data_url": "https://download.geonames.org/export/dump/CN.zip",
+      "data_last_modified": "2026-12-04T02:48:37Z",
+      "data_sha256": "223193ebcf05ddb62c19d072ecdca9777e52157f25ab2678f7879bee858dec4f",
+      "admin1_index_url": "https://download.geonames.org/export/dump/admin1CodesASCII.txt",
+      "admin1_index_sha256": "2e4867f5397acb056ea26377601b57af37cb4c81399770225018e9e439e91ad3",
+      "admin2_index_url": "https://download.geonames.org/export/dump/admin2Codes.txt",
+      "admin2_index_sha256": "7777f97cd30112d82330156b68a68fdf5dcc9be5ec4e410577776b7486e4a7da",
+      "rows": 105,
+      "changes": "以省级对应、地级行政代码及中文名筛选 56 个行政驻地点和 48 个行政区域代表点，另选取五家渠市市区代表点。保持 WGS84 经纬度数值，按 CRS84 经度、纬度顺序提供。"
+    }
+  },
+  "administrative_reference": {
+    "title": "中华人民共和国民政部全国行政区划信息查询平台",
+    "url": "http://xzqh.mca.gov.cn/map",
+    "checked_on": "2026-12-04",
+    "page_sha256": "74f84388fe0ae2009ac90f12202e28ba33481a9fda6672c067fe0fdf8b064038",
+    "fields_used": [
+      "六位行政区划代码",
+      "中文名称"
+    ],
+    "wujiaqu_geography_reference": "https://www.wjq.gov.cn/zjls/index.html"
+  },
+  "a01_identity_check": {
+    "method": "GET",
+    "url": "https://air.cnemc.cn:18007/CityData/GetAllCityRealTimeAQIModels",
+    "checked_at_utc": "2026-12-04T05:48:24.128087Z",
+    "evidence_type": "single_live_response_in_memory_identity_comparison",
+    "source_identity_count": 338,
+    "distinct_source_label_count": 1,
+    "source_publish_time": null,
+    "source_publish_time_basis": "本次内存核对只记录共同时间标签的数量，读取时间使用 checked_at_utc。",
+    "direct_exact_code_full_name_count": 317,
+    "same_province_name_crosswalk_count": 20,
+    "mca_code_full_name_geographic_supplement_count": 1,
+    "coverage_basis": "统计口径为同一次响应中的唯一城市身份。对应表收录 20 个源代码差异及五家渠补点。",
+    "match_rule": "当前身份需以来源、源代码及完整中文名称或地理目录中已核对的简称共同匹配。相同名称的不同城市需以代码区分。",
+    "temporal_scope": "对应证据限该次读取。当期使用前核对输入中的代码及名称。更早日期的代码、实体及坐标适用范围需要单独的同期依据。"
+  }
+}

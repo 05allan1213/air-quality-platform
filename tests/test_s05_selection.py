@@ -6,9 +6,8 @@ from dataclasses import replace
 import pytest
 from django.db import connection
 from django.test import Client
-from observations.models import CityRevision
-from observations.policy import revoke_grant
-from s05_support import END, HOUR, START, authorize, candidate, city, grant, ingest, product
+from observations.models import Batch, CityRevision, Product
+from s05_support import END, HOUR, START, candidate, city, ingest, product
 
 pytestmark = pytest.mark.django_db(transaction=True)
 DETAIL = "/api/v1/analysis/details/"
@@ -42,13 +41,13 @@ def post(c, url, body):
     return c.post(url, body, content_type="application/json")
 
 
-def test_pages_rights_hidden_rows_and_parent_version(django_user_model):
+def test_pages_source_domain_hidden_rows_and_parent_version(django_user_model):
     op = django_user_model.objects.create_superuser("s05curator")
     user = django_user_model.objects.create_user("s05reader")
     web = session(user)
     p = product("reading", "C")
-    a, b = city(p, "101"), city(p, "102")
-    grants = authorize(op, p)
+    a = city(p, "101")
+    city(p, "102")
     ingest(op, p, [candidate(p, "101", at=START + i * HOUR, value=i, token=1) for i in range(3)])
     req = parent(p, [a], hours=8784, grain="month")
     r = post(web, DETAIL, req | {"page_size": 1})
@@ -67,7 +66,6 @@ def test_pages_rights_hidden_rows_and_parent_version(django_user_model):
     )
     assert "private" in r["Cache-Control"] and "no-store" in r["Cache-Control"]
     ingest(op, p, [candidate(p, "102", at=START, value="50", token=1)])
-    grant(op, p, "display", object_code="102", fields={"provenance"})
     second = post(web, DETAIL, req | {"page_size": 1}).json()
     assert first["input_version"] == second["input_version"]
     base = req | {"input_version": first["input_version"], "page_size": 1}
@@ -83,9 +81,8 @@ def test_pages_rights_hidden_rows_and_parent_version(django_user_model):
     ingest(op, p, [candidate(p, "101", at=START + HOUR, value="49", token=3)])
     assert post(web, DETAIL, params).json() == {"code": "input_changed"}
     assert CityRevision.objects.filter(key__city=a, is_current=True).count() == 3
-    revoke_grant(op.pk, grants["display"].pk, "selected object display test")
-    grant(op, p, "display", object_code="101", fields={"catalog", "normalized", "provenance"})
-    for ids in ([a.pk, b.pk], [a.pk, 960001]):
+    other = city(product("other-source", "C"), "102")
+    for ids in ([a.pk, other.pk], [a.pk, 960001]):
         bad = deepcopy(req)
         bad["selection"]["cities"] = ids
         bad["selection"]["end"] = (START + HOUR).isoformat()
@@ -113,37 +110,27 @@ def test_csrf_shape_cost_and_authorization_precedence(django_user_model):
     too_big = req | {"selection": req["selection"] | {"end": END.isoformat()}}
     assert post(web, DETAIL, too_big).json() == {"code": "query_too_large"}
     bad_unit = req | {"selection": req["selection"] | {"units": {"CO": "1"}}}
+    assert post(web, DETAIL, bad_unit).json() == {"code": "incompatible_series"}
+    Product.objects.filter(pk=p.pk).update(source_reference=None)
     assert post(web, DETAIL, bad_unit).json() == {"code": "use_denied"}
 
 
-def test_authorized_aqi_source_description_requires_both_uses(django_user_model):
-    from observations.policy import REQUIRED
-
+def test_aqi_description_follows_unique_contributing_batch(django_user_model):
     op = django_user_model.objects.create_superuser("s05aqi-curator")
     web = session(django_user_model.objects.create_user("s05aqi-reader"))
     p = product("optional-description", "C")
     a = city(p)
-    authorize(op, p)
-    # Only the description covered at ingestion can later be displayed. A
-    # minimal field-specific allow is insufficient for the read projection.
     c = candidate(p, indicator="AQI")
-    other = candidate(p, indicator="AQI", at=START + HOUR)
-    ingest(op, p, [replace(other, data=replace(other.data, source_description="F unlicensed"))])
-    assert CityRevision.objects.get(key__observed_at_utc=START + HOUR).source_description == ""
-    grant(op, p, "retain_normalized", fields={"source_description"})
     ingest(op, p, [replace(c, data=replace(c.data, source_description="F source wording"))])
+    removed = candidate(p, indicator="AQI", at=START + HOUR)
+    ingest(op, p, [replace(removed, data=replace(removed.data, source_description="F hidden"))])
+    Batch.objects.filter(
+        product=p, receipts__city_revision__key__observed_at_utc=START + HOUR
+    ).update(redacted=True)
     query = parent(p, [a], indicators=("AQI",))
-
-    def row():
-        result = post(web, DETAIL, query)
-        assert result.status_code == 200, result.content
-        return result.json()["results"][0]
-
-    assert "source_description" not in row()
-    grant(op, p, "display", fields=REQUIRED | {"source_description"})
-    assert "source_description" not in row()
-    grant(op, p, "retain_normalized", fields=REQUIRED | {"source_description"})
-    entry = row()
+    result = post(web, DETAIL, query)
+    assert result.status_code == 200, result.content
+    (entry,) = result.json()["results"]
     assert (
         entry["standard_series"] == "unknown" and entry["source_description"] == "F source wording"
     )
@@ -151,13 +138,10 @@ def test_authorized_aqi_source_description_requires_both_uses(django_user_model)
 
 
 def test_daily_details_bind_one_whole_source_local_day(django_user_model):
-    from accounts.research_exports import export_fields
-
     op = django_user_model.objects.create_superuser("s05daily-curator")
     web = session(django_user_model.objects.create_user("s05daily-reader"))
     p = product("dated-report", "D", timezone="Asia/Shanghai")
     a = city(p)
-    authorize(op, p, detail_fields=export_fields("detail"))
     at = START + 16 * HOUR
     ingest(op, p, [candidate(p, at=at, window="local_daily")])
     query = parent(p, [a])
@@ -210,7 +194,6 @@ def test_mixed_calendar_keeps_known_unscheduled_observations_out_of_effective_ro
         active_period=TimestamptzRange(START + alias_hour * HOUR, END),
         evidence="F code change",
     )
-    authorize(op, p)
     ingest(
         op,
         p,
@@ -250,6 +233,7 @@ def test_hidden_product_while_source_locked_has_same_read_denial_as_missing(djan
     web = session(django_user_model.objects.create_user("s05-contention-reader"))
     p = product("no-research", "C")
     a = city(p)
+    Product.objects.filter(pk=p.pk).update(source_reference=None)
     query = parent(p, [a], method="statistics", hours=1)
     ready, release = Event(), Event()
 

@@ -6,11 +6,12 @@ from accounts.governance import command, receipt, replay
 from accounts.models import GovernanceAction
 from accounts.research_session import SessionCheck, request_transaction
 from django.core import signing
-from django.db.models import Max
+from django.db.models import Max, Q
 from django.utils.crypto import salted_hmac
 from django.utils.dateparse import parse_datetime
 from psycopg.types.range import Range
 
+from .authored_fixture import is_authored_fixture
 from .catalog import DIRECTORY_RULE, boundary_conflicts, covers, directory_span, relocate
 from .models import (
     CatalogChange,
@@ -23,11 +24,10 @@ from .models import (
     Station,
     StationIdentifier,
 )
-from .policy import REQUIRED, Denied, Scope, actor, applicable
-from .quality_events import add_key_issue, advance_key_events
+from .policy import Denied, Scope, actor
+from .quality_events import add_key_issue, advance_key_events, source_revision
 from .quality_governance import user_permission
 from .queries import pk
-from .revisions import key_scope
 from .s04_http import fingerprint
 
 PROFILE = DIRECTORY_RULE
@@ -85,12 +85,7 @@ def registered(product, station, specification):
     _, action, ident_id, stamp, target_id = specification
     at = timestamp(stamp)
     # F proposals are project-authored. No formal-source directory evidence adapter is admitted.
-    if (
-        product.level != "station"
-        or product.family != "F"
-        or not product.synthetic
-        or not product.evidence
-    ):
+    if product.level != "station" or not is_authored_fixture(product):
         raise Denied("directory_evidence_unavailable")
     ident = StationIdentifier.objects.filter(
         pk=ident_id,
@@ -110,6 +105,8 @@ def registered(product, station, specification):
         or not old
         or not old.location_evidence
         or old.city.source_id != product.source_id
+        or ident.source_reference_id not in {None, product.source_reference_id}
+        or old.source_reference_id not in {None, product.source_reference_id}
     ):
         raise Denied("precondition_conflict")
     upper = [x for x in (old.active_period.upper, ident.active_period.upper) if x is not None]
@@ -133,23 +130,36 @@ def registered(product, station, specification):
         )
         if successor and (period.upper is None or successor.active_period.lower < period.upper):
             period = Range(at, successor.active_period.lower, "[)")
+        target_edition = target
     elif action == "relocate":
         # The existing, independently registered city identifies the new reporting location.
         target = City.objects.filter(pk=target_id, source=product.source).first()
-        if (
-            not target
-            or at <= old.active_period.lower
-            or period.upper != old.active_period.upper
-            or not CityIdentifier.objects.filter(
+        if not target or at <= old.active_period.lower or period.upper != old.active_period.upper:
+            raise Denied("precondition_conflict")
+        target_code = (
+            CityIdentifier.objects.filter(
+                Q(source_reference__isnull=True)
+                | Q(source_reference_id=product.source_reference_id),
                 city=target,
                 source=product.source,
                 kind="code",
                 active_period__contains=period,
             )
             .exclude(evidence="")
-            .exists()
-        ):
+            .order_by("pk")
+            .first()
+        )
+        if target_code is None:
             raise Denied("precondition_conflict")
+        target_edition = [
+            target.pk,
+            target.geography,
+            target_code.pk,
+            target_code.code,
+            target_code.evidence,
+            str(target_code.active_period),
+            target_code.source_reference_id,
+        ]
     else:
         target = (
             SiteEpoch.objects.filter(
@@ -165,6 +175,7 @@ def registered(product, station, specification):
         if (
             not target
             or not target.location_evidence
+            or target.source_reference_id not in {None, product.source_reference_id}
             or at <= ident.active_period.lower
             or (period.upper != ident.active_period.upper)
             or (
@@ -173,6 +184,14 @@ def registered(product, station, specification):
             )
         ):
             raise Denied("precondition_conflict")
+        target_edition = [
+            target.pk,
+            target.city_id,
+            target.city.geography,
+            str(target.active_period),
+            target.location_evidence,
+            target.source_reference_id,
+        ]
     edition = fingerprint(
         [
             product.pk,
@@ -180,26 +199,25 @@ def registered(product, station, specification):
             product.evidence,
             station.pk,
             ident.pk,
+            ident.code,
             ident.evidence,
             str(ident.active_period),
+            ident.source_reference_id,
             old.pk,
+            old.city_id,
+            old.city.geography,
             old.location_evidence,
             str(old.active_period),
-            [target.pk, str(target.active_period), target.location_evidence]
-            if isinstance(target, SiteEpoch)
-            else [target.pk, target.geography]
-            if isinstance(target, City)
-            else target,
+            old.source_reference_id,
+            target_edition,
         ]
     )
     return BoundDirectory(product, old, ident, period, target, edition)
 
 
-def allowed(product, scopes, now, *, review=True):
-    for scope in scopes:
-        if review:
-            applicable(product, "review", scope, {"catalog"}, now)
-        applicable(product, "retain_normalized", scope, {"catalog"}, now)
+def allowed(product, scopes, now):
+    if not is_authored_fixture(product) or product.level != "station":
+        raise Denied("directory_evidence_unavailable")
 
 
 def decode(token, user_id, station_id):
@@ -217,13 +235,11 @@ def decode(token, user_id, station_id):
 def impact(record, siblings, bound, before_ident, new_epoch, new_ident, label, now):
     for product in siblings:
         try:
-            allowed(product, bound.spans(product), now, review=False)
+            allowed(product, bound.spans(product), now)
         except Denied:
             continue
         for epoch, ident in {(bound.epoch, before_ident), (new_epoch, new_ident)}:
-            change = Change.objects.create(
-                product=product, kind="catalog_changed", rights_version=product.rights_version
-            )
+            change = Change.objects.create(product=product, kind="catalog_changed")
             CatalogChange.objects.create(
                 change=change,
                 action=record,
@@ -253,6 +269,7 @@ def edit_directory(bound, action):
             code=target,
             evidence=PROFILE,
             active_period=period,
+            source_reference=bound.product.source_reference,
         )
         return old, ident, label
     if action == "relocate":
@@ -264,6 +281,7 @@ def edit_directory(bound, action):
                 name=old.name,
                 certainty="confirmed",
                 location_evidence=PROFILE,
+                source_reference=bound.product.source_reference,
             ),
             ident,
             None,
@@ -279,6 +297,7 @@ def edit_directory(bound, action):
             code=ident.code,
             evidence=PROFILE,
             active_period=period,
+            source_reference=bound.product.source_reference,
         ),
         None,
     )
@@ -412,13 +431,20 @@ def station_change(request, station_id, *, values=None, data=None):
         if conflicts:
             by_id = {p.pk: p for p in siblings}
             for key in {row.pk: row for row in conflicts}.values():
-                scope = key_scope(key)
                 owner = by_id[key.product_id]
+                if not is_authored_fixture(owner):
+                    continue
                 try:
-                    applicable(owner, "retain_normalized", scope, REQUIRED, now)
+                    original = source_revision(owner, key.revisions.get(is_current=True))
                 except Denied:
                     continue
-                issue = add_key_issue(key, "mapping_review_required", rule=key.rule_floor)
+                issue = add_key_issue(
+                    key,
+                    "mapping_review_required",
+                    batch=original.batch,
+                    receipt=original,
+                    rule=key.rule_floor,
+                )
                 issue.last_action = record
                 issue.save(update_fields=["last_action"])
                 advance_key_events(key)

@@ -9,20 +9,15 @@ from io import StringIO
 from zoneinfo import ZoneInfo
 
 import pytest
-from accounts.research_exports import export_fields
 from django.db import connection
-from observations.models import CityObservation, StationObservation
+from observations.models import Batch, CityObservation, StationObservation
 from observations.normalization import STANDARD_2012, STANDARD_2026, Rejected
-from observations.policy import revoke_grant
 from s05_support import (
-    DISPLAY,
     END,
     HOUR,
     START,
-    authorize,
     candidate,
     city,
-    grant,
     ingest,
     product,
     site,
@@ -62,7 +57,6 @@ def test_v03_supported_same_layer_shapes_and_incompatibility(users, shape):
     p = product("v03", shape)
     a = city(p, "101") if shape == "C" else site(p, "101")
     b = city(p, "102") if shape == "C" else site(p, "102", parent=a.city)
-    authorize(op, p)
     ingest(op, p, [candidate(p, "101", value=12), candidate(p, "102", value=18)])
     req = parent(p, [a, b], method="compare", hours=1)
     result = successful(web, COMPARE, req)
@@ -88,7 +82,6 @@ def test_v03_aqi_is_bound_to_explicit_source_standard(users, standard):
     op, web = users
     p = product("v03aqi", "C")
     a, b = city(p, "101"), city(p, "102")
-    authorize(op, p)
     basis = (
         {
             "standard_series": standard,
@@ -123,7 +116,6 @@ def test_v04_threshold_uses_the_same_samples_and_drilldown(users, offset, pairs)
     a = site(p, "101")
     b = site(p, "102", parent=a.city)
     c = site(p, "103", parent=a.city)
-    authorize(op, p)
     ingest(
         op,
         p,
@@ -175,7 +167,6 @@ def test_v05_distinguishes_unknown_empty_and_partial_calendar(users, code, expec
     op, web = users
     p = product("v05")
     a = site(p, code)
-    authorize(op, p)
     ingest(op, p, [candidate(p, code, START + i * HOUR, i % 10) for i in range(72)])
     report = successful(
         web, STATISTICS, parent(p, [a], method="statistics", hours=30 * 24, grain="month")
@@ -196,7 +187,6 @@ def test_v05_independent_known_intersection_and_quality(users):
     p = product("v05q")
     a = site(p, "first-day")
     b = site(p, "second-day", parent=a.city)
-    authorize(op, p)
     with pytest.raises(Rejected, match="invalid_value"):
         candidate(p, "first-day", START + 6 * HOUR, "bad")
     # An already normalized invalid value is distinct from a rejected source input.
@@ -239,7 +229,6 @@ def test_v06_pearson_threshold_and_variance(users, hours, pairs, constant, reaso
     op, web = users
     p = product("v06")
     a = site(p)
-    authorize(op, p)
     ingest(
         op,
         p,
@@ -295,7 +284,6 @@ def test_v07_month_weights_effective_hours_and_support_matches_sql(users):
     op, web = users
     p = product("v07", "C")
     a = city(p)
-    authorize(op, p)
     start, end = datetime(2024, 4, 1, tzinfo=UTC), datetime(2024, 5, 1, tzinfo=UTC)
     ingest(
         op,
@@ -344,11 +332,10 @@ def test_v07_month_weights_effective_hours_and_support_matches_sql(users):
         assert (len(rows), sum(rows) / len(rows)) == cur.fetchone() == (600, 16)
 
 
-def test_v08_calendar_iqr_heatmap_and_restricted_series(users):
+def test_v08_calendar_iqr_heatmap_and_redacted_batch(users):
     op, web = users
     p = product("v08")
     a = site(p, start=datetime(2023, 12, 1, tzinfo=UTC))
-    authorize(op, p, start=datetime(2023, 12, 1, tzinfo=UTC))
     start = datetime(2024, 2, 28, tzinfo=UTC)
     end = datetime(2024, 3, 1, tzinfo=UTC)
     values = [1 + (i % 4) for i in range(47)] + [50]
@@ -386,35 +373,23 @@ def test_v08_calendar_iqr_heatmap_and_restricted_series(users):
     )
     assert StationObservation.objects.filter(product=p).count() == before
     assert CityObservation.objects.count() == 0
-    from observations.models import UseGrant
-
-    for g in UseGrant.objects.filter(product=p, operation="display"):
-        revoke_grant(op.pk, g.pk, "statistics-only display")
-    grant(
-        op,
-        p,
-        "display",
-        fields=DISPLAY - {"normalized", "provenance"},
-        start=datetime(2023, 12, 1, tzinfo=UTC),
-    )
+    Batch.objects.filter(product=p).update(redacted=True)
     restricted = successful(web, STATISTICS, req)
-    assert "chart" not in restricted and "candidates" not in restricted["anomalies"]
-    assert "whole_drilldown" not in restricted
-    for key in ("buckets", "months", "heatmap"):
-        assert restricted[key] == [
-            {k: v for k, v in item.items() if k not in {"drilldown", "observed_drilldown"}}
-            for item in report[key]
-        ]
+    assert (
+        restricted["columns"][0]["E"],
+        restricted["columns"][0]["O"],
+        restricted["columns"][0]["V"],
+    ) == (48, 0, 0)
+    assert restricted["anomalies"] == {"count": None, "state": "insufficient_samples"}
     request = req | {"input_version": report["input_version"], **winter["drilldown"]}
     denied = post(web, DETAIL, request)
-    assert (denied.status_code, denied.json()) == (403, {"code": "use_denied"})
+    assert (denied.status_code, denied.json()) == (409, {"code": "input_changed"})
 
 
 def test_v09_annual_chart_is_bounded_and_dst_uses_real_utc_hours(users):
     op, web = users
     p = product("v09", "C", timezone="America/New_York")
     a = city(p, start=START - timedelta(days=2), end=END + timedelta(days=2))
-    authorize(op, p, start=START - timedelta(days=2), end=END + timedelta(days=2))
     request = with_dates(
         parent(p, [a], method="statistics", grain="month"), START + 5 * HOUR, END + 5 * HOUR
     )
@@ -437,7 +412,6 @@ def test_hour_buckets_keep_repeated_dst_labels_distinct_in_http_details_and_csv(
     op, web = users
     p = product("hour-dst", "C", timezone="America/New_York")
     a, b = city(p, "A"), city(p, "B")
-    authorize(op, p, aggregate_fields=export_fields("aggregate"))
     first = datetime(2024, 11, 3, 5, tzinfo=UTC)
     second, gap = first + HOUR, first + 2 * HOUR
     end = gap + HOUR / 2
@@ -527,7 +501,6 @@ def test_heatmap_drilldown_keeps_local_hour_and_both_dst_instants(users):
     op, web = users
     p = product("heatmap-dst", "C", timezone="America/New_York")
     a = city(p)
-    authorize(op, p)
     start = datetime(2024, 11, 3, 4, tzinfo=UTC)
     end = datetime(2024, 11, 4, 7, tzinfo=UTC)
     first, second = start + HOUR, start + 2 * HOUR
@@ -583,7 +556,6 @@ def test_hour_buckets_respect_http_json_budget(users):
     op, web = users
     p = product("hour-budget", "C")
     cities = [city(p, str(i + 1)) for i in range(5)]
-    authorize(op, p)
     oversized = post(web, COMPARE, parent(p, cities, method="compare", hours=30 * 24, grain="hour"))
     assert oversized.status_code == 400, len(oversized.content)
     assert oversized.json() == {"code": "query_too_large"}
@@ -592,14 +564,13 @@ def test_hour_buckets_respect_http_json_budget(users):
     assert len(smaller["buckets"]) == 30 * 5
 
 
-def test_v05_scope_truncation_and_unconfirmed_window(users):
+def test_v05_empty_hours_and_unconfirmed_window(users):
     op, web = users
     p = product("v05scopes", "C")
     a = city(p)
-    authorize(op, p, end=START + 24 * HOUR)
     req = parent(p, [a], method="statistics", hours=48)
-    response = post(web, STATISTICS, req)
-    assert (response.status_code, response.json()) == (403, {"code": "use_denied"})
+    empty = successful(web, STATISTICS, req)["columns"][0]
+    assert (empty["E"], empty["O"], empty["V"]) == (48, 0, 0)
     rolling = parent(p, [a], method="statistics", hours=24, indicators=("O3",))
     rolling["selection"]["window_definition"] = "rolling_8h_right_label"
     ingest(
@@ -620,7 +591,6 @@ def test_v06_pairs_join_by_instant_not_by_row_position(users):
     op, web = users
     p = product("v06time")
     a = site(p)
-    authorize(op, p)
     ingest(
         op,
         p,
@@ -639,7 +609,6 @@ def test_v08_cross_year_complete_months_odd_quartiles_and_empty_month(users):
     start = datetime(2023, 11, 30, 16, tzinfo=UTC)
     end = datetime(2024, 2, 29, 16, tzinfo=UTC)
     a = city(p, start=start, end=end)
-    authorize(op, p, start=start, end=end)
     ingest(op, p, [candidate(p, at=start + i * HOUR, value=v) for i, v in enumerate((1, 2, 5))])
     req = with_dates(parent(p, [a], method="statistics", grain="season"), start, end)
     result = successful(web, STATISTICS, req)
@@ -671,7 +640,6 @@ def test_v08_zero_iqr_leaves_peak_in_effective_samples(users):
     op, web = users
     p = product("v08iqr")
     a = site(p)
-    authorize(op, p)
     ingest(
         op, p, [candidate(p, at=START + i * HOUR, value=50 if i == 29 else 1) for i in range(30)]
     )
@@ -686,7 +654,6 @@ def test_point_drilldown_exact_microsecond_and_range_tail(users):
     op, web = users
     p = product("chart-interval", "C")
     a, b = city(p, "A"), city(p, "B")
-    rights = authorize(op, p)
     tick = timedelta(microseconds=1)
     # Inject two adjacent sub-millisecond labels to exercise stored-time precision.
     ingest(
@@ -737,16 +704,12 @@ def test_point_drilldown_exact_microsecond_and_range_tail(users):
     ingest(op, p, [candidate(p, "A", START + HOUR, 4)])
     stale = post(web, DETAIL, pinned | link)
     assert (stale.status_code, stale.json()) == (409, {"code": "input_changed"})
-    revoke_grant(op.pk, rights["display"].pk, "withdraw point display")
-    revoked = post(web, DETAIL, pinned | link)
-    assert (revoked.status_code, revoked.json()) == (403, {"code": "use_denied"})
 
 
-def test_pearson_unknown_calendar_or_restricted_display(users):
+def test_pearson_unknown_calendar_or_zero_pairs(users):
     op, web = users
     p = product("pearson-sample", "C")
     unknown, known = city(p, "unknown"), city(p, "known")
-    rights = authorize(op, p)
     ingest(op, p, [candidate(p, "unknown", indicator=i) for i in ("CO", "PM2.5")])
     query = parent(p, [unknown], method="pearson", indicators=("CO", "PM2.5"))
     report = successful(web, STATISTICS, query)
@@ -762,16 +725,10 @@ def test_pearson_unknown_calendar_or_restricted_display(users):
         "shown": 0,
         "truncated": False,
     }
-    revoke_grant(op.pk, rights["display"].pk, "summary only")
-    grant(op, p, "display", fields=DISPLAY - {"normalized", "provenance"})
-    grant(op, p, "display", fields=DISPLAY, indicator="CO")
-    restricted = successful(web, STATISTICS, query)
-    assert {"pearson_pairs", "chart", "paired_drilldown"}.isdisjoint(restricted)
-    assert (restricted["P"], restricted["pearson"]) == (report["P"], report["pearson"])
 
 
 @pytest.mark.parametrize("saved", [False, True], ids=["direct", "saved-run"])
-def test_negotiated_pearson_json_budget_over_http(django_user_model, saved):
+def test_negotiated_pearson_json_budget_over_http(django_user_model, saved, monkeypatch):
     from observations.research_api import JSON_LIMIT
     from s05_http import loopback
 
@@ -781,7 +738,6 @@ def test_negotiated_pearson_json_budget_over_http(django_user_model, saved):
     p.attribution = "Budget test credit"
     p.save(update_fields=["attribution"])
     target = city(p)
-    authorize(op, p)
     ingest(
         op,
         p,
@@ -806,8 +762,12 @@ def test_negotiated_pearson_json_budget_over_http(django_user_model, saved):
         assert full.status_code == 200 and b'\n    "' in full.content
         # Increase the unique ASCII attribution until the full pretty response is
         # exactly 200 bytes above the real wire limit. Compact JSON still fits.
-        p.attribution += "." * (JSON_LIMIT - len(full.content) + 200)
-        p.save(update_fields=["attribution"])
+        from observations.analysis_query import Relation
+
+        extra = "." * (JSON_LIMIT - len(full.content) + 200)
+        monkeypatch.setattr(
+            Relation, "attributions", property(lambda rel: [rel.source_credits[0] + extra])
+        )
         compact = web.post(endpoint, json=payload)
         assert compact.status_code == 200 and len(compact.content) <= JSON_LIMIT
         report = compact.json()["result"] if saved else compact.json()
@@ -821,7 +781,6 @@ def test_negotiated_pearson_json_budget_over_http(django_user_model, saved):
         assert 0 < projection["shown"] < 30 and projection["truncated"]
         assert projection["points"] == points[: projection["shown"]]
         assert report["P"] == 30 and report["pearson"] == pytest.approx(1)
-        p.attribution += "." * len(full.content)
-        p.save(update_fields=["attribution"])
+        extra += "." * len(full.content)
         rejected = web.post(endpoint, json=payload, headers=pretty)
         assert (rejected.status_code, rejected.json()) == (400, {"code": "query_too_large"})

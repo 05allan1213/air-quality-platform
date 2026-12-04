@@ -1,6 +1,8 @@
 """S04 L snapshots and derived releases on an isolated PostgreSQL test database."""
 
 import secrets
+from collections import defaultdict
+from dataclasses import replace
 from datetime import timedelta
 from urllib.parse import parse_qs, urlsplit
 
@@ -13,21 +15,22 @@ from django.core.cache import cache
 from django.db import connection
 from django.test import Client
 from django.test.utils import CaptureQueriesContext
-from observations.models import City, CityIdentifier, CityObservation, CityRevision
+from django.utils import timezone
+from legacy_receipts import grant_count
+from observations.models import Batch, City, CityIdentifier, CityRevision, Product
 from observations.normalization import STANDARD_2012, STANDARD_2026, UNKNOWN_STANDARD
-from observations.policy import REQUIRED, revoke_grant
 from observations.s04_national import HOURLY, _hour_rows, _rankable, _selection
 from observations.selection import TICK, ReadContext
 from psycopg.types.range import TimestamptzRange
-from s02_support import START, allow, candidate, create_product, ingest_fixture, observe_db
+from s02_support import START, ingest_fixture, observe_db
+from s05_support import candidate
 from test_s04_accounts import login
 from test_s04_accounts import loopback as loopback
+from v4_collection_f import collect, collection_product, collection_window
 
 pytestmark = pytest.mark.django_db(transaction=True)
 URL = "/api/v1/overview/national/"
 HOUR = timedelta(hours=1)
-DERIVED = sorted(REQUIRED | {"overview_summary"})
-CATALOG = sorted(REQUIRED | {"catalog"})
 
 
 def city(product, code, name=None, geography=None):
@@ -62,14 +65,35 @@ def sample(product, code, value, at=START, standard=STANDARD_2012, token=1, indi
     )
 
 
-def put(operator, product, label, *rows):
-    ingest_fixture(operator.pk, product.pk, label, "f-national-v1", rows)
-
-
-def summary_grants(operator, product, **scope):
-    return [
-        allow(operator, product, op, fields=DERIVED, **scope) for op in ("display", "process_local")
-    ]
+def put(operator, product, label, *rows, withdrawn=False):
+    if product.source.namespace not in {"s03.fixture", "cnemc.fixture"}:
+        return ingest_fixture(operator.pk, product.pk, label, "f-national-v1", rows)
+    grouped = defaultdict(list)
+    for row in rows:
+        reading = row.data
+        at = reading.time.observed_at_utc
+        ident = CityIdentifier.objects.get(
+            source=product.source, code=reading.object_code, active_period__contains=at
+        )
+        grouped[at, ident.city_id if product.shape != "L" else None].append(
+            (ident.city, replace(row, token=None, scheme=""))
+        )
+    runs = []
+    for (at, city_id), contribution in grouped.items():
+        place = contribution[0][0] if city_id else None
+        scope = f"city:{city_id}" if city_id else "national"
+        window = WorkWindow.objects.filter(
+            product=product, scope_key=scope, target_start=at
+        ).first()
+        if window is None:
+            job, window = collection_window(operator, product, place, at)
+        else:
+            job = window.runs.first().job
+        run = collect(job, window, contribution, timezone.now())
+        if withdrawn:
+            Batch.objects.filter(pk=run.batch_id).update(redacted=True)
+        runs.append(run)
+    return runs
 
 
 def http_client(user):
@@ -119,120 +143,82 @@ def assert_counts(payload, covered, eligible, ranked_count):
 def national(django_user_model):
     operator = django_user_model.objects.create_superuser("s04-national-operator")
     reader = django_user_model.objects.create_user("s04-national-reader")
-    product = create_product("s04-national", "L")
-    for op in ("process_local", "retain_normalized"):
-        allow(operator, product, op, fields=sorted(REQUIRED))
+    product = collection_product("L")
     return operator, reader, product
 
 
-def test_v07_overview_requires_explicit_full_grants_in_both_operations(national):
+def test_overview_requires_visible_current_source_contribution(national):
     operator, reader, product = national
     city(product, "001")
-    put(operator, product, "one", sample(product, "001", 90))
+    city(product, "002")
+    put(operator, product, "attributable", sample(product, "001", 90))
+    put(operator, product, "unavailable batch", sample(product, "002", 40), withdrawn=True)
     client = http_client(reader)
-    allow(operator, product, "display", fields=["*"])
-    allow(operator, product, "process_local", fields=["*"])
-
-    def unavailable():
-        payload = call(client, product)
-        assert payload["summary"] == {"state": "unavailable"}
-        assert "rank" not in payload["results"][0]["series"][0]
-        assert ranked(client, product, 403) == {"code": "use_denied"}
-
-    unavailable()
-    display = allow(operator, product, "display", fields=DERIVED)
-    unavailable()
-    allow(operator, product, "process_local", fields=DERIVED)
     assert_counts(ranked(client, product), 1, 1, 1)
-    revoke_grant(operator.pk, display.pk, "V07 fixture")
-    unavailable()
-    allow(operator, product, "display", fields=DERIVED)
-    for op, extra in (
-        ("process_local", {"fields": ["*"], "effect": "deny"}),
-        ("process_local", {"fields": ["*"], "restrictions": {"fixture": "restrict computation"}}),
-        ("display", {"fields": ["overview_summary"], "effect": "deny"}),
-    ):
-        veto = allow(operator, product, op, **extra)
-        unavailable()
-        revoke_grant(operator.pk, veto.pk, "V07 fixture")
-        assert_counts(ranked(client, product), 1, 1, 1)
-    allow(
-        operator, product, "display", fields=["overview_summary"], effect="deny", object_code="999"
-    )
-    assert_counts(ranked(client, product), 1, 1, 1)
+    formal = client.get(URL, {"product": product.pk})
+    assert formal.status_code == 403 and formal.json() == {"code": "use_denied"}
+    assert grant_count() == 0
 
 
 def test_hourly_fixture_shares_follow_source_days_and_one_standard(national):
-    from datetime import UTC
     from zoneinfo import ZoneInfo
 
     from observations.policy import Denied
     from observations.s04_national import fixture_hourly_shares
-    from s05_support import candidate as local_candidate
 
     operator, reader, product = national
     product.source_timezone = "Asia/Shanghai"
     product.save(update_fields=["source_timezone"])
-    zone = ZoneInfo(product.source_timezone)
     for code in ("001", "002"):
         city(product, code)
-    at = (START + 15 * HOUR).astimezone(zone)  # 23:00 source time
+    at = (START + 15 * HOUR).astimezone(ZoneInfo(product.source_timezone))
     midnight = at + HOUR
-    both = summary_grants(operator, product, data_until=midnight.date())
-    second_day = summary_grants(operator, product, object_code="002", data_from=midnight.date())
-
-    def row(code, stamp, val, standard=STANDARD_2012, token=1):
-        options = (
-            {}
-            if standard == UNKNOWN_STANDARD
-            else {
-                "standard_series": standard,
-                "standard_basis": "source_stated",
-                "standard_evidence": "F",
-            }
-        )
-        return local_candidate(product, code, stamp, val, indicator="AQI", token=token, **options)
-
     put(
         operator,
         product,
-        "F mixed L",
-        row("001", at, 0),
-        row("002", at, 150),
-        row("002", at, 33, STANDARD_2026),
-        row("002", at, 9, UNKNOWN_STANDARD),
-        row("001", midnight, 50),
-        row("002", midnight, 180),
+        "visible",
+        sample(product, "001", 0, at=at),
+        sample(product, "002", 150, at=at),
+        sample(product, "002", 33, at=at, standard=STANDARD_2026),
+        sample(product, "002", 9, at=at, standard=UNKNOWN_STANDARD),
+        sample(product, "002", 180, at=midnight),
     )
-    put(operator, product, "F new watermark", row("001", at, 0, token=2))
-
-    def read():
-        return fixture_hourly_shares(
-            reader.pk, product.pk, at.astimezone(UTC), midnight + 2 * HOUR, standard=STANDARD_2012
-        )
-
-    hours = read()
+    put(operator, product, "out of scope", sample(product, "001", 50, at=midnight), withdrawn=True)
+    put(operator, product, "same content", sample(product, "001", 0, at=at))
+    hours = fixture_hourly_shares(
+        reader.pk, product.pk, at, midnight + 2 * HOUR, standard=STANDARD_2012
+    )
     assert [r["at"] for r in hours] == [(at + i * HOUR).isoformat() for i in range(3)]
     assert [(r["good"], r["comparable"], r["ratio"]) for r in hours] == [
         (1, 2, 0.5),
         (0, 1, 0),
         (0, 0, None),
     ]
-    revoke_grant(operator.pk, second_day[0].pk, "withdraw second source day F summary")
-    assert [(r["good"], r["comparable"], r["ratio"]) for r in read()] == [
-        (1, 2, 0.5),
-        (None, None, None),
-        (None, None, None),
-    ]
-    revoke_grant(operator.pk, both[0].pk, "withdraw first source day F summary")
-    assert all(r["comparable"] is None for r in read())
     with pytest.raises(Denied, match="invalid_request"):
         fixture_hourly_shares(reader.pk, product.pk, at, midnight, standard=UNKNOWN_STANDARD)
-    product.synthetic = False
-    product.family = "L"
-    product.save(update_fields=["synthetic", "family"])
+    formal = formal_product()
     with pytest.raises(Denied):
-        read()
+        fixture_hourly_shares(reader.pk, formal.pk, at, midnight, standard=STANDARD_2012)
+
+
+def formal_product():
+    from observations.models import Source, SourceReference
+    from observations.national_source import publication_material
+
+    source = Source.objects.create(namespace="cnemc")
+    reference = SourceReference.objects.create(
+        source=source, **publication_material()[source.namespace][0]
+    )
+    return Product.objects.create(
+        source=source,
+        source_reference=reference,
+        family="L",
+        shape="L",
+        code="city-list-hour",
+        level="city",
+        contract_version="cnemc.hour.v1",
+        source_timezone="Asia/Shanghai",
+    )
 
 
 def test_v08_anchor_then_filter_and_ties(national):
@@ -241,12 +227,7 @@ def test_v08_anchor_then_filter_and_ties(national):
     b = city(product, "002", "乙市", "west")
     c = city(product, "003", "丙市", "west")
     d = city(product, "004", "丁市", "other")
-    product_c = create_product("s04-city", "C", source=product.source)
-    for op in ("process_local", "retain_normalized", "display"):
-        allow(operator, product_c, op, fields=sorted(REQUIRED))
-    for op in ("retain_normalized", "display"):
-        allow(operator, product, op, fields=CATALOG)
-    summary_grants(operator, product)
+    product_c = collection_product("C")
     put(
         operator,
         product,
@@ -299,253 +280,151 @@ def test_v08_anchor_then_filter_and_ties(national):
     assert no_anchor["snapshot_at"] is None and no_anchor["results"] == []
 
 
-def test_v08_newest_visible_same_standard_even_when_summary_is_missing(national):
+def test_newest_visible_same_standard_ignores_unattributable_later_batch(national):
     operator, reader, product = national
-    a = city(product, "001")
-    b = city(product, "002")
-    day2 = START + timedelta(days=1)
-    summary_grants(operator, product, data_until=day2.date())
-    allow(operator, product, "display", fields=sorted(REQUIRED))
+    a, b = city(product, "001"), city(product, "002")
+    day = START + timedelta(days=1)
     put(
         operator,
         product,
-        "different days and standards",
+        "different standards",
         sample(product, "001", 90),
-        sample(product, "002", 80, at=day2),
-        sample(product, "001", 70, at=day2 + HOUR, standard=STANDARD_2026),
+        sample(product, "002", 80, at=day),
+        sample(product, "001", 70, at=day + HOUR, standard=STANDARD_2026),
+    )
+    put(
+        operator,
+        product,
+        "later redacted",
+        sample(product, "001", 190, at=day + 2 * HOUR),
+        withdrawn=True,
     )
     client = http_client(reader)
-    current = call(client, product, standard_series=STANDARD_2012)
+    current = ranked(client, product)
     assert current["snapshot_at"].startswith("2024-01-02T00:00:00")
     assert [row["city"] for row in current["results"]] == [b.pk]
-    assert current["summary"] == {"state": "unavailable"}
-    assert ranked(client, product, 403) == {"code": "use_denied"}
+    assert_counts(current, 1, 1, 1)
     newest = call(client, product)
     assert newest["snapshot_at"].startswith("2024-01-02T01:00:00")
     assert [row["city"] for row in newest["results"]] == [a.pk]
 
 
 def test_v08_national_domain_allows_empty_reads_without_city_identifiers(national, loopback):
-    operator, reader, _ = national
-    product = create_product("s04-empty", "L")
-    product.source_timezone = "Asia/Shanghai"
-    product.save(update_fields=["source_timezone"])
+    _, reader, product = national
     assert not CityIdentifier.objects.filter(source=product.source).exists()
     exact = {"at": START.isoformat()}
-    next_day = START + 16 * HOUR  # Midnight on Jan 2 at the source.
-    dates = {"data_until": (START + 24 * HOUR).date()}
     ranking = {"order": "aqi_desc", "standard_series": STANDARD_2012}
     cache.clear()
     password = secrets.token_urlsafe(24)
     reader.set_password(password)
     reader.save(update_fields=["password"])
     with httpx.Client(base_url=loopback, trust_env=False) as web:
+        query = {"product": product.pk, "scope": "synthetic"}
+        assert web.get(URL, params=query).status_code == 403
         login(web, reader.username, password)
 
-        def read(status=200, **options):
-            response = web.get(URL, params={"product": product.pk, "scope": "synthetic", **options})
-            assert response.status_code == status, response.text
-            assert "private" in response.headers["Cache-Control"]
-            assert "no-store" in response.headers["Cache-Control"]
+        def read(**options):
+            response = web.get(URL, params=query | options)
+            assert response.status_code == 200, response.text
+            assert (
+                "private" in response.headers["Cache-Control"]
+                and "no-store" in response.headers["Cache-Control"]
+            )
             return response.json()
 
-        assert read(403, **exact) == {"code": "use_denied"}
-        allow(operator, product, "retain_normalized", fields=sorted(REQUIRED), **dates)
-        allow(operator, product, "display", fields=DERIVED, object_code="001", **dates)
-        allow(operator, product, "display", fields=DERIVED, geography="east", **dates)
-        allow(operator, product, "display", fields=DERIVED, indicator="CO", **dates)
-        assert read(403, **exact) == {"code": "use_denied"}
-        assert read(403, geography="east", **exact, **ranking) == {"code": "use_denied"}
-
-        allow(operator, product, "display", fields=["*"], **dates)
-        allow(operator, product, "process_local", fields=["*"], **dates)
-        fixed = read(**exact)
-        assert fixed["snapshot_at"].startswith("2024-01-01T00:00:00")
-        assert fixed["state"] == "no_data" and fixed["results"] == []
-        assert fixed["summary"] == {"state": "unavailable"}
         assert read()["snapshot_at"] is None
         assert read(as_of=START.isoformat())["snapshot_at"] is None
-        assert read(403, as_of=(START - 9 * HOUR).isoformat()) == {"code": "use_denied"}
-        assert read(403, at=next_day.isoformat()) == {"code": "use_denied"}
-        assert read(403, **exact, **ranking) == {"code": "use_denied"}
-
-        summary_grants(operator, product, **dates)
         for options in ({}, exact, exact | {"q": "甲市", "geography": "east"}):
             empty = read(**options, **ranking)
             assert empty["results"] == [] and empty["state"] == "no_data"
-            assert_counts(empty, 0, 0, 0)
-
-        for op, veto in (
-            ("display", {"effect": "deny"}),
-            ("process_local", {"restrictions": {"fixture": "restrict calculation"}}),
-        ):
-            grant = allow(
-                operator, product, op, fields=["overview_summary"], object_code="001", **veto
+            assert (
+                empty["snapshot_at"] == options.get("at", "").replace("+00:00", "Z") or not options
             )
-            assert read(**exact)["summary"] == {"state": "unavailable"}
-            assert read(403, **exact, **ranking) == {"code": "use_denied"}
-            revoke_grant(operator.pk, grant.pk, "F empty-domain veto")
-            assert_counts(read(**exact, **ranking), 0, 0, 0)
-        allow(operator, product, "display", effect="deny", object_code="001", fields=["normalized"])
-        assert read(403, **exact) == {"code": "use_denied"}
+            assert_counts(empty, 0, 0, 0)
+        assert web.get(URL, params={"product": product.pk}).status_code == 403
 
 
-def test_v08_roster_is_disclosed_only_with_independent_field_authority(national):
+def test_roster_requires_independent_evidence_and_matching_source_cells(national):
     operator, reader, product = national
-    a = city(product, "001")
-    b = city(product, "002")
-    summary_grants(operator, product)
-    for op in ("retain_normalized", "display"):
-        allow(operator, product, op, fields=CATALOG)
+    a, b = city(product, "001"), city(product, "002")
+    (run,) = put(operator, product, "one city", sample(product, "001", 90))
     expected = {
         cell_key(row.pk, START, "AQI"): [code, START.isoformat(), "AQI"]
         for row, code in ((a, "001"), (b, "002"))
     }
-    WorkWindow.objects.create(
-        product=product,
-        scope_key="national",
-        target_start=START,
-        target_end=START + HOUR,
-        profile="f-exact-v1",
-        expected=expected,
-        roster_basis="independent F expected cities",
-    )
-    put(operator, product, "initial roster", sample(product, "001", 90))
     client = http_client(reader)
-    concealed = call(client, product)["summary"]
-    assert (concealed["expected"], concealed["completeness"]) == (None, "unknown")
-    for op in ("retain_normalized", "display"):
-        allow(operator, product, op, fields=sorted(REQUIRED | {"collection_ledger"}))
-    some = call(client, product)["summary"]
-    assert (some["expected"], some["completeness"]) == (2, "partial")
-    put(operator, product, "full roster", sample(product, "002", 40))
-    complete = call(client, product)["summary"]
-    assert (complete["expected"], complete["completeness"]) == (2, "complete")
+    assert ranked(client, product)["summary"]["expected"] is None
+    WorkWindow.objects.filter(pk=run.window_id).update(
+        expected=expected, roster_basis="F independently recorded roster"
+    )
+    result = ranked(client, product)["summary"]
+    assert (result["expected"], result["completeness"]) == (2, "partial")
+    expected[cell_key(b.pk, START, "AQI")][0] = "other"
+    WorkWindow.objects.filter(pk=run.window_id).update(expected=expected)
+    assert ranked(client, product)["summary"]["expected"] is None
 
 
 def test_v09_hidden_rows_do_not_change_anchors_aggregates_or_next_page(national):
-    operator, reader, product = national
-    a = city(product, "001")
-    city(product, "002")
-    city(product, "003")
-    summary_grants(operator, product, object_code="001")
-    summary_grants(operator, product, object_code="003")
-    display_1 = allow(operator, product, "display", fields=CATALOG, object_code="001")
-    display_3 = allow(operator, product, "display", fields=CATALOG, object_code="003")
-    allow(operator, product, "retain_normalized", fields=CATALOG)
-    hidden = allow(operator, product, "display", fields=CATALOG, object_code="002")
-    put(operator, product, "base", sample(product, "001", 80), sample(product, "003", 60))
+    op, reader, product = national
+    a, hidden, c = [city(product, f"{i:03}") for i in range(1, 4)]
+    put(op, product, "visible", sample(product, "001", 90), sample(product, "003", 60))
     client = http_client(reader)
-    first = call(client, product, page_size=1)
+    first = ranked(client, product, page_size=1)
     assert [row["city"] for row in first["results"]] == [a.pk]
     cursor = first["page"]["next_cursor"]
-    revoke_grant(operator.pk, hidden.pk, "V09 fixture")
     put(
-        operator,
+        op,
         product,
-        "hidden",
-        sample(product, "002", 100),
-        sample(product, "002", 200, at=START + HOUR),
+        "unattributable",
+        sample(product, "002", 181),
+        sample(product, "002", 220, at=START + HOUR),
+        withdrawn=True,
     )
-    new = call(client, product, page_size=1)
-    assert first["snapshot_at"] == new["snapshot_at"]
-    assert first["summary"] == new["summary"]
-    assert [(r["city"], r["links"]) for r in first["results"]] == [
-        (r["city"], r["links"]) for r in new["results"]
-    ]
-    assert cursor and new["page"]["next_cursor"]
-    tail = call(client, product, page_size=1, cursor=cursor)
-    assert (
-        tail["page"]["next_cursor"] is None
-        and tail["results"][0]["series"][0]["value"] == "60.000000"
-    )
-    assert call(client, product, q="002")["results"] == []
-
-    for gid in (
-        product.usegrant_set.filter(operation="display")
-        .exclude(pk__in=[display_1.pk, display_3.pk])
-        .filter(revoked_at=None)
-        .values_list("pk", flat=True)
-    ):
-        revoke_grant(operator.pk, gid, "V09 withdraw derived display")
-    revoke_grant(operator.pk, display_1.pk, "V09 withdraw last city on page")
-    assert call(client, product, 409, page_size=1, cursor=cursor) == {"code": "page_changed"}
-    revoke_grant(operator.pk, display_3.pk, "V09 withdraw all display")
-    assert call(client, product, 403, page_size=1, cursor=cursor) == {"code": "use_denied"}
-    assert call(http_client(operator), product, 403) == {"code": "use_denied"}
-    assert CityObservation.objects.filter(product=product).count() == 4
+    newest = ranked(client, product, page_size=1)
+    assert (newest["snapshot_at"], newest["summary"]) == (first["snapshot_at"], first["summary"])
+    next_page = ranked(client, product, page_size=1, cursor=cursor)
+    assert [row["city"] for row in next_page["results"]] == [c.pk]
+    assert next_page["page"]["next_cursor"] is None
+    assert hidden.pk not in {row["city"] for row in next_page["results"]}
 
 
 def test_v10_partial_summary_excludes_unknown_standard_from_rank(national):
     operator, reader, product = national
-    a = city(product, "001")
-    b = city(product, "002")
-    c = city(product, "003")
-    allow(operator, product, "display", fields=sorted(REQUIRED))
-    one = summary_grants(operator, product, object_code="001")
-    two = summary_grants(operator, product, object_code="002")
+    a, b, c = [city(product, f"{i:03}") for i in range(1, 4)]
     put(
         operator,
         product,
-        "three standards",
+        "mixed standards",
         sample(product, "001", 90),
         sample(product, "002", 120, standard=UNKNOWN_STANDARD),
-        sample(product, "003", 180),
     )
+    put(operator, product, "ineligible source", sample(product, "003", 180), withdrawn=True)
     client = http_client(reader)
     all_cities = call(client, product)
-    assert [r["city"] for r in all_cities["results"]] == [a.pk, b.pk, c.pk]
+    assert [r["city"] for r in all_cities["results"]] == [a.pk, b.pk]
     assert all_cities["results"][1]["series"][0]["grade"] is None
-    assert "rank" not in all_cities["results"][2]["series"][0]
-    assert_counts(all_cities, None, 2, 1)
+    assert_counts(all_cities, 2, 2, 1)
     assert [r["city"] for r in ranked(client, product)["results"]] == [a.pk]
-    three = summary_grants(operator, product, object_code="003")
-    assert_counts(call(client, product), 3, 3, 2)
-    assert [r["city"] for r in ranked(client, product)["results"]] == [c.pk, a.pk]
-    for grant in one + two + three:
-        revoke_grant(operator.pk, grant.pk, "V10 fixture")
-    assert call(client, product)["summary"] == {"state": "unavailable"}
-    assert ranked(client, product, 403) == {"code": "use_denied"}
+    assert c.pk not in {row["city"] for row in all_cities["results"]}
 
 
-def test_v10_filtered_summary_requires_permission_in_the_matching_directory_scope(national):
+def test_filtered_summary_uses_only_attributable_rows_in_matching_directory(national):
     operator, reader, product = national
     eligible = city(product, "001", "Eligible", "east")
-    display_only = city(product, "002", "Display only", "west")
+    city(product, "002", "Unattributed", "west")
     city(product, "003", "No observation", "north")
-    summary_grants(operator, product, object_code="001")
-    summary_grants(operator, product, object_code="003")
-    allow(operator, product, "display", fields=sorted(REQUIRED))
-    for op in ("retain_normalized", "display"):
-        allow(operator, product, op, fields=CATALOG)
-    put(
-        operator,
-        product,
-        "filtered summary",
-        sample(product, "001", 90),
-        sample(product, "002", 80),
-    )
+    put(operator, product, "eligible", sample(product, "001", 90))
+    put(operator, product, "redacted", sample(product, "002", 80), withdrawn=True)
     client = http_client(reader)
-
-    assert_counts(call(client, product), None, 1, 1)
+    assert_counts(call(client, product), 1, 1, 1)
     assert [row["city"] for row in ranked(client, product)["results"]] == [eligible.pk]
-    for filters in ({"q": "display"}, {"geography": "west"}):
-        payload = call(client, product, **filters)
-        assert [row["city"] for row in payload["results"]] == [display_only.pk]
-        assert payload["summary"] == {"state": "unavailable"}
-        assert "rank" not in payload["results"][0]["series"][0]
-        assert ranked(client, product, 403, **filters) == {"code": "use_denied"}
-
-    for filters in ({"q": "No observation"}, {"geography": "north"}):
+    for filters in ({"q": "Unattributed"}, {"geography": "west"}, {"geography": "north"}):
         empty = ranked(client, product, **filters)
         assert empty["snapshot_at"].startswith("2024-01-01T00:00:00")
         assert empty["results"] == [] and empty["state"] == "no_data"
         assert_counts(empty, 0, 0, 0)
-        no_anchor = call(
-            client, product, order="aqi_desc", standard_series=STANDARD_2026, **filters
-        )
-        assert no_anchor["snapshot_at"] is None and no_anchor["results"] == []
-        assert no_anchor["summary"]["groups"][STANDARD_2026]["ranked_city_count"] == 0
+    no_anchor = call(client, product, standard_series=STANDARD_2026, order="aqi_desc")
+    assert no_anchor["snapshot_at"] is None and no_anchor["results"] == []
 
 
 def sql_ranking(product):
@@ -571,7 +450,6 @@ def test_v11_rank_paging_comparison_and_revisions(national, django_user_model):
     city(product, "001")
     city(product, "002")
     city(product, "003")
-    summary_grants(operator, product)
     put(
         operator,
         product,
@@ -606,13 +484,15 @@ def test_v11_rank_paging_comparison_and_revisions(national, django_user_model):
     assert ranked(client, product, 400, page_size=2, cursor=cursor + "bad") == {
         "code": "invalid_cursor"
     }
-    put(operator, product, "C moves to 95", sample(product, "003", 95, token=2))
+    put(operator, product, "C reread conflicts", sample(product, "003", 95, token=2))
     moved = ranked(client, product, page_size=2, cursor=cursor)
     assert moved["results"] == [] and moved["page"]["next_cursor"] is None
     assert all_pages(2) == sql_ranking(product)
-    first = ranked(client, product, page_size=2)
+    city(product, "004")
+    put(operator, product, "initial fourth city", sample(product, "004", 60))
+    first = ranked(client, product, page_size=1)
     put(operator, product, "displayed A changes", sample(product, "001", 60, token=2))
-    assert ranked(client, product, 409, page_size=2, cursor=first["page"]["next_cursor"]) == {
+    assert ranked(client, product, 409, page_size=1, cursor=first["page"]["next_cursor"]) == {
         "code": "page_changed"
     }
     assert all_pages(2) == sql_ranking(product)
@@ -622,7 +502,6 @@ def test_v11_validation_and_constant_query_count_with_page_size(national):
     from django.db import transaction
 
     operator, reader, product = national
-    summary_grants(operator, product)
     codes = [f"{i:03}" for i in range(1, 36)]
     for code in codes:
         city(product, code)
@@ -662,7 +541,7 @@ def test_v11_validation_and_constant_query_count_with_page_size(national):
     assert CityRevision.objects.filter(key__product=product, is_current=True).count() == len(codes)
 
 
-def test_v09_other_codes_of_one_city_do_not_supply_unlicensed_names(national):
+def test_other_source_codes_do_not_supply_a_second_series_without_contribution(national):
     operator, reader, product = national
     main = city(product, "001", "目录名", "east")
     CityIdentifier.objects.create(
@@ -672,59 +551,45 @@ def test_v09_other_codes_of_one_city_do_not_supply_unlicensed_names(national):
         active_period=TimestamptzRange(START, START + timedelta(days=2)),
         evidence="F second source code",
     )
-    allow(operator, product, "display", fields=sorted(REQUIRED), object_code="001")
-    allow(operator, product, "retain_normalized", fields=CATALOG, object_code="002")
-    allow(operator, product, "display", fields=["catalog"], object_code="002")
-    put(operator, product, "permitted source code", sample(product, "001", 90))
+    put(operator, product, "contributing code", sample(product, "001", 90))
+    put(
+        operator,
+        product,
+        "no second source",
+        sample(product, "002", 110, standard=STANDARD_2026),
+        withdrawn=True,
+    )
     client = http_client(reader)
-
-    def check_visible():
-        payload = call(client, product)
-        [row] = payload["results"]
-        assert row["city"] == main.pk
-        assert row["name"] is None and row["geography"] is None
+    for query in ({}, {"q": "目录名"}, {"geography": "east"}):
+        [row] = call(client, product, **query)["results"]
+        assert (
+            row["city"] == main.pk
+            and row["name"] == main.name
+            and row["geography"] == main.geography
+        )
         assert [series["standard_series"] for series in row["series"]] == [STANDARD_2012]
-        assert call(client, product, q="目录名")["results"] == []
-        assert call(client, product, geography="east")["results"] == []
-
-    check_visible()
-    put(operator, product, "other source code", sample(product, "002", 110, standard=STANDARD_2026))
-    check_visible()
 
 
 def test_v08_accepts_hour_labels_in_the_product_timezone(national):
-    from dataclasses import replace
     from zoneinfo import ZoneInfo
-
-    from django.utils import timezone
-    from observations.normalization import BatchContext, ProductProfile, normalize
 
     operator, reader, product = national
     product.source_timezone = "Asia/Kolkata"
     product.save(update_fields=["source_timezone"])
     a = city(product, "001")
     b = city(product, "002")
-    allow(operator, product, "display", fields=sorted(REQUIRED))
     anchor = START + timedelta(minutes=30)
     local_label = anchor.astimezone(ZoneInfo(product.source_timezone)).isoformat()
     utc_label = anchor.isoformat()
-    profile = ProductProfile("L", product.source_timezone, "S04 F label", HOURLY)
-    rows = []
-    for code in ("001", "002"):
-        row = normalize(
-            profile,
-            {
-                "object_code": code,
-                "source_time": local_label,
-                "indicator": "AQI",
-                "raw_value": "80",
-                "raw_unit": "1",
-                "row_locator": f"F:{code}",
-            },
-            BatchContext(timezone.now()),
-        )
-        rows.append(replace(sample(product, code, 80), data=row))
-    put(operator, product, "half hour offset", *rows)
+    put(
+        operator,
+        product,
+        "half hour offset",
+        *(
+            sample(product, code, 80, at=anchor, standard=UNKNOWN_STANDARD)
+            for code in ("001", "002")
+        ),
+    )
     client = http_client(reader)
     first = call(client, product, at=local_label, page_size=1)
     assert [row["city"] for row in first["results"]] == [a.pk]

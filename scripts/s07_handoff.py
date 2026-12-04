@@ -34,7 +34,6 @@ SOURCE_FILES = {
     "uv.lock",
     "compose.yaml",
     "compose.cnemc.yaml",
-    "compose.cnemc.once.yaml",
     "compose.host-infra.yaml",
     "compose.offline.yaml",
     "compose.wsgi.yaml",
@@ -49,6 +48,11 @@ SOURCE_FILES = {
     "backend/accounts/templates/admin/city_search_alias_directory.html",
     "backend/accounts/templates/admin/restricted_index.html",
     "backend/observations/data/city_places_ne_5_1_2.csv",
+    "backend/observations/data/city_places_2026_12_04.csv",
+    "backend/observations/data/city_places_2026_12_04.json",
+    "backend/observations/data/cnemc_a01_sources.json",
+    "backend/observations/data/cnemc_sources.json",
+    "backend/observations/data/city_places_a01_bindings_2026_12_04.csv",
     "backend/observations/data/national_relief.json",
     "backend/observations/data/national_relief.webp",
     "backend/samples/data/co-hour-v1.json",
@@ -229,7 +233,15 @@ def source_files(root):
             "docs/api/openapi.v1.json",
             *sorted(name for name in SOURCE_FILES if "/" not in name),
         ).split(b"\0")
-        return [Path(name) for name in sorted(set(map(os.fsdecode, names))) if source_member(name)]
+        # ls-files includes tracked, unstaged deletions. Hash the running worktree,
+        # but leave dangling symlinks for read_regular() to reject.
+        files = [
+            name
+            for name in sorted(set(map(os.fsdecode, names)))
+            if source_member(name) and os.path.lexists(root / name)
+        ]
+        require(REQUIRED.issubset(files), "handoff_missing_runtime_files")
+        return list(map(Path, files))
     _, entries = read_tree_manifest(root)
     verify_tree(root, entries)
     return [Path(name) for name in sorted(entries) if source_member(name)]

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import cached_property
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -10,8 +11,8 @@ from django.db import transaction
 from django.db.models import Max, Q
 from django.utils.http import base36_to_int, int_to_base36
 
+from .authored_fixture import is_authored_fixture
 from .catalog import resolve
-from .loss import require_continuous
 from .models import (
     Batch,
     Change,
@@ -25,16 +26,16 @@ from .models import (
     StationRevision,
 )
 from .normalization import INDICATORS, BatchContext, Normalized, ProductProfile, normalize
-from .policy import RAW, REQUIRED, Denied, Scope, actor, applicable, clock, locked_product
+from .policy import Denied, Scope, actor, clock, locked_product
 from .quality_events import (
     MAPPING_CONFLICTS,
-    QUALITY_DETAIL,
     active_candidates,
     add_key_issue,
     advance_key_events,
     clear_event_state,
     keyed_issues,
     severity,
+    source_revision,
 )
 
 
@@ -51,10 +52,20 @@ class WriteContext:
     product: object
     actor_id: int
     batch: Batch | None
-    grants: list
-    checks: set
-    issued_at: datetime | None = None
-    collection: bool = False
+    # Set only after the Writer authorizes a locked Run and source version.
+    current_collection_input: bool = False
+
+    @cached_property
+    def shenzhen_daily_input(self):
+        from .shenzhen_daily import is_shenzhen_import_batch
+
+        return is_shenzhen_import_batch(self.product, self.batch)
+
+    @cached_property
+    def normalized_import(self):
+        from .uci_source import is_uci_import_batch
+
+        return self.shenzhen_daily_input or is_uci_import_batch(self.product, self.batch)
 
 
 def tables(level):
@@ -76,26 +87,36 @@ def key_scope(key):
     )
 
 
-def check(ctx, op, scope, fields):
-    now = clock()
-    if ctx.issued_at is not None:
-        require_continuous(ctx.product, op, scope, fields, now, since=ctx.issued_at)
-    basis = applicable(ctx.product, op, scope, fields, now, ctx.grants)
-    ctx.checks.add((op, scope, frozenset(fields)))
-    return basis
-
-
 def finish(ctx):
     actor(ctx.actor_id, "import_history")
     finish_checks(ctx)
 
 
 def finish_checks(ctx):
-    now = clock()
-    for op, scope, fields in ctx.checks:
-        applicable(ctx.product, op, scope, fields, now, ctx.grants)
-        if ctx.issued_at is not None:
-            require_continuous(ctx.product, op, scope, fields, now, since=ctx.issued_at)
+    if not (
+        ctx.current_collection_input
+        or ctx.normalized_import
+        or authored_batch(ctx.product, ctx.batch)
+    ):
+        raise Denied("source_reference_required")
+
+
+def authored_batch(product, batch):
+    try:
+        uid = UUID(batch.identity) if batch else None
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return (
+        is_authored_fixture(product)
+        and uid is not None
+        and uid.version == 4
+        and str(uid) == batch.identity
+        and batch.product_id == product.pk
+        and not batch.redacted
+        and batch.profile == product.contract_version
+        and batch.source_reference_id == product.source_reference_id
+        and not hasattr(batch, "collection_run")
+    )
 
 
 def locate(ctx, candidate, *, for_write=True):
@@ -108,7 +129,7 @@ def locate(ctx, candidate, *, for_write=True):
     ):
         raise Denied("product_mismatch")
     if candidate.token is not None and (
-        not p.synthetic
+        not is_authored_fixture(p)
         or candidate.scheme != "sequence"
         or type(candidate.token) is not int
         or not 0 <= candidate.token <= 2**63 - 1
@@ -116,7 +137,7 @@ def locate(ctx, candidate, *, for_write=True):
         raise Denied("untrusted_version")
     if candidate.rule < 1:
         raise Denied("invalid_rule")
-    entity, geo = resolve(
+    entity, _ = resolve(
         p,
         d.object_code,
         t.observed_at_utc or t.window_start,
@@ -124,20 +145,8 @@ def locate(ctx, candidate, *, for_write=True):
         t.window_end,
         for_write=for_write,
     )
-    scope = Scope(
-        geo,
-        d.object_code,
-        d.indicator,
-        t.source_local_date,
-        t.source_local_date + timedelta(days=1),
-    )
-    check(ctx, "process_local", scope, {"normalized"})
-    check(ctx, "retain_normalized", scope, REQUIRED)
-    try:
-        check(ctx, "retain_normalized", scope, RAW)
-        raw = True
-    except Denied:
-        raw = False
+    finish_checks(ctx)
+    raw = authored_batch(p, ctx.batch)
     obs, _, entity_field, _, _ = tables(p.level)
     identity = dict(
         product=p,
@@ -214,38 +223,23 @@ def append(ctx, key, candidate, raw, kind, *, disputed=False, reason=""):
     )
 
 
-def permitted_optional_fields(ctx, key, d):
-    scope = key_scope(key)
-    for field in ("source_description", "source_time"):
-        if not (d.source_description if field == "source_description" else d.time.source_time):
-            continue
-        try:
-            check(ctx, "retain_normalized", scope, {field})
-        except Denied:
-            if field == "source_description":
-                d = replace(d, source_description="")
-            else:
-                d = replace(d, time=replace(d.time, source_time=None))
-    return d
-
-
 def emit(product, key, kind):
     return Change.objects.create(
         product=product,
         kind=kind,
-        rights_version=product.rights_version,
         qualification_version=key.qualification_version,
         **{tables(product.level)[3]: key},
     )
 
 
-def issue(ctx, key, code):
-    if ctx.collection:
-        try:
-            check(ctx, "retain_normalized", key_scope(key), QUALITY_DETAIL)
-        except Denied:
-            return None
-    return add_key_issue(key, code, batch=ctx.batch, rule=key.rule_floor)
+def issue(ctx, key, code, *, receipt=None):
+    return add_key_issue(
+        key,
+        code,
+        batch=receipt.batch if receipt else ctx.batch,
+        receipt=receipt,
+        rule=key.rule_floor,
+    )
 
 
 def decide(ctx, key, c, current, raw):
@@ -288,6 +282,9 @@ def decide(ctx, key, c, current, raw):
     if other is None:
         other = append(ctx, key, c, raw, kind, disputed=True)
         issue(ctx, key, kind)
+    elif raw:
+        # A reread of the same candidate cannot be its second producer.
+        return other, "duplicate"
     if not key.disputed:
         key.disputed = True
         key.qualification_version += 1
@@ -299,19 +296,21 @@ def apply_observation(ctx, candidate, ordinal):
     """Caller holds the product lock and commits its receipt in this transaction."""
     d = candidate.data
     obs, identity, raw = locate(ctx, candidate)
-    key, _ = obs.objects.select_for_update().get_or_create(
+    key, created = obs.objects.select_for_update().get_or_create(
         **identity,
         defaults={"object_code": d.object_code, "source_local_date": d.time.source_local_date},
     )
     if key.object_code != d.object_code or key.source_local_date != d.time.source_local_date:
         raise Denied("identity_code_conflict")
-    d = permitted_optional_fields(ctx, key, d)
-    candidate = replace(candidate, data=d)
     current = key.revisions.filter(is_current=True).first()
+    if raw and not created:
+        if current is None:
+            raise Denied("unverified_historical_batch")
+        source_revision(ctx.product, current)
+        for contender in active_candidates(key):
+            source_revision(ctx.product, contender)
     new, outcome = decide(ctx, key, candidate, current, raw)
     key.save(update_fields=["trusted_scheme", "watermark", "disputed", "qualification_version"])
-    if d.issue and outcome not in {"late", "retired_mapping"}:
-        issue(ctx, key, d.issue)
     evidence = Receipt.objects.create(
         batch=ctx.batch,
         ordinal=ordinal,
@@ -321,6 +320,8 @@ def apply_observation(ctx, candidate, ordinal):
         source_token=candidate.token,
         **{tables(ctx.product.level)[4]: new},
     )
+    if d.issue and outcome not in {"late", "retired_mapping"}:
+        issue(ctx, key, d.issue, receipt=evidence)
     if outcome in {"first", "content_changed", "watermark_advanced"} or (
         new.candidate
         and outcome in {"same_version_conflict", "unordered_conflict"}
@@ -339,14 +340,7 @@ def apply_observation(ctx, candidate, ordinal):
                 if closed is not None:
                     closed.status, closed.resolved_at, closed.handler_id = "open", None, None
                     closed.save(update_fields=["status", "resolved_at", "handler"])
-    if (
-        new.candidate
-        and outcome in {"same_version_conflict", "unordered_conflict"}
-        and (
-            not ctx.collection
-            or ("retain_normalized", key_scope(key), QUALITY_DETAIL) in ctx.checks
-        )
-    ):
+    if new.candidate and outcome in {"same_version_conflict", "unordered_conflict"}:
         event = QualityIssue.objects.filter(
             product=ctx.product,
             code=outcome,
@@ -370,18 +364,15 @@ def fixture_identity(product, ticket, profile):
         scope, key, *issued = Signer(salt="observations.synthetic.batch").unsign(ticket).split(":")
         if len(issued) > 1:
             raise ValueError
-        stamp = (
+        if issued:
             datetime.fromtimestamp(base36_to_int(issued[0]) / 1_000_000, UTC)
-            if issued
-            else datetime.min.replace(tzinfo=UTC)
-        )
         if (
             int(scope) != product.pk
             or UUID(key).version != 4
             or profile != product.contract_version
         ):
             raise ValueError
-        return str(UUID(key)), stamp
+        return str(UUID(key))
     except (BadSignature, TypeError, ValueError, AttributeError, OverflowError, OSError):
         raise Denied("invalid_batch") from None
 
@@ -418,13 +409,11 @@ def ingest_batch(actor_id, product_id, identity, profile, candidates, *, stage_i
         or len(profile) > 100
     ):
         raise Denied("invalid_batch")
-    if product.family != "F" and not (
+    if not is_authored_fixture(product) and not (
         product.family == "H" and product.source.namespace == "uci.501" and product.code == "uci501"
     ):
         raise Denied()
-    grants = list(product.usegrant_set.filter(revoked_at__isnull=True))
     if product.family == "H":
-        from .disposition import PACKAGE_SCOPE
         from .history import check_import
         from .import_uci import PROFILE, SHA256
 
@@ -442,15 +431,11 @@ def ingest_batch(actor_id, product_id, identity, profile, candidates, *, stage_i
         if stage is None:
             raise Denied("invalid_stage")
         check_import(product, actor_id, stage=stage)
-        issued = stage.created_at
     else:
         if stage_id is not None:
             raise Denied("invalid_stage")
-        identity, issued = fixture_identity(product, identity, profile)
-    ctx = WriteContext(product, actor_id, None, grants, set(), issued_at=issued)
-    if product.family == "H":
-        check(ctx, "retain_raw", PACKAGE_SCOPE, {"archive"})
-        check(ctx, "retain_normalized", PACKAGE_SCOPE, {"batch_identity"})
+        identity = fixture_identity(product, identity, profile)
+    ctx = WriteContext(product, actor_id, None)
     lock_stations(product, candidates)
     batch, created = Batch.objects.get_or_create(
         product=product,
@@ -464,6 +449,10 @@ def ingest_batch(actor_id, product_id, identity, profile, candidates, *, stage_i
         },
     )
     ctx.batch = batch
+    if product.family == "H" and not ctx.normalized_import:
+        # A checksum replay cannot silently change the original batch's provenance.
+        raise Denied("unverified_historical_batch")
+    finish_checks(ctx)
     for i, c in enumerate(candidates, 1):
         try:
             if created:
@@ -473,7 +462,7 @@ def ingest_batch(actor_id, product_id, identity, profile, candidates, *, stage_i
         except Denied as exc:
             if exc.code not in {"identity_unresolved", "identity_window_crossing"}:
                 raise
-            # Without attributable geography only a whole-product grant permits a minimal issue.
+            # Keep only the scoped identifier failure; no observation or raw value is written.
             d = c.data
             scope = Scope(
                 "*",
@@ -482,8 +471,6 @@ def ingest_batch(actor_id, product_id, identity, profile, candidates, *, stage_i
                 d.time.source_local_date,
                 d.time.source_local_date + timedelta(days=1),
             )
-            check(ctx, "process_local", scope, {"normalized"})
-            check(ctx, "retain_normalized", scope, REQUIRED)
             QualityIssue.objects.get_or_create(
                 product=product,
                 batch=batch,
@@ -515,6 +502,8 @@ def correct_mapping(
 ):
     product = locked_product(product_id)
     actor(actor_id, "review_observation")
+    if not is_authored_fixture(product):
+        raise Denied("mapping_evidence_mismatch")
     if product.level != level or not reason or len(reason) > 100:
         raise Denied("invalid_correction")
     obs, _, _, _, _ = tables(level)
@@ -525,11 +514,8 @@ def correct_mapping(
         lock_stations(product, [candidate], additional=[preflight.site_epoch.station_id])
     key = obs.objects.select_for_update().get(pk=preflight.pk)
     current = key.revisions.get(is_current=True)
-    grants = list(product.usegrant_set.filter(revoked_at__isnull=True))
-    scope = key_scope(key)
-    for op, fields in [("review", RAW), ("retain_normalized", RAW)]:
-        applicable(product, op, scope, fields, clock(), grants)
-    ctx = WriteContext(product, actor_id, None, grants, set())
+    source = source_revision(product, current)
+    ctx = WriteContext(product, actor_id, source.batch)
     if (
         current.pk != base_revision
         or key.watermark != base_watermark
@@ -538,7 +524,7 @@ def correct_mapping(
         or candidate.rule <= key.rule_floor
         or candidate.data.raw_value != current.raw_value
     ):
-        issue(ctx, key, "mapping_review_required")
+        issue(ctx, key, "mapping_review_required", receipt=source)
         return "mapping_review_required"
     if (
         not product.synthetic
@@ -596,18 +582,20 @@ def correct_mapping(
             source_time=current.provenance.get("source_time"),
         ),
     )
-    candidate = replace(candidate, data=permitted_optional_fields(ctx, target, corrected))
+    candidate = replace(candidate, data=corrected)
     # A local mapping rule cannot retire or clear an independent upstream conflict.
     source_conflict = active_candidates(key).exclude(kind="mapping_conflict").exists()
     if source_conflict and target.pk != key.pk:
         raise Denied("mapping_evidence_mismatch")
     if target.pk != key.pk:
-        target_scope = key_scope(target)
-        check(ctx, "review", target_scope, RAW)
-        check(ctx, "retain_normalized", target_scope, RAW)
+        existing = target.revisions.filter(is_current=True).first()
+        if existing:
+            source_revision(product, existing)
+        for contender in active_candidates(target):
+            source_revision(product, contender)
         if target.disputed or target.retired or target.rule_floor > candidate.rule:
-            issue(ctx, key, "mapping_review_required")
-            finish_correction(ctx, scope)
+            issue(ctx, key, "mapping_review_required", receipt=source)
+            finish_correction(ctx)
             return "mapping_review_required"
         MappingLink.objects.create(
             product=product,
@@ -616,18 +604,25 @@ def correct_mapping(
             reason=reason,
             **{level + "_old": key, level + "_new": target},
         )
-        existing = target.revisions.filter(is_current=True).first()
         if existing and not same(existing, candidate.data):
-            append(ctx, target, candidate, raw, "mapping_conflict", disputed=True, reason=reason)
+            mapped = append(
+                ctx, target, candidate, raw, "mapping_conflict", disputed=True, reason=reason
+            )
+            derived = mapping_receipt(ctx, source, mapped, candidate)
             for affected in (target, key):
                 if not affected.disputed:
                     affected.disputed = True
                     affected.qualification_version += 1
                     affected.save(update_fields=["disputed", "qualification_version"])
                     emit(product, affected, "qualification_changed")
-                issue(ctx, affected, "mapping_conflict")
+                issue(
+                    ctx,
+                    affected,
+                    "mapping_conflict",
+                    receipt=derived if affected == target else source,
+                )
                 advance_key_events(affected)
-            finish_correction(ctx, scope)
+            finish_correction(ctx)
             return "mapping_conflict"
         key.retired = True
         key.qualification_version += 1
@@ -636,7 +631,8 @@ def correct_mapping(
         advance_key_events(key)
         if existing is None:
             target.watermark, target.trusted_scheme = key.watermark, key.trusted_scheme
-    append(ctx, target, candidate, raw, "local_mapping_fix", reason=reason)
+    mapped = append(ctx, target, candidate, raw, "local_mapping_fix", reason=reason)
+    mapping_receipt(ctx, source, mapped, candidate)
     if not source_conflict and not active_candidates(target).exists():
         if target.disputed:
             target.disputed = False
@@ -647,14 +643,30 @@ def correct_mapping(
     target.save()
     advance_key_events(target)
     emit(product, target, "local_mapping_fix")
-    finish_correction(ctx, scope)
+    finish_correction(ctx)
     return "local_mapping_fix"
 
 
-def finish_correction(ctx, scope):
+def mapping_receipt(ctx, original, revision, candidate):
+    # A local rule does not turn a correction into an upstream producer.
+    batch = Batch.objects.create(
+        product=ctx.product,
+        profile=ctx.product.contract_version,
+        identity=str(uuid4()),
+        fetched_at=candidate.data.fetched_at,
+        source_reference_id=original.batch.source_reference_id,
+    )
+    return Receipt.objects.create(
+        batch=batch,
+        ordinal=1,
+        rule_version=candidate.rule,
+        source_token=candidate.token,
+        outcome=revision.kind,
+        collection_metadata={"derived_from_receipt": original.pk},
+        **{tables(ctx.product.level)[4]: revision},
+    )
+
+
+def finish_correction(ctx):
     actor(ctx.actor_id, "review_observation")
-    now = clock()
-    for op, fields in [("review", RAW), ("retain_normalized", RAW)]:
-        applicable(ctx.product, op, scope, fields, now, ctx.grants)
-    for op, target, fields in ctx.checks:
-        applicable(ctx.product, op, target, fields, now, ctx.grants)
+    finish_checks(ctx)

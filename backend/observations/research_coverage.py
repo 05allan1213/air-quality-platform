@@ -8,7 +8,7 @@ from . import import_uci as uci
 from .normalization import CONCENTRATIONS, WINDOWS
 from .policy import Denied
 from .selection import TICK
-from .uci_catalog import DATASET
+from .uci_source import CERTAINTY, DOI, is_uci_product
 
 FIXTURE_CALENDAR = "s05-fixture-v1"
 FIXTURE_EVIDENCE = "S05 authored F calendar and reporting identity v1"
@@ -23,18 +23,6 @@ def merge_windows(windows):
         else:
             result.append([low, high])
     return result
-
-
-def uci_product(product):
-    return (
-        product.family == product.shape == "H"
-        and product.level == "station"
-        and not product.synthetic
-        and product.source.namespace == uci.SOURCE
-        and product.code == uci.PRODUCT
-        and product.evidence == DATASET
-        and product.source_timezone == uci.NORMALIZATION.source_timezone
-    )
 
 
 def fixture_product(product):
@@ -63,11 +51,10 @@ def site_comparable(product, spec, identities, epochs):
             site.location_evidence and site.certainty in {"confirmed", "documented"}
             for site in sites
         )
-    elif uci_product(product):
+    elif is_uci_product(product):
         codes = {code for entity, code, *_ in identities if entity in spec.ids}
         confirmed = codes <= set(uci.SELECTED_STATIONS) and all(
-            site.certainty == "dataset_reporting_identity_only"
-            and site.location_evidence == DATASET
+            site.certainty == CERTAINTY and site.location_evidence == DOI and site.name in codes
             for site in sites
         )
     else:
@@ -83,7 +70,7 @@ def site_comparable(product, spec, identities, epochs):
 def evidence_calendar(product, spec, code, indicator):
     zone = ZoneInfo(product.source_timezone)
     if (
-        uci_product(product)
+        is_uci_product(product)
         and spec.window == uci.NORMALIZATION.window_definition
         and code in uci.SELECTED_STATIONS
         and indicator in CONCENTRATIONS
@@ -188,6 +175,6 @@ def coverage(product, spec, identities, epochs):
         "calendar_versions": sorted(versions),
         "label_position": position,
         "timezone_basis": (
-            uci.NORMALIZATION.timezone_basis if uci_product(product) else "product_registration"
+            uci.NORMALIZATION.timezone_basis if is_uci_product(product) else "product_registration"
         ),
     }
