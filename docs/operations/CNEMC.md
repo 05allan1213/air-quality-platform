@@ -1,5 +1,7 @@
 # CNEMC 小时采集与 S04 交接
 
+> 2026-12-04　本手册记录旧版命令。一次性额度与生产准入已由 V4.0 替代。 [现行入口](../backend-remediation/08.10/03_CNEMC_COLLECTION_PLAN.md)
+
 登记和运行都使用已有 Django 应用、Celery 采集队列和 PostgreSQL。默认配置为 `CNEMC_MODE=off`。本次可复现输入使用 `cnemc.fixture` 合成来源。正式命名空间为 `cnemc`。
 
 | 产品码 | 入口 | 已登记的小时投影 | 查询实体 |

@@ -1,8 +1,10 @@
 # 城市空气质量监测数据分析平台
 
-平台提供城市和站点的空气质量监测、分析及治理服务。PostgreSQL 保存来源权利、观测和任务事实。Django Web、Celery Worker 和唯一 Beat 分进程运行。
+平台提供城市和站点的空气质量监测、分析及治理服务。PostgreSQL 保存来源资料、观测和任务事实。Django Web、Celery Worker 和唯一 Beat 分进程运行。
 
 ## 当前工程入口
+
+现行设计为 [V4.0](docs/backend-remediation/08.10/02_SYSTEM_DESIGN_V4.md)。全国 L、城市 C、站点 S 及实际调度的核验状态见 [08.10 整改进度](docs/backend-remediation/08.10/progress.md)。
 
 本仓库提供 Django 后端。正式前端已在相邻仓库 `air-quality-frontend` 的 `93b4116` 封版。封版后的第 08 阶段集中整改后端，第 09 阶段使用冻结页面做同源联调。当前准入条件见[后端整改与验证](docs/backend-remediation/README.md)和[联调移交](docs/backend-remediation/08_INTEGRATION_HANDOFF.md)。原设计阶段的交付记录见 [S08 历史证据](docs/verification/S08.md)。
 
