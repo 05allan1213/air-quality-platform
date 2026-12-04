@@ -13,10 +13,32 @@
 
 数据库按源时刻与同批次独立统计，登录 API 和 Chromium 逐页核对列表、点选、图表与缺槽。14:00 可比分母为零，比例为 `null`。首窗初次页面超时，整次原收据记 **FAIL**。07:49 UTC 对同一库存复核首窗 **PASS**，第二窗直接 **PASS**。08:44:36 UTC 清点该实例的容器、卷、网络、进程、监听和浏览器目录，残留均为零。后端取样发生在 `fe0752e0041330423e84874385bfeacaebc29255` 后工作树，前端 M01 实现可定位到 `6c48fa6183bf9799cad33e8bab977200bf8a6346`。该历史运行仅保留汇总，缺少两个时次的逐文件代码指纹。
 
+## 北京 C/S 两个自然时次
+
+2026 年 12 月 4 日的同一北京实例 `s07-b-3ae976dcc252` 由一个 Beat 经 Redis 投递四项计划任务。A03 以 `110000` 识别北京，A04 以北京市与源站码定位当期站址。四个窗口、四个 Run 均为 `scheduled/finished/responded`，各投递一次。下表列独立时次，时间列均为北京时间。
+
+| 源时次 | A03 抓取 / 城市键 | A04 抓取 / 站点键 | 当期站数 | C 有效 | S 有效 / 缺测 |
+|---|---|---|---:|---:|---:|
+| 20:00 | 20:44:02 / 7 | 20:46:01 / 161 | 23 | 7 | 154 / 7 |
+| 21:00 | 21:44:04 / 7 | 21:46:04 / 161 | 23 | 7 | 154 / 7 |
+
+- **库存对账 PASS。** 两窗累计 14 个城市键、322 个站点键。直接 SQL 从当前修订追到 336 条唯一贡献回执、批次、来源版本与调度窗口。归档的 UseGrant 行数为零。原始值、原始单位与采集元数据字段按本次资料范围留空。普通会话用 `quality=all` 对上全部 336 项、14 个站点缺测及其单位、时间与来源。`missing_na` 共 14 项。匿名请求返回 403。
+- **页面 PASS。** M02 核对城市七项、标为 C 的 AQI 历史和 24 槽，其中两个槽有读数。M02 的目录翻页覆盖 23 个站址。M03 核对代表站的七项 API 读数，页面列出六个污染物和两小时 PM₂.₅ 趋势。逐站认证接口另核全部 23 个站址的最近有效值和全质量历史。
+- **研究 API PASS。** 北京 C 的 PM₂.₅ 有两个逐时点，O/V 为 2/2。两站同产品 S 的四个点和两个逐时差值与 SQL 一致，双方 O/V 各为 2/2。独立应报名册未知，E、E-common、P 及全期排名均留空。
+- **失败与清理。** 两窗首次对账各留下 `FAIL / api_sql_readings`。停止 Beat 和 Worker 后，重新载入 `fa3a5c00` 的核验器，以同一库复核两个时次，额外请求数为零。监督服务于 21:46:49 完成清理，早于本次 23:30 的回收期限。容器、卷、网络、服务进程、锁助手及私有目录的残留均为零。标准卷所属容器仍为 `exited`。仓库仅保留汇总、时次与指纹。
+
+### 北京核验器与版本
+
+北京 A03、A04 的首窗分别在 12:44:02、12:46:01 UTC 取得响应，清单 7、161 项。首版核验器返回 `api_sql_readings`。独立隔离的混合质量样本重现了城市快照和站点详情两处口径差异。提交 `fa3a5c00` 按同刻有效、截至时刻最近有效及显式窗口全部质量分别比对。两套 F/I 的真实端点调用均为零。每套核到两窗城市 14 条、五站 70 条全质量历史，覆盖缺测、删失及单位。Chromium 检查七个城市指标位、24 个小时槽和代表站历史，其中一套另核两项污染物沿用首窗的有效读数和时间。
+
+启动时代码清单包含 208 个后端文件。其中 201 个与业务提交 `ae11bd76` 一致，199 个与核验提交 `fa3a5c00` 一致。独立复核确认采集调度、解析、入库、城市与站点读取及分析相关文件匹配。登记与治理的七处变化、稍后的目录材料入口及迁移 `0029` 分别用交付版本测试。前端启动清单 257 项和部署的 201 个静态文件均与 `7b86b724` 对应。
+
 ## 深圳 D 与 UCI H
 
 - **D · PASS**。以深圳市政府数据开放平台提供的地方日报样本重导独立 PG，两条深圳身份分别使用 CNEMC `440300` 和地方 `440300000000`。跨源错误城市请求返回 403。2026-11-29 至 12-02 四个地方报告日及 12-03 缺日，经原资料、SQL、认证 API、M02→M06 正式页面与返回导航核对。本次目录仅有一个正式 D 对象。CNEMC 城市由试验离线登记，从该城市页可进入独立查找，再选择 D 产品和城市。临时库已回收。[城市入口细节](shenzhen-d-city-entry.md)
 - **H · PASS**。UCI 501 的 CC BY 4.0 历史资料选取 Aotizhongxin、Changping 两站，各取 2013-03-01 和 2017-02-27 起的 48 小时、六污染物。实 Worker 导入与源 CSV、SQL 共核 1,152 个键及 1,152 条回执，12 组比较，CO 有效配对各 47、44。普通会话在正式页面核 48 个逐时差、两条站点覆盖及三页配对明细。两个账户验证私有资源归属、CSRF、导出与过期票。两项验收的临时库均已回收。源版本 `d1b9261c54132f04c374f762f1e5e512af19f95c95fd6bfa1e8ac7e927e3b0b8`，页面运行的后端源码快照 `61292860606d250741fb06a4d6582cc369aa43b3ea40aaec4e74591014d25a4a`，前端产物 `dc24b18845ba45f7709e71039055a604fe68f0be9505be234beb60989bae9164`。出处为 Chen, S. (2017), Beijing Multi-Site Air Quality, UCI, DOI `10.24432/C5RK5G`。平台选取站点及时段并转换 CO 单位。
+
+后端 `fa3a5c00`、前端 `7b86b724` 的正式包再次验证了两个入口。在空 PostgreSQL 16.16、仅回环网络的环境中，深圳 D 首次输入只有 12 月 1 日、2 日，四日断言 **FAIL**。这份输入按两日复验 **PASS**。换用与原四日收据摘要相同的文件，M02 → M06 的四个地方日、12 月 3 日空槽、同名异源城市选择及返回导航均 **PASS**。UCI H 由 Worker 一次投递导入，CSV 与库存对齐 1,152 个键。在 M04 选两站后，SQL、普通会话和 Chromium 核到 48 个 PM₂.₅ 逐时配对、两行覆盖、图和三页明细。两站在该窗口的 E/O/V 各为 48/48/48。四次运行的容器和暂存均已清理。双账户导出使用上一段所列的独立收据。
 
 ## 隔离恢复与回归
 
@@ -35,6 +57,8 @@
 - **`0029` 数据保护**。独立复核三种旧结构前向升级、F 备份及新库实际还原。另用同一采集 F 产品注入两条目录证据，对账还原的 JSON、治理回执、标识期及操作者。目录命令支持的 `test.s05.*` 自编 F 未列入整库归档范围，工具拒绝打包。旧版归档直还到新迁移图返回 `archive_migration_version_mismatch`。在匹配的 `0028` 新库实还原后，在同一目标迁到 `0029`，16 张业务表的完整行摘要与源库一致。两个账号新登录、收藏所有权和重复迁移通过。
 
 - **L3-0810-03 · PASS**。在新建 PG 以 F/I 分别验证城市代码期、迁址与站码复用。原观测保有历史站址归属，复用后采集归入新站址期。缺独立资料进入待核，可由原操作者查账。正式质量更正及别名、异人及失权访问和北京受限目录一并复核，12/12 通过。
+
+`fa3a5c00` 的百万行 F、五认证会话性能复测四项各返回 50 个正确响应，错误率均为零。明细首批、续页、30 天双对象比较、年度统计的热 P95 依次为 456、705、1031、1377 ms。对应预算依次为 1000、1000、2000、2000 ms。两仓 OpenAPI 的 51 条路径、68 个操作，以及共享契约和产品决策书逐字节一致。相对 `6b76c80f` 移除或改名的 141 个测试函数逐项复核了处置说明。 `fa3a5c00` 的隔离 PG 全仓为 745 PASS，0 FAIL，0 跳过。标准镜像 738 项通过，仅宿主可执行的七项卷测试已逐个匹配该次宿主 PASS。私有测试出口验了 TLS、固定目标、网关停机和关闭采集后的离线 Web。真实请求数为零，试验资源已回收，整组驱动退出码为 0。
 
 ## 原始收据指纹
 
@@ -84,3 +108,27 @@
 | 目录维护和查账 | `/tmp/aq0810-directory-review.esQrb3/review.xml` | `0f21107251961f686e85ecc8ad6fc021f4c68555c6488c642a43754d8b41e222` |
 | 受限北京目录 | `/tmp/aq0810-directory-review.esQrb3/restricted.xml` | `0159ec42aea0173b892337e5b4cc5706ab9468591ee30f473d11ea170abbb4ba` |
 | 站码复用后采写 | `/tmp/aq0810-directory-review.esQrb3/reuse.xml` | `147fbc7522a69831234acb0855c75cebb275033b8ea8ca873d59db585fa97c7c` |
+| 北京首窗原失败 | `r0810-release-5QUsXZSg/beijing-first-projection.json` | `52b60accb7e4c5be871cf4486b83ca29c038ddf0274c39c9a3b52c4303d9fe1f` |
+| 混合质量原反例 | `s07-evidence/s07-b-0f035f5b746a/result.json` | `431687a3f1f5e3cb1dfd25ad6d4fefc8898da74489b89cc5cc196b0534c5add4` |
+| 修正核验器与混合质量 | `s07-evidence/s07-b-ecf039a1e20e/result.json` | `8609a3a5beb26f764c3abfdb5571bb32f0328053d80598201c866199c96a9b1a` |
+| 站点较早有效值及正式浏览器 | `s07-evidence/s07-b-bfac1acafb19/result.json` | `30c1bf6f53eed12759f340041d4176ccc2068b12a4aec734c09f12e3c112d6ff` |
+| 北京实采启动双仓代码摘要 | `r0810-release-5QUsXZSg/city-live-code.json` | `0319610cc1c2c6f2b1d0b1dbe73806ead1d07a6522910b9d1c2953f5a20d8c04` |
+| 北京实例页面产物与前端提交 | `r0810-release-5QUsXZSg/frontend-live-build-match.json` | `146cb2ce402c2e93d3aaa1d988f6289f7f5919893ce62e2a96d22a965d6e7f00` |
+| ae11bd76 全仓、性能与静态 | `r0810-release-5QUsXZSg/backend-ae11bd7/result.json` | `fae724da4f3abc8f615bdb4e0c87a55d3bb699ba7094ca1bfae3dfaf44c9fc19` |
+| ae11bd76 全仓 745 项 | `s06-evidence/s06-40606e263dc7/pytest.json` | `8b6f3e12e651d31ce5dcf1d8bea3f11b6142fbac42c665354b14cf61cfedc8e9` |
+| 原 Compose 结束时源码漂移 | `s07-evidence/s07a-7d026a71584a/regression.json` | `5c5ebf07a879d261d791d99146a45f2bfa144ad6365de4e2c17371e20a9bee93` |
+| 核验器提交四类热查询 | `s07-evidence/s07-b-d6daf3de1be0/performance/result.json` | `525c9ee3a8ac9966d87b2ac47c9c9deec2ccb0fd6dfcc5cd44b801f8506d65c2` |
+| 核验器提交性能隔离与清理 | `s07-evidence/s07-b-d6daf3de1be0/V01/result.json` | `d9d7c23d315bc8175b47876036e0a52088f45a3162538283642e07a497a2a2c9` |
+| 核验器提交的双仓契约 | `r0810-release-5QUsXZSg/backend-fa3a5c0/shared-contracts.json` | `b7956e0c7cea51fbb0e20ddf3a5b36e82154436636330a98f9ca1a7bfd8ffec7` |
+| 核验器提交的测试逐名核对 | `r0810-release-5QUsXZSg/backend-fa3a5c0/retired-tests.json` | `30069edfb9bf2ce1a4a7d99e5d507c6e23a0d0f60e080838a150d1d5b6a6dc83` |
+| 最新深圳 D 两日输入触发四行断言 | `r0810-release-5QUsXZSg/backend-fa3a5c0/shenzhen-d-m02-m06.json` | `b441c00c335b67d92d622a007ed468fb34c8d2cce5e623ea20791de309252c32` |
+| 同一两日输入复验 | `r0810-release-5QUsXZSg/backend-fa3a5c0/shenzhen-d-m02-m06-two-days.json` | `b691c3276cbe634d705338bcef51ac1d64ede632b1e7966d93747fcefc6a004c` |
+| 完整四日报告、缺日与浏览器 | `r0810-release-5QUsXZSg/backend-fa3a5c0/shenzhen-d-m02-m06-four-days.json` | `7df26dc3b33cc1e2ae1f3e3a784a2ebb1e6b328954376e102b258af765370cc0` |
+| UCI H 两站比较、SQL 和正式页面 | `r0810-release-5QUsXZSg/backend-fa3a5c0/uci-h-station-comparison.json` | `81560ef631c945cc0b37b60022cf776be898c853294a9e33638e860e63410428` |
+| 核验器提交 PG 全仓 745 项 | `s06-evidence/s06-d982b93f90da/pytest.json` | `38b962de12973c535656dcb01953be6435a9255b247938ff04a1347adce2c646` |
+| 核验器提交 Compose 738 项与七项执行边界 | `s07-evidence/s07a-ab307fee84e2/regression.json` | `f023cf4a7334a63ec737c3b3f12849b7c6ea6460614ed29537dc4cdeb87e9f13` |
+| 同次标准镜像、源码与清理 | `s07-evidence/s07a-ab307fee84e2/environment.json` | `1c724c01b16b0b84c11c77cd4a6679f51b6fdbe1669ddcbc657331f8a5fec85a` |
+| 核验器提交全部检查与退出码 | `r0810-release-5QUsXZSg/backend-fa3a5c0/result.json` | `1b492e010c2b5a390da662d460d9da231676cd1c840e9c6e6579ed50cd0b6b87` |
+| 私有出口与离线切换 | `r0810-release-5QUsXZSg/backend-fa3a5c0/egress.log` | `1569926832ec0387ba23acd12e50e8b2555cb2f4158916ecad01858ada1c3b39` |
+| 北京两次自然发布、SQL、认证 API、正式页面 | `s07-evidence/s07-b-3ae976dcc252/result.json` | `111491f95194adce0b1832afa583cf0968d0c9aadc69373e25f1575e286611f0` |
+| 同一北京实例监督清理 | `s07-evidence/s07-b-3ae976dcc252/supervised-cleanup.json` | `57593b77e33e05410231edfb402a29a088831e012da2d14228cafa7b2e17d68f` |

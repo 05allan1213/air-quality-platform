@@ -1,5 +1,30 @@
 # 08.10 验证
 
+## 当前交付版本
+
+**真实北京 C/S 两窗 PASS。** 12 月 4 日北京时间 20:00、21:00 均由自然排期取得，每窗 A03 一次、A04 一次。两个初版库存核验都返回 `api_sql_readings`。停采后，`fa3a5c00` 对原库核到 14 个城市键、23 站 322 个站点键，累计 336 条唯一贡献回执。M02 七项与 C 历史、M03 代表站及全部站址的认证查询、双站分析通过。监督清理于 13:46:49 UTC 完成，全部专用资源回收。标准卷所属容器离线。[业务汇总、质量与版本](evidence/business-receipts.md#北京-cs-两个自然时次) · [原收据](../../../tmp/s07-evidence/s07-b-3ae976dcc252/result.json) · [清理](../../../tmp/s07-evidence/s07-b-3ae976dcc252/supervised-cleanup.json)
+
+- 后端核验器提交 `fa3a5c00e337f285d7cbe83be8106beb859918a2` 在实际 PostgreSQL 16.16 通过全仓 745/745 项，失败、跳过均为零。五认证会话、百万行自编观测的四形状各 50/50 正确，热 P95 为 456、705、1031、1377 ms。静态、标准 Compose、私有出口及离线切换均已通过，整组退出码 0。[同一提交的完整结果](../../../tmp/r0810-release-5QUsXZSg/backend-fa3a5c0/result.json) · [整仓逐项](../../../tmp/s06-evidence/s06-d982b93f90da/pytest.json) · [本版性能](../../../tmp/s07-evidence/s07-b-d6daf3de1be0/performance/result.json) · [静态](../../../tmp/s07-evidence/s07-static-3b5e9fe249af/regression.json)
+- 前端 `7b86b724` 从 Git 提交解包后通过 96 项单测、类型检查、lint、F 和 real 构建、15 项定向 Chromium。正式实采实例所用的 201 个静态文件逐个与该提交的 real 构建一致，产物摘要 `634a9d92b80111a059624316b0d187e0043e4c781c24f80e63fd680207f201b2`。[提交回归](../../../tmp/r0810-release-5QUsXZSg/frontend-7b86b72/result.json) · [产物比对](../../../tmp/r0810-release-5QUsXZSg/frontend-live-build-match.json)
+- 后端业务提交 `ae11bd76`。百万观测 F、5 个认证会话，明细、续页、30 天比较和统计四项热 P95 为 465、713、762、1391 ms，各 50/50 正确，均在 1000、1000、2000、2000 ms 预算内。对比起点 `6b76c80f`，141 个移除或更名的测试函数逐名能定位处置说明。[性能](../../../tmp/s07-evidence/s07-b-63e0ea73a282/performance/result.json) · [版本和清理](../../../tmp/s07-evidence/s07-b-63e0ea73a282/V01/result.json) · [测试处置索引](evidence/legacy-control-tests.md)
+
+- 后端 `ae11bd76` 的独立 PostgreSQL 全仓 745/745 通过，失败及跳过均为零。静态验证通过。同期 Compose 的 738 项通过、7 项需宿主执行。运行结束时核验脚本已修改，整次 Compose 返回 `a_regression_source_drift`，计 **FAIL**。固定在 `fa3a5c00` 后复测 **PASS**。标准镜像内 738 项通过，7 项卷测试须宿主 socket 隔离。两套的 745 个测试 ID 完全相同，七项均已由该提交的宿主全仓实跑通过。Compose 容器、网络与卷均已回收。[全仓与静态](../../../tmp/r0810-release-5QUsXZSg/backend-ae11bd7/result.json) · [Compose 原收据](../../../tmp/s07-evidence/s07a-7d026a71584a/regression.json)
+- 北京 20:00 首窗两次自然出站均成功。首版 SQL 对账计 **FAIL**。用混合质量 F/I 在隔离库重现，城市指定时次的七个指标位仅返回有效读数，站点详情按序列选截至时刻的最近有效值。修正核验器后，两套 PG、Session、Chromium 复验均 **PASS**。每套核对两窗累计城市 14 条、五站 70 条全质量历史，覆盖缺测、删失方向与界限、较早时刻的有效值。真实窗口的原库存复验见本节首段。[首窗原失败](../../../tmp/r0810-release-5QUsXZSg/beijing-first-projection.json) · [混合质量原反例](../../../tmp/s07-evidence/s07-b-0f035f5b746a/result.json) · [首次复验](../../../tmp/s07-evidence/s07-b-ecf039a1e20e/result.json) · [代表站浏览器复验](../../../tmp/s07-evidence/s07-b-bfac1acafb19/result.json)
+
+- **深圳 D、UCI H 的当前双仓页面复验。** 后端 `fa3a5c00` 和前端 `7b86b724` 的 real 构建在隔离 PG 重跑。深圳首次输入仅有两日，四行断言 **FAIL**。按实际两日核对通过，随后用已知指纹的完整输入核到四日和缺日。UCI H 的 1,152 个键、48 个 PM₂.₅ 配对、图表与三页明细核对 **PASS**。四次运行均已清理。见[随仓汇总及四份原始指纹](evidence/business-receipts.md#深圳-d-与-uci-h)。
+
+交付文档提交的本机复测结果写到 `tmp/r0810-release-5QUsXZSg/delivery-head/result.json`。其中 `head`、`tree` 对应实际运行的 Git 提交和树，`checks` 给出每项退出码、运行号及原始日志摘要。业务冻结版 `fa3a5c00` 的具体计数和时延单独保留在本节及[随仓汇总](evidence/business-receipts.md)。
+
+在仓库根目录可用以下命令复验后端。第一条在专用 PostgreSQL 中运行现行 `tests`。将收据中的运行号交给 `--reconcile` 可逐项核对覆盖。性能命令使用独立 PostgreSQL、百万行自编数据和五个认证会话。
+
+```sh
+.venv/bin/python -B scripts/verify_s06.py pytest
+.venv/bin/python -B scripts/verify_s07_regression.py --reconcile "$S06_RUN_ID"
+.venv/bin/python -B scripts/verify_s07_host.py performance
+```
+
+## 此前版本与修复过程
+
 **候选前端浏览器复验（12 月 4 日）**。四套 15 个用例包括全国、城市 C/T 与 D 入口、来源说明和站点页。首次 9 PASS / 6 FAIL。六个 F 站点用例均停在会话检查，Playwright 的预览指向工作区旧 `dist`，本轮 F 和 real 构建分别写在独立目录。指定 `PLAYWRIGHT_F_DEV=1` 后同组 15/15 通过。正式静态包随前端提交复验。[首次运行](../../../tmp/r0810-release-5QUsXZSg/ui-final/browser.log) · [F dev 复验](../../../tmp/r0810-release-5QUsXZSg/ui-final/browser-f-dev.log)
 
 
@@ -47,7 +72,7 @@
 | `test_old_stage_registration_cannot_read_stream_after_disposition_and_regrant` | 仍需验证登记后跨越留存边界，输入流不能被读取。将同步点由已废止的处置排期移至暂存记录提交。 |
 | `s07_startup_checks` 中 `s02_dispose_due_failure` | 启动器已移除该命令。改为验证启动后到期旧任务保持待处理，保留对 `s03_reconcile_due` 失败和队列配置错误的真实注入。 |
 
-## 真实端点与外部适用范围（2026-12-04）
+## 真实端点与外部适用范围（2026-12-04，自然调度前的结构核对）
 
 中国环境监测总站[法律声明](https://www.cnemc.cn/flsm/)第二项涉及个人使用、数据库和第三方内容，第三项约束镜像，第五项要求保持服务正常。官方[发布说明](https://air.cnemc.cn:18007/About/Index)给出小时发布节律与标准。已核资料尚未明确全国小时整包持续获取、跨时留存和校内展示的适用范围。可向总站公开的 `webmaster@cnemc.cn` 核实这三个具体用途。
 

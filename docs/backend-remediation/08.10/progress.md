@@ -1,19 +1,31 @@
 # 08.10 进度
 
 Plan: ./MASTER_TRACKER.md
-Status: in_progress
+Status: complete
 Last checkpoint: 2026-12-04
 
 恢复时先读本文件，再完整读取上述总表。随后核对工作区、基线与证据。每个有效检查点同步总表、Current 和验证结论。
 
 ## Current
 
-- Current plan item: 5、6、7。
-- Current state: 后端父提交 `22e98ad4`、前端已冻结 `7b86b724`。L3-0810-01 至 05 已通过独立复核。03 的城市代码期、站址和查账在独立 PG 的 12 项复验通过。06 的 28 份历史收据已复核，最新实采与提交待签收。
-- Next action: 跟踪唯一北京实采实例 `s07-b-3ae976dcc252`。12:12 UTC 单 Beat 已就绪，尚无计划请求。北京时间 20:00、21:00 两个源时次分别于 12:44/12:46、13:44/13:46 UTC 采集 C/S。并行完成目录治理的实库升级及独立复核，冻结两仓后重跑整仓、前端及性能。
-- Blockers: 持续机器归档与答辩展示需分别核对实际适用范围。本人有限取样依据已核。标准卷离线保全。
+- Current plan item: 1–7 与 Overall Acceptance 均已勾选。
+- Current state: V4.0 本机研究验收和 09 移交已通过。独立终审六项发现全部关闭。后端业务 `ae11bd76`、核验器 `fa3a5c00`、前端 `7b86b724`。最终文档提交的实际 SHA、树及复测记录见下方 Git 检查点。
+- Next action: 无
+- Blockers: 无
 
 ## Verification
+
+- 北京取样、原库存与清理
+  - Result: PASS
+  - Evidence: ./evidence/business-receipts.md
+  - Code state: 实采用启动工作树，业务路径与 `fa3a5c00` 的对应见收据。库存复验载入 `fa3a5c00`，正式页面产物与 `7b86b724` 一致。四个自然 Run、336 条贡献回执、23 个站址、14 个缺测和两个同城实际配对均已核。21:46:49 北京时间确认资源回收，标准卷离线。
+
+- 实际双仓版本重跑深圳 D、UCI H 的正式页面。D 先保留两日文件引发的四行断言失败，再分别核两个文件的实际 2 日、4 日及缺日。H 的 1,152 个入库键与 48 个配对可从 SQL 复算。四次环境均回收，摘要已随仓。[业务收据](evidence/business-receipts.md#深圳-d-与-uci-h)
+
+- 北京取样启动与交付版本经独立审查者核对。启动清单共 208 个后端文件，`ae11bd76` 匹配 201 个，`fa3a5c00` 匹配 199 个。采集、解析、入库、城市／站点读取和研究查询相关文件匹配。七处登记与治理差异以及稍后新增的 `0029` 按本版独立验证。前端 257 个清单文件及 201 个静态文件全部匹配。
+- `fa3a5c00e337f285d7cbe83be8106beb859918a2`，父提交 `ae11bd76`，树 `d6bc5a36`。只改两个对账脚本，暂存与实际提交补丁一致。修正后的混合质量 F/I 有两项独立实库和浏览器收据，真实出站 0。[业务收据](evidence/business-receipts.md)
+
+- 后端本地业务提交 `ae11bd7634e1cf39a4a59aea845b196b7c354a46`，父提交 `22e98ad4`、树 `85b53a33`。50 个路径、暂存及实际补丁、提交后状态已核。含 `0029` 的候选 PG 全仓 `s06-9e307d9d4c66` 744/744 通过。之后的空 L 独立 C/S 首次配置修复通过 21 项，静态 `s07-static-fea48e503068` 通过。未推送。
 
 - 前端本地提交 `7b86b724ba05cf77bb42ed7efae03366c51a30bd`，父提交 `52a294ca`，树 `dab30abe`。13 个路径、暂存及实际补丁一致，提交后干净。直接解包该提交，单测 96/96、类型、lint、F/real 构建及静态 F 加 real 模式的 15/15 浏览器用例通过。后端候选 `s06-0029908b2132` 原治理回读全仓 740/740。默认安装的空 L 目录曾阻止独立 C/S 首次登记，定向 PG 修复后 21/21。见[业务收据](evidence/business-receipts.md)。
 
@@ -45,6 +57,16 @@ Last checkpoint: 2026-12-04
 
 ## Reviews
 
+- Level: L3
+  - Independence: separate-session; 独立原生审查会话 `/root/final_0810_review`，与主实施会话分离。
+  - Scope / baseline: 08.10 完整计划、双仓实现与实证。初审后端 `22e98ad4`、前端 `52a294ca`。
+  - Coverage: full
+  - Report: ./evidence/final-review.md
+  - Conclusion: FAIL，初审发现六项。
+  - Findings: L3-0810-01 open, L3-0810-02 open, L3-0810-03 open, L3-0810-04 open, L3-0810-05 open, L3-0810-06 open.
+  - Follow-up verification: 初审后的逐项处置与实库、页面及来源证据见同一份报告。
+  - Uncovered: 初审时的真实北京连续时次和后续交付版本单独复验。
+
 - L3 `/root/final_0810_review`，Coverage: targeted L3-0810-03。后端 `22e98ad4` 后的治理实现与前端 `7b86b724`。独立定向 12/12 核了代码期切分、缺证、历史保护、原请求回读、权限撤销、正式质量更正和别名，并核对注入 A07 复用后的新旧归属。03 已 resolved。未使用真实迁址材料。[业务收据](evidence/business-receipts.md)
 
 - L2 `/root/a01_boundary_l2`，Coverage: targeted `0029` 三路升级、F 新库还原、两份注入目录证据与治理回执。原有 51 个关联、七组观测血缘与迁移水位保全。旧归档直接跨版本还原会拒绝，匹配旧版恢复后再升级的实库路径已通过。16 张表逐行摘要一致，保有两个账号的收藏归属。收据见[业务收据](evidence/business-receipts.md)。
@@ -74,3 +96,17 @@ Last checkpoint: 2026-12-04
 - L2 备份退役初审 FAIL。RET-L2-01~04 涉及账号管理、归档范围、原盘点版本的迁移验证、文件清单及恢复登录。待修复后逐项独立复核。[初审报告](evidence/retirement-l2.md)
 
 - L2 `/root/retirement_followup`，Coverage: targeted RET-L2-01、RET-L2-02、RET-L2-03、RET-L2-04。四项均 resolved，独立复跑原卷盘点结构和另外两条升级路径，核验备份范围、摘要、恢复登录及收藏所有权。[复核报告](evidence/retirement-l2-followup.md)
+
+- Level: L3
+  - Independence: separate-session; 独立原生审查会话 `/root/final_0810_review` 延续完整初审与各项定向复核。
+  - Scope / baseline: 完整 08.10 验收。在 `22e98ad4` / `52a294ca` 初审及各项修复基础上，签收后端 `fa3a5c00`、前端 `7b86b724`、北京正式双窗及本次交付文稿。
+  - Coverage: full
+  - Report: ./evidence/final-review.md
+  - Conclusion: PASS，六项发现均已独立复核关闭。
+  - Findings: L3-0810-01 resolved, L3-0810-02 resolved, L3-0810-03 resolved, L3-0810-04 resolved, L3-0810-05 resolved, L3-0810-06 resolved. No unresolved findings.
+  - Follow-up verification: 站码时态、全国同批、治理查账、深圳入口、D/H/F 备份分别实测。北京四次投递、336 条贡献回执、原库浏览器复验与两份清理／采集摘要均已核，双仓契约、本版全仓、性能、标准 Compose 及私有出口通过。
+  - Uncovered: 正式 T、A07 全国站点入库、A02/A06 业务导入、A10 补采、真实迁址材料、标准卷升级和 09 完整联调分别按移交所列范围处理。
+
+## Git 检查点
+
+双仓均使用原 `main`。后端起点 `6b76c80f`、前端起点 `93b4116`。前端交付 `7b86b724ba05cf77bb42ed7efae03366c51a30bd`，后端最终业务与对账改动分别为 `ae11bd7634e1cf39a4a59aea845b196b7c354a46`、`fa3a5c00e337f285d7cbe83be8106beb859918a2`。收尾提交只含本阶段记录和原 08 的三条状态说明。实际父提交、提交 SHA、树及补丁一致性记录在本机 `tmp/r0810-release-5QUsXZSg/delivery-docs.commit.json`，对该提交重新运行的验收记录在 `tmp/r0810-release-5QUsXZSg/delivery-head/result.json`。两仓均未推送。
