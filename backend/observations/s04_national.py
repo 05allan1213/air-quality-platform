@@ -1,5 +1,6 @@
 """Nationwide L snapshots with authorization before anchoring or aggregation."""
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
@@ -60,6 +61,7 @@ class Selection:
     rank_preview: str = "aqi_desc"
     focus_city: int | None = None
     map_limit: int | None = None
+    map_points: bool = False
 
     def conditions(self):
         conditions = {
@@ -78,11 +80,13 @@ class Selection:
             conditions["home"] = 1
         if self.grade is not None:
             conditions["grade"] = self.grade
+        if self.map_points:
+            conditions.update(map_version="points-v1", map_limit=self.map_limit)
         return conditions
 
 
 def _selection(query):
-    home_keys = {"rank_preview", "focus_city", "map_limit"}
+    home_keys = {"rank_preview", "focus_city", "map_limit", "map_version"}
     values = params(
         query,
         {
@@ -126,6 +130,7 @@ def _selection(query):
         or rank_preview not in ("aqi_desc", "aqi_asc")
         or "rank_preview" in values
         and standard not in KNOWN
+        or ("map_version" in values and (values["map_version"] != "points-v1" or map_limit is None))
         or map_limit is not None
         and map_limit not in range(1, 401)
         or window not in HOURLY_WINDOWS
@@ -165,6 +170,7 @@ def _selection(query):
             rank_preview,
             focus_city,
             map_limit,
+            "map_version" in values,
         ),
         values.get("cursor"),
     )
@@ -248,6 +254,12 @@ def fixture_hourly_shares(user_id, product_id, start, end, *, standard, window=H
     product = ctx.products[product_id]
     if product.shape != "L" or product.family != "F":
         raise Denied()
+    points = _hourly_shares(ctx, product, start, end, standard, window, publish=False)
+    ctx.finish()
+    return [{key: p[key] for key in ("at", "good", "comparable", "ratio")} for p in points]
+
+
+def _hourly_shares(ctx, product, start, end, standard, window, *, publish):
     if start.utcoffset() is None or end.utcoffset() is None:
         raise Denied("invalid_request")
     start, end = start.astimezone(UTC), end.astimezone(UTC)
@@ -259,7 +271,9 @@ def fixture_hourly_shares(user_id, product_id, start, end, *, standard, window=H
         or not all(_on_source_hour(product, t) for t in (start, end))
     ):
         raise Denied("invalid_request")
-    scope = ctx.scope(product, AQI, window=window, start=start, end=end, summary=True)
+    summary_use = "national_hourly_share" if publish else True
+    bounds = {"window": window, "start": start, "end": end, "summary": summary_use}
+    scope = ctx.scope(product, AQI, **bounds)
     rows = _rankable(_hour_series(scope, window, standard))
     counts = {}
     for row in _grade_counts(rows, "key__observed_at_utc"):
@@ -269,12 +283,36 @@ def fixture_hourly_shares(user_id, product_id, start, end, *, standard, window=H
             good + (n if row["provenance__grade"] in (1, 2) else 0),
             total + n,
         )
+    # An existing but unclassifiable slot differs from an hour without a record
+    # in the requested series. Only inspect the authorized observation relation.
+    reported = defaultdict(set)
+    if publish:
+        # In a positive-denominator slot only comparable cities contribute to
+        # the release. Otherwise the existence of an authorized record explains
+        # no_comparable. Do not expose a missing city's credit in an ok slot.
+        fields = ("key__observed_at_utc", "key__city_id", "key__object_code")
+        unclassified = (
+            scope.revisions("all")
+            .filter(
+                key__report_kind="hourly",
+                key__window_definition=window,
+                key__standard_series=standard,
+            )
+            .exclude(key__observed_at_utc__in=counts)
+        )
+        contributors = (
+            rows.order_by().values_list(*fields).union(unclassified.order_by().values_list(*fields))
+        )
+        for at, city, code in contributors:
+            reported[at].add((city, code))
+        catalog = ctx.scope(product, AQI, fields=CATALOG, **bounds)
     result = []
     zone = ZoneInfo(product.source_timezone)
     for i in range((end - start) // HOUR):
         at = start + i * HOUR
-        permitted = any(s.start <= at < s.end for s in scope.segments) or _empty_domain_permitted(
-            ctx, product, start=at, end=at + TICK, summary=True
+        segments = [s for s in scope.segments if s.start <= at < s.end]
+        permitted = bool(segments) or _empty_domain_permitted(
+            ctx, product, start=at, end=at + TICK, summary=summary_use
         )
         good, total = counts.get(at, (0, 0)) if permitted else (None, None)
         result.append(
@@ -285,7 +323,38 @@ def fixture_hourly_shares(user_id, product_id, start, end, *, standard, window=H
                 "ratio": good / total if total else None,
             }
         )
-    ctx.finish()
+        if publish:
+            covered = {"covered_city_count": total, "expected": None, "completeness": "unknown"}
+            credits = set()
+            if permitted:
+                roster_credits = _roster(
+                    ctx,
+                    product,
+                    at,
+                    catalog,
+                    covered,
+                    rows.filter(key__observed_at_utc=at),
+                    window=window,
+                    summary_use=summary_use,
+                )
+                credits.update(roster_credits or ())
+                credits.update(
+                    _credits(ctx, product, segments, reported.get(at, ()), (), summary_use)
+                )
+            result[-1].update(
+                rights_attributions=sorted(credits),
+                state=(
+                    "restricted"
+                    if not permitted
+                    else "ok"
+                    if total
+                    else "no_comparable"
+                    if at in reported
+                    else "no_data"
+                ),
+                expected=covered["expected"],
+                coverage=covered["completeness"],
+            )
     return result
 
 
@@ -383,13 +452,23 @@ def _page(visible, rankable, selection, after):
     return current, {rid: pos for rid, _, _, pos in ranked}, len(cities) > selection.size
 
 
-def _roster(ctx, product, selection, anchor, catalog, summary, visible):
+def _credits(ctx, product, segments, members, fields, summary_use):
+    for seg in segments:
+        if (seg.entity_id, seg.code) in members:
+            scope = Scope(seg.geography, seg.code, seg.indicator, seg.day_start, seg.day_end)
+            basis = ctx.basis(product, scope, fields, summary=summary_use)
+            yield from basis.attributions
+
+
+def _roster(
+    ctx, product, anchor, catalog, summary, visible, *, window, selection=None, summary_use=True
+):
     """Use an independently recorded exact L roster only when its inputs can be disclosed."""
     if (
         anchor is None
         or summary["covered_city_count"] is None
-        or selection.window != HOURLY
-        or selection.grade is not None
+        or window != HOURLY
+        or (selection is not None and selection.grade is not None)
     ):
         return
     windows = list(
@@ -411,12 +490,12 @@ def _roster(ctx, product, selection, anchor, catalog, summary, visible):
         AQI,
         start=anchor,
         end=anchor + TICK,
-        window=selection.window,
+        window=window,
         fields=("collection_ledger",),
-        summary=True,
+        summary=summary_use,
     )
     permitted = {(s.entity_id, s.code) for s in allowed.segments} & {
-        (s.entity_id, s.code) for s in catalog.segments
+        (s.entity_id, s.code) for s in catalog.segments if s.start <= anchor < s.end
     }
     # WorkWindow.expected is a frozen mapping keyed by entity/observed_at/indicator.
     members = set()
@@ -434,18 +513,20 @@ def _roster(ctx, product, selection, anchor, catalog, summary, visible):
                 return
         except Denied:
             return
-        members.add(int(city))
+        members.add((int(city), code))
     if not members:
         return
-    directory = City.objects.filter(pk__in=members, source_id=product.source_id)
-    if selection.name:
+    directory = City.objects.filter(
+        pk__in={city for city, code in members}, source_id=product.source_id
+    )
+    if selection and selection.name:
         if selection.home:
             from .city_search_alias import match_city_names
 
             directory = match_city_names(directory, product, selection.name, catalog)
         else:
             directory = directory.filter(name__icontains=selection.name)
-    if selection.geography:
+    if selection and selection.geography:
         directory = directory.filter(geography=selection.geography)
     roster = directory.values("pk")
     if visible.exclude(key__city_id__in=roster).exists():
@@ -454,6 +535,18 @@ def _roster(ctx, product, selection, anchor, catalog, summary, visible):
     summary["completeness"] = (
         "complete" if summary["expected"] == summary["covered_city_count"] else "partial"
     )
+    if summary_use == "national_hourly_share":
+        return {
+            *_credits(ctx, product, allowed.segments, members, ("collection_ledger",), summary_use),
+            *_credits(
+                ctx,
+                product,
+                (s for s in catalog.segments if s.start <= anchor < s.end),
+                members,
+                CATALOG,
+                summary_use,
+            ),
+        }
 
 
 def _project_page(
@@ -659,12 +752,35 @@ def _read_national(user_id, query, session_binding=None):
             rankable = rankable.filter(provenance__grade=selection.grade)
             visible = eligible = rankable
         summary = _summary(visible, eligible, rankable, selection)
-        _roster(ctx, product, selection, anchor, catalog, summary, visible)
+        _roster(
+            ctx,
+            product,
+            anchor,
+            catalog,
+            summary,
+            visible,
+            window=selection.window,
+            selection=selection,
+        )
     projection_digest = None
+    map_projection = None
     if selection.home:
         projection_digest = _home_digest(
             ctx, product, anchor, selection, visible, catalog_rows, rankable, summary
         )
+        if selection.map_points:
+            from .national_places import map_points
+
+            map_projection = map_points(
+                ctx,
+                product,
+                anchor,
+                selection,
+                visible if selection.order == "city" else rankable,
+                catalog_rows,
+            )
+            projection_digest = fingerprint([product.pk, anchor, projection_digest, map_projection])
+            map_projection["snapshot_version"] = projection_digest
         if after and after.get("projection_digest") != projection_digest:
             raise Denied("page_changed")
     cities, ranks, more = _page(visible, rankable, selection, after)
@@ -682,7 +798,6 @@ def _read_national(user_id, query, session_binding=None):
 
     ranking = None
     focused = None
-    map_projection = None
     if selection.home:
         ranking = (
             _rank_preview(ctx, product, catalog_rows, rankable, selection)
@@ -712,8 +827,8 @@ def _read_national(user_id, query, session_binding=None):
                     focus_ranks,
                 )
                 focused = focused_rows[0] if focused_rows else None
-        if selection.map_limit is not None:
-            # The repository has no verified, distributable national geometry yet.
+        if selection.map_limit is not None and not selection.map_points:
+            # Frozen clients only implement the unavailable shape.
             map_projection = {"state": "unavailable", "items": [], "has_more": False}
     ctx.finish()
     result = {
@@ -743,15 +858,18 @@ def read_national(user_id, query, request=None):
             result, _ = _read_national(user_id, query)
             return result
 
-    session_binding = None
+    binding = cursor_session_binding(request) if request is not None else None
+    return _snapshot_read(user_id, request, lambda: _read_national(user_id, query, binding))
+
+
+def _snapshot_read(user_id, request, project):
     if request is not None:
         with transaction.atomic():
             SessionCheck(request)
-        session_binding = cursor_session_binding(request)
     with transaction.atomic():
         with connection.cursor() as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        result, snapshot = _read_national(user_id, query, session_binding)
+        result, snapshot = project()
     # This new READ COMMITTED transaction sees rights and Session changes that
     # happened while the response projection was being assembled.
     with transaction.atomic():
@@ -760,6 +878,57 @@ def read_national(user_id, query, request=None):
         if any(current._decide(key, now) != basis for key, basis in snapshot._checks.items()):
             raise Denied()
     return result
+
+
+def _read_hourly(user_id, query):
+    values = params(
+        query, {"product", "scope", "start", "end", "standard_series", "window_definition"}
+    )
+    if not {"start", "end", "standard_series"} <= values.keys():
+        raise Denied("invalid_request")
+    product, selected, _ = _selection(
+        {k: v for k, v in values.items() if k not in ("start", "end")}
+    )
+    ctx = ReadContext(user_id, [product.pk], selected.synthetic)
+    product = ctx.products[product.pk]
+    start, end = instant(values["start"]), instant(values["end"])
+    pts = _hourly_shares(ctx, product, start, end, selected.standard, selected.window, publish=True)
+    if all(point["state"] == "restricted" for point in pts):
+        raise Denied()
+    ctx.finish()
+    return {
+        "product": product.pk,
+        "source": product.source.namespace,
+        "synthetic": product.synthetic,
+        "method": "platform_authorized_comparable_cities",
+        "timezone": product.source_timezone,
+        "attribution": product.attribution,
+        "start": start,
+        "end": end,
+        "standard_series": selected.standard,
+        "window_definition": selected.window,
+        "points": pts,
+    }, ctx
+
+
+@never_cache
+@api_view(["GET"])
+def national_hourly(request):
+    try:
+        return Response(
+            _snapshot_read(
+                request.user.pk,
+                request,
+                lambda: _read_hourly(request.user.pk, request.query_params),
+            )
+        )
+    except Denied as exc:
+        return Response(
+            {"code": exc.code},
+            status=403
+            if exc.code in ("not_authenticated", "use_denied", "permission_denied")
+            else 400,
+        )
 
 
 @never_cache
@@ -777,4 +946,7 @@ def national_overview(request):
         return Response({"code": exc.code}, status=status)
 
 
-urlpatterns = [path("overview/national/", national_overview)]
+urlpatterns = [
+    path("overview/national/", national_overview),
+    path("overview/national/hourly/", national_hourly),
+]

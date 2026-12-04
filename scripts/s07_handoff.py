@@ -48,6 +48,9 @@ SOURCE_FILES = {
     "backend/accounts/templates/admin/city_search_alias.html",
     "backend/accounts/templates/admin/city_search_alias_directory.html",
     "backend/accounts/templates/admin/restricted_index.html",
+    "backend/observations/data/city_places_ne_5_1_2.csv",
+    "backend/observations/data/national_relief.json",
+    "backend/observations/data/national_relief.webp",
     "backend/samples/data/co-hour-v1.json",
 }
 PUBLIC_DOCUMENTS = {

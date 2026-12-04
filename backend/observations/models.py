@@ -191,6 +191,8 @@ class Identifier(Period):
 
 
 class CityIdentifier(Identifier):
+    # A reviewed representative city point, valid for this source-code epoch only.
+    map_place_id = text(16, blank=True)
     city = models.ForeignKey(City, on_delete=models.PROTECT)
 
     class Meta(Identifier.Meta):

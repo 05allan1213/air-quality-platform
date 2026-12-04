@@ -9,6 +9,7 @@ from s07_contract import (
     METHODS,
     NATIVE,
     PREFIX,
+    RELIEF_ASSET,
     dereference,
     routes,
     schema_errors,
@@ -67,12 +68,12 @@ def test_resolver_operation_diff_and_converter_contract():
     for path, converters, methods, view in resolved:
         if not path.startswith(PREFIX):
             continue
-        assert path.endswith("/") and view
+        assert (path.endswith("/") or path == RELIEF_ASSET) and view
         for method in methods:
             operation = declared[path, method]
             assert operation["description"]
             assert operation["responses"].get("405")
-            assert operation["security"] or path == PREFIX + "auth/csrf/"
+            assert operation["security"] or path in (PREFIX + "auth/csrf/", RELIEF_ASSET)
             parameters = [dereference(p) for p in operation.get("parameters", [])]
             assert len({(p["in"], p["name"]) for p in parameters}) == len(parameters)
             placeholders = {param["name"]: param for param in parameters if param["in"] == "path"}

@@ -16,7 +16,7 @@ from django.db.models import F
 from observations.policy import revoke_grant
 from s05_http import loopback
 from s05_support import DISPLAY, START, authorize, candidate, city, grant, ingest, product, site
-from s07_contract import PREFIX, Witness, check_response, specification
+from s07_contract import PREFIX, RELIEF_ASSET, Witness, check_response, specification
 from test_s07_contract import exact_shape
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -420,6 +420,10 @@ def test_actual_cookie_errors_and_framework_boundaries(django_user_model, http_w
         cache.delete("s01:register:127.0.0.1")
         cache.delete("s01:login:127.0.0.1")
         for path, methods in specification()["paths"].items():
+            if path == RELIEF_ASSET:
+                check_response(anonymous.get(path), path, 200)
+                check_response(anonymous.post(path), path, 405, method="get")
+                continue
             if path in {login, register, csrf_path, PREFIX + "auth/logout/"}:
                 continue
             query_path = path

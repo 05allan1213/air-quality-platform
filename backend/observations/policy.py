@@ -8,6 +8,7 @@ from django.db import connection, transaction
 from django.db.models import DateTimeField, Func
 
 from .models import Change, Product, Source, UseGrant
+from .shenzhen_daily import SOURCE as SHENZHEN_D_SOURCE
 
 OPERATIONS = {
     "acquire_file": "platform",
@@ -35,6 +36,7 @@ RAW = REQUIRED | {"raw_field"}
 EXPLICIT_FIELDS = frozenset(
     {
         "overview_summary",
+        "national_hourly_share",
         "research_coverage",
         "research_summary",
         "export_manifest",
@@ -127,9 +129,11 @@ def locked_product(product_id):
 
 
 def locked_catalog_product(product_id):
-    """Serialize directory retention and amendments with all jobs of a CNEMC source."""
+    """Serialize directory retention and amendments for sources with managed directories."""
     source_id = (
-        Product.objects.filter(pk=product_id, source__namespace__in=("cnemc", "cnemc.fixture"))
+        Product.objects.filter(
+            pk=product_id, source__namespace__in=("cnemc", "cnemc.fixture", SHENZHEN_D_SOURCE)
+        )
         .values_list("source_id", flat=True)
         .first()
     )

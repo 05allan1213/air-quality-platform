@@ -10,6 +10,7 @@ from django.urls import include, path
 from django.views.decorators.http import require_GET
 from observations import views as observation_views
 from observations.detail import read_detail
+from observations.national_places import RELIEF_ROUTE, national_map_relief
 from observations.s04_http import read_view
 from samples import views as sample_views
 
@@ -45,6 +46,9 @@ urlpatterns = [
     path("api/v1/", include("observations.backup_urls")),
     path("api/v1/", include("observations.discovery")),
     path("api/v1/", include("observations.s04_national")),
+    path(
+        "api/v1/national/map-assets/ne-relief-2.0.0-v1.webp", national_map_relief, name=RELIEF_ROUTE
+    ),
     path("api/v1/", include("observations.s04_city")),
     path("api/v1/", include("observations.s04_station")),
     path("api/v1/", include("observations.research_api")),

@@ -6,7 +6,7 @@ Its existence is independent of whether a value was ever published in that inter
 
 import json
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -15,8 +15,9 @@ from django.db.models.expressions import RawSQL
 
 from .models import CityIdentifier, Product, SiteEpoch, StationIdentifier, UseGrant
 from .normalization import WINDOWS
-from .policy import REQUIRED, Denied, Scope, actor, applicable, clock
+from .policy import REQUIRED, Basis, Denied, Scope, actor, applicable, clock
 from .revisions import tables
+from .shenzhen_daily import SOURCE as SHENZHEN_D_SOURCE
 
 TICK = timedelta(microseconds=1)
 
@@ -36,14 +37,32 @@ def read_basis(
     if any(g.product_id != product.pk for g in grants):
         raise ValueError("grant bucket does not belong to the selected product")
     wanted = set(fields) or REQUIRED
+    if product.shape == "D" and product.source.namespace == SHENZHEN_D_SOURCE:
+        applicable(
+            product, "retain_normalized", replace(scope, indicator="*"), {"catalog"}, now, grants
+        )
     applicable(product, "retain_normalized", scope, wanted, now, grants)
     basis = applicable(product, purpose, scope, wanted, now, grants, audience=audience)
     if summary:
         if wanted != REQUIRED:
             applicable(product, "retain_normalized", scope, REQUIRED, now, grants)
             applicable(product, purpose, scope, REQUIRED, now, grants, audience=audience)
-        for operation in ("process_local", "display"):
-            applicable(product, operation, scope, REQUIRED | {"overview_summary"}, now, grants)
+        derived = REQUIRED | {"overview_summary"}
+        if summary == "national_hourly_share":
+            derived = derived | {summary}
+        processing, release = (
+            applicable(product, operation, scope, derived, now, grants)
+            for operation in ("process_local", "display")
+        )
+        if summary == "national_hourly_share":
+            # A change in the publishing or processing terms must invalidate an
+            # in-flight release even when another grant still permits the query.
+            bases = (basis, processing, release)
+            return Basis(
+                tuple(sorted({grant_id for b in bases for grant_id in b.ids})),
+                min((b.until for b in bases if b.until is not None), default=None),
+                tuple(sorted({credit for b in bases for credit in b.attributions})),
+            )
     return basis
 
 

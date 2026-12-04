@@ -3,7 +3,7 @@
 import json
 import os
 import stat
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -145,9 +145,18 @@ def reconcile_data(product, grants, now, *, lost_cities=(), lost_epochs=(), lost
             if product.level == "city"
             else key.site_epoch_id in lost_epochs
         )
+        anchor = key.observed_at_utc
+        if (
+            anchor is None
+            and key.local_report_date is not None
+            and key.object_code in lost_identifiers
+        ):
+            anchor = datetime.combine(
+                key.local_report_date, time.min, tzinfo=ZoneInfo(product.source_timezone)
+            )
         if (
             missing_identity
-            or lost_at(lost_identifiers, key.object_code, key.observed_at_utc)
+            or lost_at(lost_identifiers, key.object_code, anchor)
             or not covers(product, "retain_normalized", scope, REQUIRED, now, grants)
         ):
             drop.append(key.pk)
@@ -265,6 +274,15 @@ def reconcile_catalog(product, siblings, now):
             if not station or p.level == "station"
         )
 
+    def retain_map_binding(ident):
+        scope = catalog_scope(ident.code, ident.city.geography, ident.active_period)
+        return any(
+            covers(p, "retain_normalized", scope, {"catalog"}, now, grants[p.pk])
+            and covers(p, "retain_normalized", scope, {"coordinates"}, now, grants[p.pk])
+            for p in siblings
+            if p.level == "city"
+        )
+
     from .city_search_alias import reconcile_retention
 
     for sibling in siblings:
@@ -281,10 +299,13 @@ def reconcile_catalog(product, siblings, now):
 
     keep_cities = set()
     lost_city_ids = set()
+    lost_map_bindings = set()
     for ident in city_ids:
         if retain(ident.code, ident.city.geography, ident.active_period):
             if ident.kind == "code":
                 keep_cities.add(ident.city_id)
+            if ident.map_place_id and (ident.kind != "code" or not retain_map_binding(ident)):
+                lost_map_bindings.add(ident.pk)
         else:
             lost_city_ids.add(ident.pk)
     lost_cities = set(cities) - keep_cities
@@ -332,7 +353,10 @@ def reconcile_catalog(product, siblings, now):
         lost_identifiers = (
             removed_city_periods if sibling.level == "city" else removed_station_periods
         )
-        if sibling.pk == product.pk or lost_epochs or lost_cities or lost_identifiers:
+        reconcile_sibling = (
+            sibling.pk == product.pk or lost_epochs or lost_cities or lost_identifiers
+        )
+        if reconcile_sibling:
             reconcile_data(
                 sibling,
                 grants[sibling.pk],
@@ -341,6 +365,7 @@ def reconcile_catalog(product, siblings, now):
                 lost_epochs=lost_epochs,
                 lost_identifiers=lost_identifiers,
             )
+        if reconcile_sibling or (lost_map_bindings and sibling.shape == "L"):
             sibling.rights_version += 1
             sibling.save(update_fields=["rights_version"])
             Change.objects.create(
@@ -353,6 +378,7 @@ def reconcile_catalog(product, siblings, now):
     SiteEpoch.objects.filter(pk__in=lost_epochs).delete()
     Station.objects.filter(pk__in={s.pk for s in stations} - keep_stations).delete()
     CityIdentifier.objects.filter(pk__in=lost_city_ids).delete()
+    CityIdentifier.objects.filter(pk__in=lost_map_bindings).update(map_place_id="")
     # Frozen city-scoped Job foreign keys require an anonymous internal anchor.
     City.objects.filter(pk__in=lost_cities, job__isnull=False).update(name="", geography="")
     City.objects.filter(pk__in=lost_cities, job__isnull=True).delete()

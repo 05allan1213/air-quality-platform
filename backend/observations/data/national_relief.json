@@ -1,0 +1,62 @@
+{
+  "asset": "national_relief.webp",
+  "sha256": "0298a960695c28771352ba75a7b613e2229162df083f39d9164fe0941ea2af84",
+  "media_type": "image/webp",
+  "crs": "OGC:CRS84",
+  "bounds": [
+    73,
+    3,
+    136,
+    54
+  ],
+  "bounds_order": [
+    "west",
+    "south",
+    "east",
+    "north"
+  ],
+  "width": 1008,
+  "height": 816,
+  "pixel_origin": "upper-left outer edge",
+  "pixels_per_degree": 16,
+  "source": "Natural Earth 1:50m Shaded Relief Basic",
+  "source_version": "2.0.0",
+  "source_archive": "https://naturalearth.s3.amazonaws.com/50m_raster/SR_50M.zip",
+  "source_archive_sha256": "ff810f5f2747463fd8ffa612b23e5f5e5d593a345218976872b6749610976ab7",
+  "source_crop_pixels": [
+    7590,
+    1080,
+    9480,
+    2610
+  ],
+  "license": "public domain",
+  "license_url": "https://www.naturalearthdata.com/about/terms-of-use/",
+  "attribution": "Natural Earth",
+  "encoder_libwebp": "1.6.0",
+  "landmarks": [
+    {
+      "name": "北京市",
+      "natural_earth_id": "1159151595",
+      "coordinates": [
+        "116.394201",
+        "39.901720"
+      ],
+      "pixel": [
+        "694.307216",
+        "225.572480"
+      ]
+    },
+    {
+      "name": "上海市",
+      "natural_earth_id": "1159151605",
+      "coordinates": [
+        "121.434559",
+        "31.218398"
+      ],
+      "pixel": [
+        "774.952944",
+        "364.505632"
+      ]
+    }
+  ]
+}

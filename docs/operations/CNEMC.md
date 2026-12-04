@@ -37,6 +37,12 @@
 
 限定验证另需 `retain_normalized` 的 `validation_ledger` 字段，覆盖本轮获取授权的对象、地域及日期。该权利允许保存请求预留及其授权关联。撤回后系统关闭该份额，清除 Job、Run 中的额度关联和预留时间。有单独留存及展示依据的观测可继续读取。已使用的预留被清除时，来源暂停至少 24 小时，覆盖可登记的最长滚动限额。另有更晚的 `Retry-After` 时沿用更晚时刻。操作者之后复核并恢复有权的 Job。
 
+### A01 地图和全国分时
+
+`cities[]` 可用 `map_place_id` 绑定一个已核实的城市代表点。核对源城市代码、名称、标识有效期与目录证据，再从 `backend/observations/data/city_places_ne_5_1_2.csv` 选择匹配的 `ne_id`。目录与坐标留存都须覆盖完整标识期。调用者有同刻 L、目录、坐标展示依据时，`map_version=points-v1` 才返回对应修订的点位。坐标留存被撤回并处置后，重新获得权限的操作者可以用原期间和证据重新登记绑定。[同刻地图契约](../api/v1.md)
+
+全国分时从已入库的 A01 时次计算。`process_local/platform` 和 `display/local_authenticated` 均需明确覆盖 `national_hourly_share` 与 `overview_summary`，以及 `normalized`、`provenance`。另有独立名册及其使用权时，可披露当槽应到城市数。取得涵盖全国返回范围的 A01 使用依据后，按实际额度登记禁用 Job，安排至少两个自然发布小时作逐槽对账。隔离验证 `scripts/r08_l_chain.py` 走相同的任务、入库及登录 API，使用标明 F 的本机来源。[分时接口及字段](../api/v1.md) · [A01 链路收据](../backend-remediation/evidence/L_CHAIN.md)
+
 ## 离线验收
 
 ```sh

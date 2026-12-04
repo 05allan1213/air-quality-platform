@@ -7,6 +7,9 @@
 !main.py
 !backend/**/*.py
 !backend/accounts/templates/admin/*.html
+!backend/observations/data/city_places_ne_5_1_2.csv
+!backend/observations/data/national_relief.json
+!backend/observations/data/national_relief.webp
 !backend/samples/data/co-hour-v1.json
 !tests/**/*.py
 !scripts/*.py

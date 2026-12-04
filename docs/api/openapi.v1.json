@@ -901,7 +901,7 @@
       "get": {
         "operationId": "readNational",
         "summary": "同一来源观测时刻的 L 城市列表",
-        "description": "需要有效 Session。先确定同一获权 L 快照，再筛选、排序和分页。at 与 as_of 互斥；at 必须是源地方整点。正式域省略 product 时查询 cnemc/city-list-hour；scope=synthetic 时 product 必填。AQI 排序、grade 和显式 rank_preview 要求已知 standard_series；AQI 排序或 grade 缺汇总许可时返回 403，而普通城市序可返回列表及不可用的汇总或榜。rank_preview、focus_city、map_limit 仅用于 home=1。首页游标另绑定 Session，不可与旧请求互换。污染物 *Level 为等级，不是浓度。",
+        "description": "需要有效 Session。先确定同一获权 L 快照，再筛选、排序和分页。at 与 as_of 互斥；at 必须是源地方整点。正式域省略 product 时查询 cnemc/city-list-hour；scope=synthetic 时 product 必填。AQI 排序、grade 和显式 rank_preview 要求已知 standard_series；AQI 排序或 grade 缺汇总许可时返回 403，而普通城市序可返回列表及不可用的汇总或榜。rank_preview、focus_city、map_limit 仅用于 home=1。首页游标另绑定 Session，不可与旧请求互换。污染物 *Level 为等级，不是浓度。 map_version=points-v1 要求 home=1 和 map_limit，返回同快照的授权城市点和单独的地理版本。省略 map_version 沿用原空地图。",
         "security": [
           {
             "Session": []
@@ -1015,6 +1015,14 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 400
+            }
+          },
+          {
+            "name": "map_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "const": "points-v1"
             }
           },
           {
@@ -7134,6 +7142,149 @@
           }
         }
       }
+    },
+    "/api/v1/overview/national/hourly/": {
+      "get": {
+        "operationId": "readNationalHourlyShares",
+        "summary": "获权同刻 L 快照的逐小时优良占比",
+        "description": "有效 Session 内查询 1 至 24 个源地方整小时 [start,end)。全国应报集合独立核验。仅披露所选系列的获权实际分母，单时刻汇总权不足以发布跨时结果。",
+        "security": [
+          {
+            "Session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "product",
+            "in": "query",
+            "required": false,
+            "description": "L 产品 ID；正式域可省略，F 请求必填。",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            }
+          },
+          {
+            "$ref": "#/components/parameters/QueryScope"
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "standard_series",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "HJ633-2012",
+                "HJ633-2026"
+              ]
+            }
+          },
+          {
+            "name": "window_definition",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/NationalSelection/properties/window_definition"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "平台按授权的已存 L 计算，各槽保留来源时刻、分子与分母。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NationalHourlyShares"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidRequest2"
+          },
+          "403": {
+            "$ref": "#/components/responses/AccessDenied2"
+          },
+          "405": {
+            "$ref": "#/components/responses/WrongMethod2"
+          },
+          "406": {
+            "$ref": "#/components/responses/UnacceptableMedia"
+          },
+          "503": {
+            "$ref": "#/components/responses/DatabaseUnavailable"
+          },
+          "500": {
+            "$ref": "#/components/responses/UnexpectedHtml"
+          }
+        }
+      }
+    },
+    "/api/v1/national/map-assets/ne-relief-2.0.0-v1.webp": {
+      "get": {
+        "summary": "全国地图地形底图",
+        "operationId": "readNationalRelief",
+        "description": "公有领域地形 WebP，可匿名取用。配准与摘要由 points-v1 描述。支持 HEAD。",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "固定版本、可公开缓存的底图。",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "const": "public, max-age=86400"
+                }
+              },
+              "Content-Disposition": {
+                "schema": {
+                  "const": "inline; filename=\"national_relief.webp\""
+                }
+              }
+            },
+            "content": {
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "仅 GET 或 HEAD。",
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -8828,26 +8979,33 @@
             ]
           },
           "map": {
-            "type": "object",
-            "description": "当前无可披露的地理映射；请求 map_limit 时返回此状态，不含点位或坐标。",
-            "properties": {
-              "state": {
-                "const": "unavailable"
+            "oneOf": [
+              {
+                "type": "object",
+                "description": "当前无可披露的地理映射；请求 map_limit 时返回此状态，不含点位或坐标。",
+                "properties": {
+                  "state": {
+                    "const": "unavailable"
+                  },
+                  "items": {
+                    "type": "array",
+                    "maxItems": 0
+                  },
+                  "has_more": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "state",
+                  "items",
+                  "has_more"
+                ],
+                "additionalProperties": false
               },
-              "items": {
-                "type": "array",
-                "maxItems": 0
-              },
-              "has_more": {
-                "const": false
+              {
+                "$ref": "#/components/schemas/NationalPointMap"
               }
-            },
-            "required": [
-              "state",
-              "items",
-              "has_more"
-            ],
-            "additionalProperties": false
+            ]
           }
         },
         "required": [
@@ -8896,7 +9054,56 @@
               }
             ]
           }
-        }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "selection": {
+                  "required": [
+                    "map_version"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "map"
+              ],
+              "properties": {
+                "map": {
+                  "$ref": "#/components/schemas/NationalPointMap"
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "map": {
+                  "type": "object",
+                  "description": "当前无可披露的地理映射；请求 map_limit 时返回此状态，不含点位或坐标。",
+                  "properties": {
+                    "state": {
+                      "const": "unavailable"
+                    },
+                    "items": {
+                      "type": "array",
+                      "maxItems": 0
+                    },
+                    "has_more": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "items",
+                    "has_more"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        ]
       },
       "NationalSelection": {
         "type": "object",
@@ -8975,6 +9182,14 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 6
+          },
+          "map_version": {
+            "const": "points-v1"
+          },
+          "map_limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 400
           }
         },
         "required": [
@@ -9006,7 +9221,16 @@
               }
             }
           }
-        ]
+        ],
+        "dependentRequired": {
+          "map_version": [
+            "home",
+            "map_limit"
+          ],
+          "map_limit": [
+            "map_version"
+          ]
+        }
       },
       "NationalSummary": {
         "oneOf": [
@@ -16217,6 +16441,467 @@
           "window_id",
           "state",
           "coverage"
+        ],
+        "additionalProperties": false
+      },
+      "NationalPointMap": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "enum": [
+              "ok",
+              "unavailable"
+            ]
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "$ref": "#/components/schemas/PublicRow/properties/city"
+                },
+                "place_id": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "longitude": {
+                  "type": "number",
+                  "minimum": -180,
+                  "maximum": 180
+                },
+                "latitude": {
+                  "type": "number",
+                  "minimum": -90,
+                  "maximum": 90
+                },
+                "series": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "revision": {
+                        "$ref": "#/components/schemas/NationalObservation/properties/revision"
+                      },
+                      "standard_series": {
+                        "$ref": "#/components/schemas/NationalObservation/properties/standard_series"
+                      },
+                      "value": {
+                        "$ref": "#/components/schemas/NationalObservation/properties/value"
+                      },
+                      "grade": {
+                        "$ref": "#/components/schemas/NationalObservation/properties/grade"
+                      },
+                      "attribution": {
+                        "$ref": "#/components/schemas/NationalObservation/properties/attribution"
+                      },
+                      "rights_attributions": {
+                        "$ref": "#/components/schemas/NationalObservation/properties/rights_attributions"
+                      }
+                    },
+                    "required": [
+                      "revision",
+                      "standard_series",
+                      "value",
+                      "grade",
+                      "attribution",
+                      "rights_attributions"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "minItems": 1
+                },
+                "links": {
+                  "$ref": "#/components/schemas/NationalCity/properties/links"
+                }
+              },
+              "required": [
+                "city",
+                "place_id",
+                "longitude",
+                "latitude",
+                "series",
+                "links"
+              ],
+              "additionalProperties": false
+            },
+            "maxItems": 400
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "crs": {
+            "const": "OGC:CRS84"
+          },
+          "geometry_version": {
+            "type": "string"
+          },
+          "attribution": {
+            "type": "string"
+          },
+          "snapshot_version": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "basemap": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "attribution": {
+                "const": "Natural Earth"
+              },
+              "bounds": {
+                "const": [
+                  73,
+                  3,
+                  136,
+                  54
+                ]
+              },
+              "bounds_order": {
+                "const": [
+                  "west",
+                  "south",
+                  "east",
+                  "north"
+                ]
+              },
+              "crs": {
+                "const": "OGC:CRS84"
+              },
+              "height": {
+                "const": 816
+              },
+              "license": {
+                "const": "public domain"
+              },
+              "media_type": {
+                "const": "image/webp"
+              },
+              "sha256": {
+                "const": "0298a960695c28771352ba75a7b613e2229162df083f39d9164fe0941ea2af84"
+              },
+              "source": {
+                "const": "Natural Earth 1:50m Shaded Relief Basic"
+              },
+              "source_version": {
+                "const": "2.0.0"
+              },
+              "width": {
+                "const": 1008
+              },
+              "url": {
+                "const": "/api/v1/national/map-assets/ne-relief-2.0.0-v1.webp"
+              }
+            },
+            "required": [
+              "attribution",
+              "bounds",
+              "bounds_order",
+              "crs",
+              "height",
+              "license",
+              "media_type",
+              "sha256",
+              "source",
+              "source_version",
+              "width",
+              "url"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "items",
+          "has_more",
+          "crs",
+          "geometry_version",
+          "attribution",
+          "snapshot_version",
+          "basemap"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "unavailable"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "items": {
+                  "maxItems": 0
+                },
+                "has_more": {
+                  "const": false
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "items": {
+                  "minItems": 1
+                }
+              }
+            }
+          }
+        ]
+      },
+      "NationalHourlyShares": {
+        "type": "object",
+        "properties": {
+          "product": {
+            "$ref": "#/components/schemas/PublicRow/properties/city"
+          },
+          "source": {
+            "type": "string"
+          },
+          "synthetic": {
+            "type": "boolean"
+          },
+          "method": {
+            "const": "platform_authorized_comparable_cities"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "attribution": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "end": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "standard_series": {
+            "enum": [
+              "HJ633-2012",
+              "HJ633-2026"
+            ]
+          },
+          "window_definition": {
+            "$ref": "#/components/schemas/NationalSelection/properties/window_definition"
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "good": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "comparable": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "ratio": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "state": {
+                  "enum": [
+                    "ok",
+                    "restricted",
+                    "no_data",
+                    "no_comparable"
+                  ]
+                },
+                "expected": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "coverage": {
+                  "enum": [
+                    "unknown",
+                    "partial",
+                    "complete"
+                  ]
+                },
+                "rights_attributions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true,
+                  "description": "实际参与本槽披露的记录或应报名册所适用的发布和加工署名。"
+                }
+              },
+              "required": [
+                "at",
+                "good",
+                "comparable",
+                "ratio",
+                "state",
+                "expected",
+                "coverage",
+                "rights_attributions"
+              ],
+              "additionalProperties": false,
+              "description": "仅限所选系列。no_data 表示该槽没有已获权记录，no_comparable 表示有记录而无可比值。ok 满足 0 ≤ good ≤ comparable，ratio = good/comparable；完整覆盖时 expected = comparable。",
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "state": {
+                        "const": "restricted"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "good": {
+                        "type": "null"
+                      },
+                      "comparable": {
+                        "type": "null"
+                      },
+                      "ratio": {
+                        "type": "null"
+                      },
+                      "expected": {
+                        "type": "null"
+                      },
+                      "coverage": {
+                        "const": "unknown"
+                      },
+                      "rights_attributions": {
+                        "maxItems": 0
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "state": {
+                        "const": "ok"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "good": {
+                        "type": "integer"
+                      },
+                      "comparable": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "ratio": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "state": {
+                        "enum": [
+                          "no_data",
+                          "no_comparable"
+                        ]
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "good": {
+                        "const": 0
+                      },
+                      "comparable": {
+                        "const": 0
+                      },
+                      "ratio": {
+                        "type": "null"
+                      },
+                      "coverage": {
+                        "enum": [
+                          "unknown",
+                          "partial"
+                        ]
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "coverage": {
+                        "const": "unknown"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "expected": {
+                        "type": "null"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "coverage": {
+                        "enum": [
+                          "partial",
+                          "complete"
+                        ]
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "expected": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 24
+          }
+        },
+        "required": [
+          "product",
+          "source",
+          "synthetic",
+          "method",
+          "timezone",
+          "attribution",
+          "start",
+          "end",
+          "standard_series",
+          "window_definition",
+          "points"
         ],
         "additionalProperties": false
       }

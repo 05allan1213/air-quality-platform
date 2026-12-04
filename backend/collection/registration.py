@@ -129,7 +129,7 @@ def catalog_period(row):
     return Range(lo, hi, "[)")
 
 
-def check_catalog(product, code, geography, period):
+def check_catalog(product, code, geography, period, *, coordinates=False):
     zone = ZoneInfo(cnemc.TIMEZONE)
     lo = period.lower.astimezone(zone).date()
     hi = (
@@ -138,7 +138,10 @@ def check_catalog(product, code, geography, period):
         else date.max
     )
     scope = Scope(geography, code, "*", lo, hi)
-    applicable(product, "retain_normalized", scope, cnemc_jobs.CATALOG, clock())
+    now = clock()
+    applicable(product, "retain_normalized", scope, cnemc_jobs.CATALOG, now)
+    if coordinates:
+        applicable(product, "retain_normalized", scope, {"coordinates"}, now)
 
 
 def identifier(source, code, period, model):
@@ -166,7 +169,7 @@ def catalog(source, products, cities, stations):
                     "evidence",
                     "city_code" if station else "geography",
                 },
-                {"until"},
+                {"until"} if station else {"until", "map_place_id"},
             )
             code, name = text(row["code"]), text(row["name"])
             evidence = text(row["evidence"], 240)
@@ -179,7 +182,13 @@ def catalog(source, products, cities, stations):
                 geo = text(row["geography"])
                 if not product.synthetic and not re.fullmatch(r"[0-9]{6}", code):
                     raise Denied("invalid_city_code")
-                check_catalog(product, code, geo, period)
+                place_id = text(row["map_place_id"], 16) if "map_place_id" in row else ""
+                if place_id:
+                    from observations.national_places import verified_place
+
+                    if product.level != "city" or verified_place(code, name, place_id) is None:
+                        raise Denied("invalid_map_identity")
+                check_catalog(product, code, geo, period, coordinates=bool(place_id))
                 ident = identifier(source, code, period, CityIdentifier)
                 if ident:
                     if (ident.city.name, ident.city.geography, ident.evidence) != (
@@ -188,10 +197,20 @@ def catalog(source, products, cities, stations):
                         evidence,
                     ):
                         raise Denied("catalog_conflict")
+                    if place_id and ident.map_place_id != place_id:
+                        if ident.map_place_id:
+                            raise Denied("catalog_conflict")
+                        ident.map_place_id = place_id
+                        ident.save(update_fields=["map_place_id"])
                 else:
                     city = City.objects.create(source=source, name=name, geography=geo)
                     CityIdentifier.objects.create(
-                        source=source, city=city, code=code, active_period=period, evidence=evidence
+                        source=source,
+                        city=city,
+                        code=code,
+                        active_period=period,
+                        evidence=evidence,
+                        map_place_id=place_id,
                     )
             else:
                 city = (

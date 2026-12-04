@@ -13,7 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "docs/api/openapi.v1.json"
 PREFIX = "/api/v1/"
 METHODS = {"delete", "get", "patch", "post", "put"}
+RELIEF_ASSET = PREFIX + "national/map-assets/ne-relief-2.0.0-v1.webp"
 NATIVE = {
+    RELIEF_ASSET: {"get"},
     PREFIX + "auth/csrf/": {"get"},
     PREFIX + "auth/register/": {"post"},
     PREFIX + "auth/login/": {"post"},
@@ -154,7 +156,11 @@ def check_response(response, path, status, *, code=None, method=None, framework_
     if framework_error:
         assert expected.get("x-cache-control-optional", False), path
     if "Cache-Control" in headers and not framework_error:
-        if "no-store" not in response.headers.get("Cache-Control", ""):
+        if path == RELIEF_ASSET:
+            validate_schema(
+                response.headers.get("Cache-Control"), headers["Cache-Control"]["schema"]
+            )
+        elif "no-store" not in response.headers.get("Cache-Control", ""):
             raise ContractHttp((path, method or response.request.method, status, "cache_control"))
     if "Content-Disposition" in headers:
         disposition = dereference(headers["Content-Disposition"])["schema"]
@@ -169,6 +175,13 @@ def check_response(response, path, status, *, code=None, method=None, framework_
     if media not in expected["content"]:
         raise ContractHttp((path, method or response.request.method, status, "media_type"))
     schema = expected["content"][media]["schema"]
+    if media == "image/webp":
+        assert (
+            path == RELIEF_ASSET
+            and response.content[:4] == b"RIFF"
+            and response.content[8:12] == b"WEBP"
+        )
+        return None
     if media != "application/json":
         validate_schema(response.text, schema)
         return None
