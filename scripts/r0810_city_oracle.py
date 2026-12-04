@@ -13,6 +13,7 @@ from r0810_live_national import FRONTEND, ROOT, STANDARD
 from s06_guard import IsolationError, require
 
 CREDIT = "中国环境监测总站 · 全国城市空气质量实时发布平台"
+INDICATORS = ("AQI", "PM2.5", "PM10", "SO2", "NO2", "CO", "O3")
 
 
 def postgres(product, level, hours):
@@ -26,7 +27,7 @@ def postgres(product, level, hours):
             f"""
             SELECT k.{fk}_id AS entity, k.indicator, k.observed_at_utc AS at, v.value,
                    v.quality, v.limit_value AS censor_limit, v.limit_operator AS censor_direction,
-                   v.unit, k.standard_series, k.window_definition, v.id AS revision
+                   v.unit, k.standard_series, k.window_definition, k.report_kind, v.id AS revision
             FROM observations_{level}observation k
             JOIN observations_{level}revision v ON v.key_id=k.id AND v.is_current
             JOIN observations_receipt receipt ON receipt.{level}_revision_id=v.id AND receipt.outcome='first'
@@ -85,9 +86,15 @@ def decimal(value):
     return None if value is None else Decimal(str(value))
 
 
-def same_readings(rows, expected):
+def valid(row):
+    return row["quality"] == "valid" and row["value"] is not None
+
+
+def same_readings(rows, expected, product, entity, stage):
     actual = {
         r["revision"]: (
+            r[entity],
+            r["report_kind"],
             r["indicator"],
             datetime.fromisoformat(r["observed_at"]),
             decimal(r["value"]),
@@ -102,6 +109,8 @@ def same_readings(rows, expected):
     }
     target = {
         r["revision"]: (
+            r["entity"],
+            r["report_kind"],
             r["indicator"],
             r["at"],
             r["value"],
@@ -118,11 +127,45 @@ def same_readings(rows, expected):
         len(actual) == len(rows)
         and actual == target
         and all(
-            r["attribution"] == CREDIT and r["source"] == "cnemc" and not r["synthetic"]
+            r["product"] == product
+            and r["attribution"] == CREDIT
+            and r["source"] == "cnemc"
+            and r["synthetic"] is False
             for r in rows
         ),
-        "api_sql_readings",
+        stage,
     )
+
+
+def history(client, product, entity, identity, hours, expected):
+    # These two A03/A04 products publish seven indicators in one hourly window.
+    selector = "cities" if entity == "city" else "site_epochs"
+    stage = entity + "_all_quality_history"
+    result = api(
+        client,
+        "observations/query/",
+        {
+            "product": product,
+            "source": "cnemc",
+            selector: identity,
+            "mode": "window",
+            "report_kind": "hourly",
+            "window_definition": "hourly_label_unspecified",
+            "indicators": ",".join(INDICATORS),
+            "quality": "all",
+            "start": hours[0].isoformat(),
+            "end": (hours[-1] + HOUR).isoformat(),
+            "page_size": 100,
+        },
+    )
+    require(
+        result["page"]["next_cursor"] is None
+        and result["selection"]["quality"] == "all"
+        and result["selection"][selector] == [identity],
+        stage,
+    )
+    same_readings(result["results"], expected, product, entity, stage)
+    return len(result["results"])
 
 
 def research(client, ids, hours, cities, sites, chosen):
@@ -246,17 +289,28 @@ def compare(root, client, base, username, password, ids, hours):
         f"cities/{ids['city']}/",
         {"product": city_product, "at": at.isoformat(), "standard_series": STANDARD},
     )
+    city_snapshot = [r for r in city if r["at"] == at and valid(r)]
+    available = {r["indicator"] for r in city_snapshot}
     require(
-        city_data["state"] == "ok"
+        city_data["state"] == ("ok" if city_snapshot else "no_data")
         and city_data["city_name"] == "北京市"
         and datetime.fromisoformat(city_data["snapshot_at"]) == at
-        and len(city_data["slots"]) == 7,
+        and sorted(s["indicator"] for s in city_data["slots"]) == sorted(INDICATORS)
+        and all(
+            s["state"] == ("ok" if s["indicator"] in available else "unavailable")
+            and all(r["indicator"] == s["indicator"] for r in s["results"])
+            for s in city_data["slots"]
+        ),
         "city_snapshot",
     )
     same_readings(
         [r for slot in city_data["slots"] for r in slot["results"]],
-        [r for r in city if r["at"] == at],
+        city_snapshot,
+        city_product,
+        "city",
+        "city_snapshot_readings",
     )
+    city_history = history(client, city_product, "city", ids["city"], hours, city)
     with connection.cursor() as cur:
         cur.execute(
             "SELECT station_id,id,name FROM observations_siteepoch WHERE city_id=%s AND active_period @> %s ORDER BY station_id,id",
@@ -279,6 +333,8 @@ def compare(root, client, base, username, password, ids, hours):
     for row in sites:
         indexed[row["entity"]].append(row)
     candidates = []
+    station_history = 0
+    prior_valid = 0
     for site in directory:
         epoch = site["site_epoch"]
         detail = api(
@@ -286,11 +342,25 @@ def compare(root, client, base, username, password, ids, hours):
             f"stations/{site['station']}/",
             {"product": station_product, "site_epoch": epoch, "as_of": at.isoformat()},
         )
-        # M03 takes latest per indicator/series; a source-absent cell need not have the same age as its neighbour.
+        # The SQL rows are time-ordered. A later missing or censored cell cannot
+        # displace the last valid value in M03, but it must appear in history.
         latest = {}
         for r in indexed[epoch]:
-            latest[(r["indicator"], r["standard_series"], r["window_definition"])] = r
-        same_readings(detail["results"], latest.values())
+            if valid(r):
+                latest[
+                    (r["indicator"], r["standard_series"], r["window_definition"], r["unit"])
+                ] = r
+        same_readings(
+            detail["results"],
+            latest.values(),
+            station_product,
+            "site_epoch",
+            "station_latest_readings",
+        )
+        prior_valid += sum(r["at"] < at for r in latest.values())
+        station_history += history(
+            client, station_product, "site_epoch", epoch, hours, indexed[epoch]
+        )
         count = sum(
             r["indicator"] == "PM2.5"
             and r["quality"] == "valid"
@@ -299,6 +369,7 @@ def compare(root, client, base, username, password, ids, hours):
         )
         if count == len(hours):
             candidates.append(site)
+    require(station_history == len(sites), "station_history_coverage")
     require(len(candidates) >= 2, "paired_station_observations")
     study = research(client, ids, hours, city, sites, [r["site_epoch"] for r in candidates[:2]])
     evidence = {
@@ -313,6 +384,10 @@ def compare(root, client, base, username, password, ids, hours):
         "station_issues": station_issues,
         "station_directory": len(directory),
         "active_station_details": len(directory),
+        "city_snapshot_valid": len(city_snapshot),
+        "city_history_all": city_history,
+        "station_history_all": station_history,
+        "station_latest_from_prior_hour": prior_valid,
         "coverage": [
             {
                 "hour": h.isoformat(),

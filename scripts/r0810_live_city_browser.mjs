@@ -30,6 +30,7 @@ function reading(row) {
   }
   return '—'
 }
+const valid = row => row.quality === 'valid' && row.value != null
 const sortedByDate = rows => [...rows].sort((a, b) => at(a) - at(b))
 const sameId = (left, right) => left != null && right != null && String(left) === String(right)
 const siteTuple = (row, name) => [String(row.station), String(row.site_epoch), name]
@@ -69,7 +70,7 @@ try {
   require(aqi.length >= 2 && at(aqi.at(-1)) === cityTime && aqi.every(row => reading(row) !== '—'))
   const stationKey = station.check
   const site = station.directory.find(row => sameId(row.station, stationKey.station) && sameId(row.site_epoch, stationKey.site_epoch))
-  const pm = sortedByDate(stationKey.rows.filter(row => row.indicator === 'PM2.5' && row.window_definition === hourly && row.quality === 'valid'))
+  const pm = sortedByDate(stationKey.rows.filter(row => row.indicator === 'PM2.5' && row.window_definition === hourly && valid(row)))
   require(site && pm.length >= 2 && at(pm.at(-1)) === stationTime)
 
   stage = 'launch'
@@ -120,7 +121,8 @@ try {
   require(snapshot.state === 'ok' && sameId(snapshot.city, city.id) && snapshot.city_name === city.name &&
     Date.parse(snapshot.snapshot_at) === cityTime && snapshot.standard_series === city.standard &&
     sameRows(snapshot.slots.map(slot => slot.indicator), indicators))
-  const cityLatest = city.rows.filter(row => at(row) === cityTime)
+  const cityLatest = city.rows.filter(row => at(row) === cityTime && valid(row))
+  require(snapshot.slots.every(slot => slot.state === (cityLatest.some(row => row.indicator === slot.indicator) ? 'ok' : 'unavailable')))
   observations(snapshot.slots.flatMap(slot => slot.results), cityLatest, city.product, city.source, 'city', city.id)
 
   stage = 'city_snapshot_page'
@@ -132,6 +134,7 @@ try {
     const metric = cityMetrics.locator('.city-metric').filter({ has: page.getByRole('heading', { name: labels.get(indicator), exact: true }) })
     const expected = cityLatest.find(row => row.indicator === indicator && row.window_definition === hourly)
     require((await metric.locator('.city-metric-reading strong').innerText()).trim() === reading(expected))
+    if (!expected) require((await metric.locator('.city-data-status').innerText()).trim() === '未披露')
     const displayedUnit = metric.locator('.city-metric-reading small')
     require((await displayedUnit.count() ? (await displayedUnit.innerText()).trim() : '') ===
       (expected && reading(expected) !== '—' ? unit(expected.unit) : ''))
@@ -205,7 +208,7 @@ try {
   projection(detail, station.product, station.source)
   require(detail.state === 'ok' && sameId(detail.station, site.station) && sameId(detail.site_epoch, site.site_epoch) &&
     sameId(detail.identity.city, city.id) && same(apiSite(detail.identity), siteTuple(site, site.name)) && Date.parse(detail.as_of) === stationTime)
-  const lastBySeries = new Map(sortedByDate(stationKey.rows.filter(row => at(row) <= stationTime)).map(row => [JSON.stringify(series(row)), row]))
+  const lastBySeries = new Map(sortedByDate(stationKey.rows.filter(row => at(row) <= stationTime && valid(row))).map(row => [JSON.stringify(series(row)), row]))
   const stationLatest = [...lastBySeries.values()]
   observations(detail.results, stationLatest, station.product, station.source, 'site_epoch', site.site_epoch)
 
@@ -246,7 +249,7 @@ try {
   stage = 'same_origin'
   require(outbound === 0 && pageErrors === 0)
   process.stdout.write(JSON.stringify({ stage: 'verified', session_ok: true, same_origin: true,
-    city_snapshot_rows: cityLatest.length, city_history_hours: aqi.length, city_table_slots: cityTable.length,
+    city_snapshot_rows: cityLatest.length, city_unavailable_slots: snapshot.slots.filter(slot => slot.state === 'unavailable').length, city_history_hours: aqi.length, city_table_slots: cityTable.length,
     station_directory_rows: directoryRows.length, station_detail_rows: stationLatest.length,
     station_page_rows: currentRows.length, station_history_hours: pm.length, station_table_slots: stationTable.length }))
 } catch {
