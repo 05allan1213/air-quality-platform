@@ -17,14 +17,13 @@ def seed():
     from collection.models import Job, Run, WorkWindow
     from django.contrib.auth import get_user_model
     from django.utils import timezone
-    from s05_support import START, authorize, candidate, city, ingest, product
+    from s05_support import START, candidate, city, ingest, product
 
     op = get_user_model().objects.create_superuser(
         USER, password=os.environ["S07_OFFLINE_PASSWORD"]
     )
     fixture = product("s07-offline-city", shape="C")
     entity = city(fixture, name="F Offline City")
-    authorize(op, fixture)
     hour = timedelta(hours=1)
     ingest(
         op,
@@ -32,7 +31,7 @@ def seed():
         [candidate(fixture, value=v, at=START + i * hour) for i, v in enumerate(VALUES)],
     )
 
-    # I: simulate an abandoned F lease. The job has no acquisition grant and stays disabled.
+    # I: simulate an abandoned F lease on a disabled job.
     job = Job.objects.create(product=fixture, city=entity, profile=LEASE_PROFILE, executor=op)
     owner = uuid4()
     window = WorkWindow.objects.create(
