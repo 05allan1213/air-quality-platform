@@ -105,6 +105,8 @@
 
 ### 6.4 获权站址目录发现、精确查询（M02/M06，BG-005/010）
 
+M06 产品选择可请求 `GET catalog/objects/?view=query_products`，只与 `scope,at,page_size,cursor` 合用。成功页显式返回 `view:"query_products"`；每个可查询的 C/S/H/D 产品最多一条原有获权目录行，以产品 ID 排序。它是一个真实可读对象，不代表全产品的对象集合或总数。C/S/H 根据实际返回的历史链接提供窗口及最近有效查询，D 仅精确日报。选定产品后仍用原 `product` 筛选和独立游标读取对象页；代表游标不可用于对象页。续页时代表被撤回或替换返回 `409/page_changed`。旧客户端省略 `view` 的结果不变。
+
 M06 已选站址时，可用 `GET catalog/objects/?product=…&site_epochs=…` 在指定 S/H 产品内核对 1–5 个互不重复的正 int64 站址期（逗号分隔，与其他对象筛选互斥）。返回原 `DiscoveryPage` 的同一可见子集，不把站点 ID 当作站址期；未知或不可见者不返回。游标绑定规范化后的站址期集合。省略筛选时原目录不变。
 
 `GET catalog/objects/` 新增可选 `city=<正 int64>` **目录发现分支**，路径与现有发现共用，原无 `city` 分支及行形状不变。此分支可选 `product,scope,at,page_size,cursor`，F 取 `scope=synthetic`。返回 `{results:[{city:int64,product:int64,synthetic:boolean,station_directory:Href}],page:{page_size:int,next_cursor:string|null}}`。每个可见 S 产品和该城市至多一行，按产品 ID 升序续批。服务端按可信来源、城市归属及对应时刻投影，包含有可信站址但无观测或目录可读但为空的城市，不从 C/T 读数反推 S 目录。无可披露目录（含未知城市）统一 200 空页。`station_directory` 指向 `GET cities/{city}/stations/?product=…`，含域和已选时间依据；前端跟随链接及其原 `at` 续页。产品或目录不可读时按当前范围拒绝，不暴露其他读数或计数。

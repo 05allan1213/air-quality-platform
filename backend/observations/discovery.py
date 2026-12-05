@@ -42,6 +42,8 @@ from .shenzhen_daily import PRODUCT as SHENZHEN_PRODUCT
 from .shenzhen_daily import SOURCE as SHENZHEN_SOURCE
 
 ROUTE = "catalog-objects"
+QUERY_PRODUCTS = "query_products"
+QUERY_SHAPES = ("C", "S", "H", "D")
 CATALOG_CANDIDATE_CHUNK = 64
 CATALOG_CANDIDATE_MAX_CHUNKS = 2
 
@@ -310,14 +312,19 @@ def station_directories(ctx, city_id, at, size, after, conditions):
 @transaction.atomic
 def discover(user_id, query):
     selectors = {"city", "observation_city", "favorite_city", "favorite_station", "site_epochs"}
-    values = params(query, {"scope", "product", "at", "page_size", "cursor"} | selectors)
-    if len(selectors & values.keys()) > 1:
+    values = params(query, {"scope", "product", "at", "page_size", "cursor", "view"} | selectors)
+    view = values.get("view")
+    if len(selectors & values.keys()) > 1 or (
+        view is not None and (view != QUERY_PRODUCTS or (selectors | {"product"}) & values.keys())
+    ):
         raise Denied("invalid_request")
     synthetic = synthetic_scope(values)
     selection = pk(values["product"]) if "product" in values else None
     size = page_size(values)
     requested = instant(values["at"]) if "at" in values else None
     conditions = [selection, synthetic, requested, size]
+    if view == QUERY_PRODUCTS:
+        conditions.extend(("view", view))
     epochs = None
     if "site_epochs" in values:
         parts = values["site_epochs"].split(",")
@@ -364,6 +371,8 @@ def discover(user_id, query):
             source_reference__version=AUTHORED["version"],
         ) | Q(source__namespace="s03.fixture", contract_version="s03.f.v1")
     products = Product.objects.filter(datasets, synthetic=synthetic)
+    if view == QUERY_PRODUCTS:
+        products = products.filter(shape__in=QUERY_SHAPES)
     if city is not None:
         products = products.filter(shape="S", level="station")
     entity_ids = None
@@ -400,8 +409,12 @@ def discover(user_id, query):
     entries = []
     seen_anchor = not after
     for product in ctx.products.values():
-        lower = after["object"] if after and after["product"] == product.pk else 0
-        found = candidates(ctx, product, at, lower, size + 2, entity_ids)
+        # A product cursor must recheck the first authorized representative, not
+        # resume within that product. Both views keep the existing row proof.
+        is_anchor = after and after["product"] == product.pk
+        lower = after["object"] if is_anchor and view is None else 0
+        limit = 1 if view == QUERY_PRODUCTS else size + 2
+        found = candidates(ctx, product, at, lower, limit, entity_ids)
         receipts = originals(product, found) if uses_batch_source(product) else {}
         for revision in found:
             row = entry(ctx, product, revision.key, receipts.get(revision.pk))
@@ -437,6 +450,7 @@ def discover(user_id, query):
             },
         )
     return {
+        **({"view": view} if view == QUERY_PRODUCTS else {}),
         "results": [row for _, row in entries[:size]],
         "page": {"page_size": size, "next_cursor": cursor},
     }

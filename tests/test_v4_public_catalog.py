@@ -90,6 +90,17 @@ def test_unavailable_a01_does_not_hide_shenzhen_daily_reports(django_user_model)
     [item] = response.json()["results"]
     assert item["product"] == batch.product_id != national.pk and item["shape"] == "D"
     endpoint = "/api/v1/catalog/objects/"
+    product_view = web.get(endpoint, {"view": "query_products"})
+    assert product_view.status_code == 200
+    assert product_view.json() == {
+        "view": "query_products",
+        "results": [item],
+        "page": {"page_size": 50, "next_cursor": None},
+    }
+    assert item["link"] == item["history_link"]
+    assert item["link"].startswith("/api/v1/observations/current/?")
+    exact = web.get(item["link"])
+    assert exact.status_code == 200 and exact.json()["count"] == 1
     assert web.get(endpoint, {"observation_city": item["city"]}).json()["results"] == [item]
     assert (
         web.get(endpoint, {"favorite_city": item["city"]}).json()["results"] == []

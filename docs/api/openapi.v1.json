@@ -542,7 +542,7 @@
       "get": {
         "operationId": "discoverObjects",
         "summary": "发现当前可读产品和对象",
-        "description": "需要本人有效 Session，按产品、对象、期间及字段核对数据使用权。 名称单独判权。使用 link 和 history_link 进入后续页面。 分页及顺序。默认 50，最多 100，筛选并鉴权后按稳定顺序分页。 按产品及对象 ID 升序。 传 city 时按当前权限返回各产品的 station_directory。",
+        "description": "需要本人有效 Session，按产品、对象、期间及字段核对数据使用权。 名称单独判权。使用 link 和 history_link 进入后续页面。 分页及顺序。默认 50，最多 100，筛选并鉴权后按稳定顺序分页。 按产品及对象 ID 升序。 传 city 时按当前权限返回各产品的 station_directory。 view=query_products 仅列有可查询对象的 C、S、H、D 产品，每个产品一条已获权代表，返回不同的顶层 view 标记；D 仅精确日报。",
         "security": [
           {
             "Session": []
@@ -563,6 +563,15 @@
           },
           {
             "$ref": "#/components/parameters/QueryCursor"
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "description": "query_products 每个产品只返回按原顺序的首个可查询已获权对象。不得与 product 或任一对象筛选器同用；保留 scope、at 和分页，游标与 view 及筛选条件绑定。",
+            "schema": {
+              "type": "string",
+              "const": "query_products"
+            }
           },
           {
             "in": "query",
@@ -623,6 +632,9 @@
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/DiscoveryPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/QueryProductDiscoveryPage"
                     },
                     {
                       "$ref": "#/components/schemas/StationDirectoryDiscoveryPage"
@@ -7309,6 +7321,31 @@
           }
         },
         "required": [
+          "results",
+          "page"
+        ],
+        "additionalProperties": false
+      },
+      "QueryProductDiscoveryPage": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "type": "string",
+            "const": "query_products"
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiscoveryEntry"
+            },
+            "maxItems": 100
+          },
+          "page": {
+            "$ref": "#/components/schemas/CursorPage"
+          }
+        },
+        "required": [
+          "view",
           "results",
           "page"
         ],

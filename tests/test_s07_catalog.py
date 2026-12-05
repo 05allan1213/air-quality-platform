@@ -4,6 +4,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Event
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 from collection.admission import cell_key, lock_job
@@ -260,15 +261,164 @@ def test_catalog_caps_sparse_preflight_and_falls_back_to_original_suffix(
         assert matches(web, records, opts, "all-withdrawn") == []
 
 
-def test_catalog_supervised_runtime_keeps_whole_scope_sample_deadline(
+def test_query_product_view_is_the_first_readable_object_per_product(
     django_user_model, monkeypatch
 ):
+    from observations import discovery
+    from s05_support import city, ingest, product, site
+
+    operator = django_user_model.objects.create_superuser("s09-query-products-op")
+    user = django_user_model.objects.create_user(
+        "s09-query-products-user", password="s05-test-only"
+    )
+    other = django_user_model.objects.create_user(
+        "s09-query-products-peer", password="s05-test-only"
+    )
+    stations = collection_product()
+    sites, runs = [], []
+    for code in ("011", "012", "013"):
+        location = create_site(stations, code=code)
+        job, window = collection_window(user, stations, location.city, START)
+        runs.append(collect(job, window, [(location, candidate(stations, code))], timezone.now()))
+        sites.append(location)
+    Batch.objects.filter(pk=runs[0].batch_id).update(redacted=True)
+    for shape in ("C", "H", "L", "T"):
+        item = product(f"query-products-{shape.lower()}", shape)
+        (site if shape == "H" else city)(item)
+        indicator = "AQI" if shape in ("L", "T") else "CO"
+        ingest(operator, item, [candidate(item, at=START, indicator=indicator)])
+    empty = product("query-products-empty", "S")
+    site(empty)
+    scope = {"scope": "synthetic", "at": START.isoformat()}
+    opts = scope | {"view": "query_products", "page_size": 1}
+
+    with loopback(user) as (web, _), loopback(other) as (peer, _):
+        web.event_hooks["response"].append(Witness().inspect)
+        default = web.get(CATALOG, params=scope).json()
+        assert "view" not in default
+        assert {row["shape"] for row in default["results"]} == {"L", "T", "C", "H", "S"}
+        eligible = {}
+        for row in default["results"]:
+            if row["shape"] in {"C", "H", "S"}:
+                eligible.setdefault(row["product"], row)
+        expected = list(eligible.values())
+        assert len(expected) == 3 and expected[0]["site_epoch"] == sites[1].pk
+        assert len([row for row in default["results"] if row["product"] == stations.pk]) == 2
+        assert empty.pk not in eligible
+        old_cursor = web.get(CATALOG, params=scope | {"page_size": 1}).json()["page"]["next_cursor"]
+        real_candidates = discovery.candidates
+        queries = []
+
+        def observe(ctx, product, at, lower, limit, entity_ids):
+            queries.append((product.pk, lower, limit, entity_ids))
+            return real_candidates(ctx, product, at, lower, limit, entity_ids)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(discovery, "candidates", observe)
+            head = web.get(CATALOG, params=opts).json()
+        assert queries == [(row["product"], 0, 1, None) for row in expected[:2]]
+        cursor = head["page"]["next_cursor"]
+        assert cursor and head == {
+            "view": "query_products",
+            "results": expected[:1],
+            "page": {"page_size": 1, "next_cursor": cursor},
+        }
+        token = cursor
+        for row in expected[1:]:
+            page = web.get(CATALOG, params=opts | {"cursor": token}).json()
+            assert page["view"] == "query_products" and page["results"] == [row]
+            token = page["page"]["next_cursor"]
+        assert token is None
+        for row in expected:
+            read = web.get(row["history_link"])
+            assert read.status_code == 200 and read.json()["results"]
+            history = urlsplit(row["history_link"])
+            query = dict(parse_qsl(history.query))
+            query.pop("start")
+            query.pop("end")
+            latest = web.get(
+                history.path, params=query | {"mode": "latest_valid", "as_of": scope["at"]}
+            )
+            assert latest.status_code == 200 and latest.json()["results"]
+            field = "site_epoch" if "site_epoch" in row else "city"
+            exact = {
+                key: query[key]
+                for key in (
+                    "product",
+                    "scope",
+                    "report_kind",
+                    "window_definition",
+                    "standard_series",
+                )
+            } | {
+                field: row[field],
+                "indicator": row["indicator"],
+                "observed_at": row["observed_at"],
+            }
+            current = web.get("/api/v1/observations/current/", params=exact)
+            assert current.status_code == 200 and current.json()["count"] == 1
+
+        for values in (
+            opts | {"cursor": old_cursor},
+            scope | {"cursor": cursor, "page_size": 1},
+            opts | {"page_size": 2, "cursor": cursor},
+            opts | {"at": (START + HOUR).isoformat(), "cursor": cursor},
+            {"view": "query_products", "at": START.isoformat(), "page_size": 1, "cursor": cursor},
+        ):
+            denied = web.get(CATALOG, params=values)
+            assert denied.status_code == 400 and denied.json() == {"code": "invalid_cursor"}
+        foreign = peer.get(CATALOG, params=opts | {"cursor": cursor})
+        assert foreign.status_code == 400 and foreign.json() == {"code": "invalid_cursor"}
+        for selector in (
+            "product",
+            "site_epochs",
+            "city",
+            "observation_city",
+            "favorite_city",
+            "favorite_station",
+        ):
+            rejected = web.get(CATALOG, params=opts | {selector: "1"})
+            assert rejected.status_code == 400 and rejected.json() == {"code": "invalid_request"}
+        bad = web.get(CATALOG, params=opts | {"view": "unknown"})
+        assert bad.status_code == 400 and bad.json() == {"code": "invalid_request"}
+        duplicate = web.get(CATALOG, params=[*opts.items(), ("view", "query_products")])
+        assert duplicate.status_code == 400 and duplicate.json() == {"code": "invalid_request"}
+
+        Batch.objects.filter(pk=runs[1].batch_id).update(redacted=True)
+        revoked = web.get(CATALOG, params=opts | {"cursor": cursor})
+        assert revoked.status_code == 409 and revoked.json() == {"code": "page_changed"}
+        (replacement,) = web.get(CATALOG, params=opts).json()["results"]
+        assert replacement["site_epoch"] == sites[2].pk
+        Batch.objects.filter(pk=runs[2].batch_id).update(redacted=True)
+        assert all(
+            row["product"] != stations.pk
+            for row in web.get(CATALOG, params=opts | {"page_size": 100}).json()["results"]
+        )
+
+
+@pytest.mark.parametrize("view", (None, "query_products"))
+def test_catalog_supervised_runtime_keeps_whole_scope_sample_deadline(
+    django_user_model, monkeypatch, view
+):
     from observations import discovery, national_source
+    from observations.models import Product, Source
     from observations.policy import Denied
     from test_s04_national import formal_product
 
     user = django_user_model.objects.create_user("s09-supervised-reader", password="s05-test-only")
-    product = formal_product()
+    if view:
+        Product.objects.create(
+            source=Source.objects.create(namespace="cnemc"),
+            code="station-national-hour",
+            family="S",
+            shape="S",
+            level="station",
+            contract_version="cnemc.hour.v1",
+            source_timezone="Asia/Shanghai",
+        )
+        options = {"view": view}
+    else:
+        options = {"product": formal_product().pk}
     # Rehearse a supervised environment without activating the host-only sample runtime.
     monkeypatch.setattr(discovery, "_sample_runtime", lambda: object())
     original = discovery.ReadContext.scope
@@ -286,7 +436,7 @@ def test_catalog_supervised_runtime_keeps_whole_scope_sample_deadline(
     monkeypatch.setattr(discovery.ReadContext, "scope", scope)
     monkeypatch.setattr(national_source, "check_sample_access", expired)
     with loopback(user) as (web, _):
-        result = web.get(CATALOG, params={"product": product.pk, "page_size": 1})
+        result = web.get(CATALOG, params=options | {"page_size": 1})
     assert result.status_code == 400 and result.json() == {"code": "outside_source_sample"}
     assert scopes and all(ids is None for ids in scopes)
     assert rechecks == [national_source.SAMPLE_DEADLINE]
