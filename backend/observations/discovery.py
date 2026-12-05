@@ -13,6 +13,7 @@ from .cnemc_sources import PROFILES as CURRENT_PRODUCTS
 from .cnemc_sources import city_report
 from .dataset_reads import receipt_credit, uses_batch_source
 from .models import City, Product, SiteEpoch, Station
+from .national_source import _sample_runtime
 from .normalization import INDICATORS, STANDARD_2012, STANDARD_2026, WINDOWS
 from .policy import Denied
 from .projection import originals, publication_receipts
@@ -41,10 +42,57 @@ from .shenzhen_daily import PRODUCT as SHENZHEN_PRODUCT
 from .shenzhen_daily import SOURCE as SHENZHEN_SOURCE
 
 ROUTE = "catalog-objects"
+CATALOG_CANDIDATE_CHUNK = 64
+CATALOG_CANDIDATE_MAX_CHUNKS = 2
 
 
 def candidates(ctx, product, at, lower, limit, entity_ids=None):
     """Take a bounded, authorized prefix per window; merge by stable entity identity."""
+    # Keep whole-scope identity/deadline rechecks in the supervised, time-limited
+    # sandbox; its sample identities can never be made available by this hint.
+    if (
+        entity_ids is not None
+        or product.shape == "D"
+        or (product.source.namespace == "cnemc" and _sample_runtime() is not None)
+    ):
+        return _visible_candidates(ctx, product, at, lower, limit, entity_ids)
+
+    # Logical keys are only a search hint, never a source of visible objects. Use
+    # a bounded identity set for the expensive interval and receipt checks, and
+    # keep scanning when missing/withdrawn rows leave a sparse visible page.
+    keys, _, entity, _, _ = tables(product.level)
+    field = entity + "_id"
+    eligible = (
+        keys.objects.filter(product=product, observed_at_utc__lte=at, retired=False, disputed=False)
+        .order_by(field)
+        .values_list(field, flat=True)
+        .distinct()
+    )
+    result = []
+    chunk = max(CATALOG_CANDIDATE_CHUNK, limit)
+    for _ in range(CATALOG_CANDIDATE_MAX_CHUNKS):
+        ids = list(eligible.filter(**{field + "__gte": lower})[:chunk])
+        if not ids:
+            return result
+        present_windows = set(
+            eligible.filter(**{field + "__in": ids})
+            .order_by()
+            .values_list("window_definition", flat=True)
+            .distinct()
+        )
+        result.extend(
+            _visible_candidates(ctx, product, at, lower, limit - len(result), ids, present_windows)
+        )
+        if len(result) == limit or len(ids) < chunk:
+            return result
+        lower = ids[-1] + 1
+    # Avoid an unbounded series of queries while the product is locked. The
+    # original authorization query returns the exact unscanned suffix.
+    result.extend(_visible_candidates(ctx, product, at, lower, limit - len(result), None))
+    return result
+
+
+def _visible_candidates(ctx, product, at, lower, limit, entity_ids, present_windows=None):
     _, model, entity, _, _ = tables(product.level)
     ref = "key__" + entity + "_id"
     windows = (
@@ -58,6 +106,8 @@ def candidates(ctx, product, at, lower, limit, entity_ids=None):
     )
     selected = {}
     for window in windows:
+        if present_windows is not None and window not in present_windows:
+            continue
         visibility = ctx.scope(
             product,
             INDICATORS[product.shape],
@@ -104,6 +154,8 @@ def candidates(ctx, product, at, lower, limit, entity_ids=None):
             stamp_field = "key__local_report_date"
         else:
             revisions = visibility.revisions().filter(key__observed_at_utc__lte=at)
+            if present_windows is not None:
+                revisions = revisions.filter(**{ref + "__in": entity_ids})
             stamp_field = "key__observed_at_utc"
         # Only AQI can anchor a national snapshot. At the same observed instant,
         # prefer a readable AQI over a pollutant grade before breaking ties by key.
@@ -257,7 +309,7 @@ def station_directories(ctx, city_id, at, size, after, conditions):
 
 @transaction.atomic
 def discover(user_id, query):
-    selectors = {"city", "observation_city", "favorite_city", "favorite_station"}
+    selectors = {"city", "observation_city", "favorite_city", "favorite_station", "site_epochs"}
     values = params(query, {"scope", "product", "at", "page_size", "cursor"} | selectors)
     if len(selectors & values.keys()) > 1:
         raise Denied("invalid_request")
@@ -266,6 +318,15 @@ def discover(user_id, query):
     size = page_size(values)
     requested = instant(values["at"]) if "at" in values else None
     conditions = [selection, synthetic, requested, size]
+    epochs = None
+    if "site_epochs" in values:
+        parts = values["site_epochs"].split(",")
+        if selection is None or len(parts) > 5:
+            raise Denied("invalid_request")
+        epochs = sorted({pk(part) for part in parts})
+        if len(epochs) != len(parts):
+            raise Denied("invalid_request")
+        conditions.extend(("site-epochs", epochs))
     city = pk(values["city"]) if "city" in values else None
     observation_city = pk(values["observation_city"]) if "observation_city" in values else None
     favorite_city = pk(values["favorite_city"]) if "favorite_city" in values else None
@@ -314,6 +375,9 @@ def discover(user_id, query):
             shape__in=("C", "T", "D") if observation_city else ("C", "T", "L"),
             source_id__in=City.objects.filter(pk=city_target).values("source_id"),
         )
+    elif epochs is not None:
+        entity_ids = epochs
+        products = products.filter(level="station", shape__in=("S", "H"))
     elif favorite_station is not None:
         entity_ids = SiteEpoch.objects.filter(station_id=favorite_station).values_list(
             "pk", flat=True

@@ -105,6 +105,8 @@
 
 ### 6.4 获权站址目录发现、精确查询（M02/M06，BG-005/010）
 
+M06 已选站址时，可用 `GET catalog/objects/?product=…&site_epochs=…` 在指定 S/H 产品内核对 1–5 个互不重复的正 int64 站址期（逗号分隔，与其他对象筛选互斥）。返回原 `DiscoveryPage` 的同一可见子集，不把站点 ID 当作站址期；未知或不可见者不返回。游标绑定规范化后的站址期集合。省略筛选时原目录不变。
+
 `GET catalog/objects/` 新增可选 `city=<正 int64>` **目录发现分支**，路径与现有发现共用，原无 `city` 分支及行形状不变。此分支可选 `product,scope,at,page_size,cursor`，F 取 `scope=synthetic`。返回 `{results:[{city:int64,product:int64,synthetic:boolean,station_directory:Href}],page:{page_size:int,next_cursor:string|null}}`。每个可见 S 产品和该城市至多一行，按产品 ID 升序续批。服务端按可信来源、城市归属及对应时刻投影，包含有可信站址但无观测或目录可读但为空的城市，不从 C/T 读数反推 S 目录。无可披露目录（含未知城市）统一 200 空页。`station_directory` 指向 `GET cities/{city}/stations/?product=…`，含域和已选时间依据；前端跟随链接及其原 `at` 续页。产品或目录不可读时按当前范围拒绝，不暴露其他读数或计数。
 
 `GET observations/current/` 请求和零/一行响应沿 §3。以产品形态、`INDICATORS`、`REPORT_KIND/WINDOWS`、指标对应 `standard_series` 联合判定。D 必须 `daily/local_daily/local_report_date`，非 D 用带时区 `observed_at`，H 仅 `hourly_label_unspecified`，滚动窗仅允许 C/S 的 O3，AQI/等级只取 `HJ633-2012/HJ633-2026/unknown`，浓度只取 `not_applicable`。非法组合 `400/invalid_request`，合法可读但无报为 `200 {count:0,results:[],reason:"no_observation_at_time",…}`，争议或质量原因保留其原码。产品或对象不可读仍返回 `403/use_denied`。验仅 S 可见、有目录无观测、可信目录为空、没有可信目录、无 C/T、D 地方日、错误系列与现有发现行兼容。退回已知可读链接，无法发现时不拼接深链。

@@ -14,6 +14,7 @@ from wsgiref.simple_server import WSGIServer, make_server
 import httpx
 import pytest
 from accounts.assigned_permissions import CONFIGURE_SCHEDULE, MAINTAIN_CITY_ALIAS
+from accounts.limits import LIMITS
 from accounts.models import Favorite, GovernanceAction
 from accounts.session_generation import SESSION_GENERATION
 from django.contrib.auth.models import Permission
@@ -26,7 +27,7 @@ from observations.models import StationRevision
 from s02_support import observe_db
 from s05_http import QuietRequestHandler
 from s05_support import candidate, ingest, product, site
-from test_s04_accounts import AUTH, ME, login
+from test_s04_accounts import AUTH, ME, csrf, login
 from test_s05_selection import DETAIL, parent
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -154,6 +155,27 @@ def identities(django_user_model):
     return owner, staff_only, admin, root, password
 
 
+def test_registration_input_csrf_quota_and_duplicate_on_two_connections(
+    web_clients, django_user_model
+):
+    web, peer = web_clients(), web_clients()
+    path = AUTH + "register/"
+    data = {"username": "registration-race", "password": token_urlsafe(24)}
+    denied(web.post(path, json=data), "csrf_failed")
+    for client in (web, peer):
+        client.headers.update(csrf(client))
+    denied(web.post(AUTH + "login/", json={"username": data["username"]}), "invalid_request", 400)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda client: client.post(path, json=data), (web, peer)))
+    ok, duplicate = sorted(responses, key=lambda response: response.status_code)
+    assert json_status(ok, 201) == {"username": data["username"], "role": "USER"}
+    denied(duplicate, "invalid_request", 400)
+    assert django_user_model.objects.filter(username=data["username"]).count() == 1
+    for _ in range(LIMITS["register"] - 2):
+        denied(web.post(path, json={}), "invalid_request", 400)
+    denied(peer.post(path, json={}), "rate_limited", 429)
+
+
 def test_v02_disable_enable_keeps_untouched_old_cookie_invalid(web_clients, identities):
     owner, staff, admin, root, password = identities
     operator = sign_in(web_clients(), admin, password)
@@ -180,6 +202,7 @@ def test_v02_disable_enable_keeps_untouched_old_cookie_invalid(web_clients, iden
     denied(staff_web.post(route, json=payload), "permission_denied")
     denied(operator.post(destination(admin), json=payload), "permission_denied")
     denied(operator.post(destination(root), json=payload), "permission_denied")
+    denied(operator.get(destination(root)), "permission_denied")
     assert observed(owner) == before
     assert GovernanceAction.objects.count() == 0
 

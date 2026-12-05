@@ -586,6 +586,15 @@
           },
           {
             "in": "query",
+            "name": "site_epochs",
+            "description": "需指定 product。逗号分隔的 1–5 个不同正 int64 站址期，仅在该 S/H 产品原可读目录内筛选；与其他城市或站点筛选器互斥。",
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "in": "query",
             "name": "favorite_city",
             "description": "仅列此城市 ID 的可读 C、T、L 候选；与其他城市或站点筛选器互斥。",
             "schema": {

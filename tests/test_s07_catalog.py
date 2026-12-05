@@ -1,17 +1,19 @@
 """Session-authenticated directory, site evidence and collection status projections."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Event
 
 import pytest
-from collection.admission import cell_key
-from django.db import connection
+from collection.admission import cell_key, lock_job
+from django.db import OperationalError, connection, transaction
 from django.utils import timezone
 from legacy_receipts import grant_count
 from observations.models import Batch, City, Receipt, StationIdentifier
 from observations.normalization import STANDARD_2012, STANDARD_2026
 from s02_support import START, create_product, create_site
-from s05_http import loopback
+from s05_http import TRACE_HEADER, loopback
 from s05_support import candidate
 from s07_contract import Witness
 from v4_collection_f import collect, collection_product, collection_run, collection_window
@@ -64,6 +66,23 @@ def test_catalog_discovers_only_attributable_references(django_user_model):
             },
         )
         assert mixed.status_code == 400 and mixed.json()["code"] == "invalid_request"
+        scoped = {"scope": "synthetic", "product": product.pk, "page_size": 1}
+        for epochs, wanted in (
+            (str(visible.pk), [one]),
+            (f"{hidden.pk},{visible.pk}", [one]),
+            (str(hidden.pk), []),
+            (str(hidden.pk + 9999), []),
+        ):
+            page = web.get(CATALOG, params=scoped | {"site_epochs": epochs})
+            assert page.status_code == 200 and page.json()["results"] == wanted
+        for bad in (
+            {"scope": "synthetic", "site_epochs": visible.pk},
+            scoped | {"site_epochs": "1,2,3,4,5,6"},
+            scoped | {"site_epochs": "1,1"},
+            scoped | {"site_epochs": "0"},
+            scoped | {"site_epochs": "1,", "favorite_station": visible.station_id},
+        ):
+            assert web.get(CATALOG, params=bad).status_code == 400
         assert web.get(CATALOG).json()["results"] == []
         assert web.get(one["link"]).json()["site_epoch"] == visible.pk
         assert web.get(one["history_link"]).json()["results"][0]["site_epoch"] == visible.pk
@@ -82,6 +101,195 @@ def test_catalog_discovers_only_attributable_references(django_user_model):
             == web.get(CATALOG, params={"scope": "synthetic", "product": product.pk + 9999}).json()
         )
     assert grant_count() == 0
+
+
+def test_site_epoch_directory_cursor_is_bound_to_the_requested_set(django_user_model):
+    user = django_user_model.objects.create_user("s09-epoch-reader", password="s05-test-only")
+    product = collection_product()
+    sites = [create_site(product, code=c) for c in ("001", "002", "003")]
+    for code, site in zip(("001", "002", "003"), sites, strict=True):
+        job, window = collection_window(user, product, site.city, START)
+        collect(job, window, [(site, candidate(product, code))], timezone.now())
+    first, second, unrelated = [site.pk for site in sites]
+    with loopback(user) as (web, _):
+        opts = {"scope": "synthetic", "product": product.pk, "page_size": 1}
+        page = web.get(CATALOG, params=opts | {"site_epochs": f"{second},{first}"}).json()
+        assert [row["site_epoch"] for row in page["results"]] == [first]
+        cursor = page["page"]["next_cursor"]
+        assert cursor
+        continuation = opts | {"cursor": cursor}
+        same = web.get(CATALOG, params=continuation | {"site_epochs": f"{first},{second}"}).json()
+        assert [row["site_epoch"] for row in same["results"]] == [second]
+        assert same["page"]["next_cursor"] is None
+        assert web.get(CATALOG, params=continuation).status_code == 400
+        changed = web.get(CATALOG, params=continuation | {"site_epochs": f"{first},{unrelated}"})
+        assert changed.status_code == 400
+
+
+def test_wide_catalog_scans_sparse_candidates_and_rechecks_anchor(django_user_model, monkeypatch):
+    from observations import discovery
+
+    user = django_user_model.objects.create_user("s09-wide-reader", password="s05-test-only")
+    product = collection_product()
+    inputs = (
+        ("001", START, False),
+        ("002", START, True),
+        ("003", START + HOUR, False),
+        ("004", START, False),
+        ("005", START, False),
+        ("006", START, True),
+    )
+    sites, runs = [], []
+    for code, stamp, redacted in inputs:
+        site = create_site(product, code=code)
+        job, window = collection_window(user, product, site.city, stamp)
+        run = collect(job, window, [(site, candidate(product, code, at=stamp))], timezone.now())
+        if redacted:
+            Batch.objects.filter(pk=run.batch_id).update(redacted=True)
+        sites.append(site.pk)
+        runs.append(run)
+
+    # Use small logical chunks to put the visible continuation across a sparse boundary.
+    monkeypatch.setattr(discovery, "CATALOG_CANDIDATE_CHUNK", 2)
+    with loopback(user) as (web, _):
+        opts = {
+            "scope": "synthetic",
+            "product": product.pk,
+            "page_size": 1,
+            "at": START.isoformat(),
+        }
+        seen = []
+        cursor = None
+        for expected in [sites[0], sites[3], sites[4]]:
+            page = web.get(CATALOG, params=opts | ({"cursor": cursor} if cursor else {}))
+            assert page.status_code == 200
+            data = page.json()
+            (row,) = data["results"]
+            assert row["site_epoch"] == expected
+            assert row["observed_at"].replace("Z", "+00:00") == START.isoformat()
+            assert row["attribution"].startswith("S03")
+            cursor = data["page"]["next_cursor"]
+            seen.append(cursor)
+        assert seen[0] and seen[1] and seen[0] != seen[1] and seen[2] is None
+
+        Batch.objects.filter(pk=runs[0].batch_id).update(redacted=True)
+        changed = web.get(CATALOG, params=opts | {"cursor": seen[0]})
+        assert changed.status_code == 409 and changed.json() == {"code": "page_changed"}
+
+
+def test_catalog_caps_sparse_preflight_and_falls_back_to_original_suffix(
+    django_user_model, monkeypatch
+):
+    from observations import discovery
+
+    user = django_user_model.objects.create_user("s09-sparse-reader", password="s05-test-only")
+    product = collection_product()
+    keys, _, _, _, _ = discovery.tables(product.level)
+    for i in range(13):
+        code = f"{i:03d}"
+        site = create_site(product, code)
+        job, window = collection_window(user, product, site.city, START)
+        run = collect(job, window, [(site, candidate(product, code))], timezone.now())
+        if i < 12:
+            Batch.objects.filter(pk=run.batch_id).update(redacted=True)
+    last_site, last_batch = site, run.batch_id
+    assert keys.objects.filter(product=product).count() == 13
+
+    sibling = collection_product("C")
+    arrived, release = Event(), Event()
+    visits = []
+    visible = discovery._visible_candidates
+    monkeypatch.setattr(discovery, "CATALOG_CANDIDATE_CHUNK", 3)
+
+    def observe(ctx, product, at, lower, limit, ids, *hint):
+        visits.append((lower, None if ids is None else len(ids)))
+        if ids is None and not release.is_set():
+            arrived.set()
+            assert release.wait(5)
+        return visible(ctx, product, at, lower, limit, ids, *hint)
+
+    def old(ctx, product, at, lower, limit, entity_ids):
+        return visible(ctx, product, at, lower, limit, entity_ids)
+
+    def matches(web, records, opts, label):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(discovery, "candidates", old)
+            prior = web.get(CATALOG, params=opts, headers={TRACE_HEADER: label + "-old"})
+        assert prior.status_code == 200 and prior.json()["page"]["next_cursor"] is None
+        visits.clear()
+        if not release.is_set():
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(web.get, CATALOG, params=opts, headers={TRACE_HEADER: label})
+                try:
+                    assert arrived.wait(5), (
+                        "fallback did not happen within the fixed preflight limit"
+                    )
+                    same = {"scope": "synthetic", "page_size": "1", "product": str(sibling.pk)}
+                    assert discovery.discover(user.pk, same)["results"] == []
+                    with pytest.raises(OperationalError) as failure, transaction.atomic():
+                        with connection.cursor() as cursor:
+                            cursor.execute("SET LOCAL lock_timeout = '150ms'")
+                        lock_job(job.pk)
+                    assert failure.value.__cause__.sqlstate == "55P03"
+                finally:
+                    release.set()
+                result = pending.result(timeout=5)
+        else:
+            result = web.get(CATALOG, params=opts, headers={TRACE_HEADER: label})
+        assert result.status_code == 200 and result.json() == prior.json()
+        assert [count for _, count in visits] == [3, 3, None]
+        assert visits[0][0] == 0 < visits[1][0] < visits[2][0]
+        assert len(records[label].queries) <= len(records[label + "-old"].queries) + 16
+        assert len(records[label].sqlstates) == 0
+        return result.json()["results"]
+
+    monkeypatch.setattr(discovery, "_visible_candidates", observe)
+    with loopback(user) as (web, records):
+        opts = {
+            "scope": "synthetic",
+            "product": product.pk,
+            "page_size": 1,
+            "at": START.isoformat(),
+        }
+        (last,) = matches(web, records, opts, "last-visible")
+        assert last["site_epoch"] == last_site.pk
+        with transaction.atomic():
+            # The writer can acquire the same dependency once the catalog transaction ends.
+            assert lock_job(job.pk).pk == job.pk
+        Batch.objects.filter(pk=last_batch).update(redacted=True)
+        assert matches(web, records, opts, "all-withdrawn") == []
+
+
+def test_catalog_supervised_runtime_keeps_whole_scope_sample_deadline(
+    django_user_model, monkeypatch
+):
+    from observations import discovery, national_source
+    from observations.policy import Denied
+    from test_s04_national import formal_product
+
+    user = django_user_model.objects.create_user("s09-supervised-reader", password="s05-test-only")
+    product = formal_product()
+    # Rehearse a supervised environment without activating the host-only sample runtime.
+    monkeypatch.setattr(discovery, "_sample_runtime", lambda: object())
+    original = discovery.ReadContext.scope
+    scopes, rechecks = [], []
+
+    def scope(ctx, product, indicators, ids=None, **options):
+        scopes.append(ids)
+        ctx._sample_deadlines.add(national_source.SAMPLE_DEADLINE)
+        return original(ctx, product, indicators, ids, **options)
+
+    def expired(deadline):
+        rechecks.append(deadline)
+        raise Denied("outside_source_sample")
+
+    monkeypatch.setattr(discovery.ReadContext, "scope", scope)
+    monkeypatch.setattr(national_source, "check_sample_access", expired)
+    with loopback(user) as (web, _):
+        result = web.get(CATALOG, params={"product": product.pk, "page_size": 1})
+    assert result.status_code == 400 and result.json() == {"code": "outside_source_sample"}
+    assert scopes and all(ids is None for ids in scopes)
+    assert rechecks == [national_source.SAMPLE_DEADLINE]
 
 
 def test_coordinates_require_confirmed_crs_and_attributable_source(django_user_model):

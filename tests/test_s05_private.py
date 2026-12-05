@@ -421,13 +421,84 @@ def test_v18_cleanup_expired_metadata(users):
         created_at=now - timedelta(seconds=2), expires_at=now - timedelta(seconds=1)
     )
     SavedQuery.objects.filter(pk=saved["id"]).update(baseline_until=now - timedelta(seconds=1))
+    metadata = check(web.get(EXPORTS + ticket["id"] + "/" + SCOPE), 200)
+    assert metadata["id"] == ticket["id"] and metadata["kind"] == "detail"
     assert check(csv_response(web, ticket), 410) == {"code": "expired"}
     expire_research()
+    assert check(web.get(EXPORTS + ticket["id"] + "/" + SCOPE), 404) == {"code": "not_found"}
     assert check(csv_response(web, ticket), 404) == {"code": "not_found"}
     assert csv_response(web, current).status_code == 200
     stored = SavedQuery.objects.get(pk=saved["id"])
     assert (stored.baseline, stored.baseline_basis, stored.baseline_until) == ("", [], None)
     assert stored.owner == owner and stored.title == saved["title"]
+    rerun = check(post(web, SAVED + saved["id"] + "/run/" + SCOPE, {}), 200)
+    assert rerun["state"] == "baseline_unavailable" and rerun["result"]["input_version"]
+
+
+def test_private_lists_page_only_the_current_accounts_rows(users):
+    op, owner, other = users
+    web, peer = login(owner), login(other)
+    p = product("private-pages", "C")
+    target = city(p)
+    ingest(op, p, [candidate(p)])
+    query = parent(p, [target], method="statistics")
+    _, group = read_version(web, parent(p, [target]))
+
+    def create(path, client):
+        if path == SAVED:
+            return create_plan(client, query)["id"]
+        return check(prepare_csv(client, group), 201)["id"]
+
+    for path in (SAVED, EXPORTS):
+        first, peer_id, second = create(path, web), create(path, peer), create(path, web)
+        params = {"scope": "synthetic", "page_size": 1}
+        page = check(web.get(path, params), 200)
+        assert [row["id"] for row in page["results"]] == [second]
+        cursor = page["page"]["next_cursor"]
+        assert cursor
+        rest = check(web.get(path, params | {"cursor": cursor}), 200)
+        assert [row["id"] for row in rest["results"]] == [first]
+        assert rest["page"]["next_cursor"] is None
+        peer_page = check(peer.get(path, params), 200)
+        assert [row["id"] for row in peer_page["results"]] == [peer_id]
+        assert peer_page["page"]["next_cursor"] is None
+        assert check(peer.get(path, params | {"cursor": cursor}), 400) == {"code": "invalid_cursor"}
+        assert check(web.get(path, params | {"cursor": cursor, "scope": "formal"}), 400) == {
+            "code": "invalid_cursor"
+        }
+        item = path + first + "/"
+        if path == SAVED:
+            assert check(post(peer, item + "run/" + SCOPE, {}), 404) == {"code": "not_found"}
+            patch = {"intent_revision": 1, "title": "another title"}
+            assert check(peer.patch(item + SCOPE, patch, content_type="application/json"), 404) == {
+                "code": "not_found"
+            }
+        assert check(peer.delete(item + SCOPE), 404) == {"code": "not_found"}
+        assert check(web.get(item + SCOPE), 200)["id"] == first
+
+
+def test_export_rate_and_active_quota_are_separate_and_owner_scoped(users):
+    op, owner, other = users
+    web, peer = login(owner), login(other)
+    p = product("private-quota", "C")
+    target = city(p)
+    ingest(op, p, [candidate(p)])
+    _, group = read_version(web, parent(p, [target]))
+    tickets = ExportTicket.objects.filter(owner=owner)
+    for _ in range(research_exports.TICKET_RATE):
+        check(prepare_csv(web, group), 201)
+    assert check(prepare_csv(web, group), 429) == {"code": "rate_limited"}
+    assert tickets.count() == research_exports.TICKET_RATE
+    # Age issuance times in this disposable database, keeping the tickets active.
+    for _ in range(research_exports.TICKET_LIMIT - research_exports.TICKET_RATE):
+        tickets.update(created_at=clock() - timedelta(minutes=2))
+        check(prepare_csv(web, group), 201)
+    assert check(prepare_csv(web, group), 429) == {"code": "rate_limited"}
+    assert tickets.count() == research_exports.TICKET_LIMIT
+    check(prepare_csv(peer, group), 201)
+    expired = tickets.order_by("created_at").first()
+    tickets.filter(pk=expired.pk).update(expires_at=clock() - timedelta(seconds=1))
+    check(prepare_csv(web, group), 201)
 
 
 def reject(response, status=403, code="use_denied"):
