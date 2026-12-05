@@ -14,10 +14,11 @@ from django.db import connection
 from django.db.models import Exists, OuterRef
 from django.db.models.expressions import RawSQL
 
+from .cnemc_sources import city_report
 from .dataset_reads import collection_runs, directory_rows, uses_batch_source
 from .models import CityIdentifier, Product, SiteEpoch, StationIdentifier
 from .normalization import WINDOWS
-from .policy import Denied, actor, clock
+from .policy import Denied, actor, clock, share_row_ids
 from .revisions import tables
 
 TICK = timedelta(microseconds=1)
@@ -102,16 +103,18 @@ def midnight(day, zone):
 
 
 class ReadContext:
-    def __init__(self, user_id, product_ids, synthetic):
+    def __init__(self, user_id, product_ids, synthetic, *, shared_lock=False):
         if not connection.in_atomic_block:
             raise RuntimeError("an observation read requires a transaction")
         ids = set(product_ids)
+        products = Product.objects.filter(pk__in=ids, synthetic=synthetic)
+        if shared_lock:
+            locked = share_row_ids(products)
+            products = products.filter(pk__in=locked)
+        else:
+            products = products.select_for_update(of=("self",))
         self.products = {
-            p.pk: p
-            for p in Product.objects.select_for_update(of=("self",))
-            .select_related("source", "source_reference")
-            .filter(pk__in=ids, synthetic=synthetic)
-            .order_by("pk")
+            p.pk: p for p in products.select_related("source", "source_reference").order_by("pk")
         }
         if ids != self.products.keys():
             raise Denied()
@@ -178,6 +181,18 @@ class ReadContext:
                 (entity, code, geo, period.lower, period.upper)
                 for entity, code, geo, period in self._identity_rows(product, codes, *fields)
             ]
+            if city_report(product):
+                from collection.report_cities import report_items
+
+                daily = report_items(product)
+                if ids is not None:
+                    daily = daily.filter(report_city_id__in=ids)
+                zone = ZoneInfo(product.source_timezone)
+                for city, code, geo, day in daily.values_list(
+                    "report_city_id", "object_code", "report_city__geography", "local_report_date"
+                ).distinct():
+                    start = datetime.combine(day, time.min, zone)
+                    rows.append((city, code, geo, start, start + timedelta(days=1)))
         else:
             epochs = SiteEpoch.objects.filter(
                 city__source_id=product.source_id, station__source_id=product.source_id

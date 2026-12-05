@@ -1,4 +1,4 @@
-"""The reviewed CNEMC hourly request contracts and local field projections."""
+"""The reviewed CNEMC request contracts and local field projections."""
 
 import re
 from dataclasses import dataclass, replace
@@ -12,22 +12,37 @@ from observations.normalization import (
     INDICATORS,
     ProductProfile,
     Rejected,
+    normalize_time,
 )
 from observations.normalization import (
     standard as check_standard,
 )
+from samples.normalization import parse_time
 
 from . import transport, wire
 from .contract import Contract
 from .transport import WireError
 
 VERSION = "cnemc.hour.v1"
+DAILY_VERSION = "cnemc.day.v1"
 ORIGIN = "https://air.cnemc.cn:18007"
 TIMEZONE = "Asia/Shanghai"
 MAX_CODES = 2048
+RECENT_REPORT_DAYS = 14
+DAY_COLUMNS = {
+    "AQI": "AQI",
+    "PM2.5": "PM2_5_24h",
+    "PM10": "PM10_24h",
+    "SO2": "SO2_24h",
+    "NO2": "NO2_24h",
+    "CO": "CO_24h",
+    "O3": "O3_8h_24h",
+}
 PRODUCTS = MappingProxyType(
     {
         "city-list-hour": "A01",
+        "city-list-day": "A02",
+        "city-trend-day": "A06",
         "city-live-hour": "A03",
         "station-city-hour": "A04",
         "city-trend-hour": "A05",
@@ -56,6 +71,9 @@ ENDPOINTS = MappingProxyType(
         "A01": _endpoint(
             "L", "GET", "/CityData/GetAllCityRealTimeAQIModels", None, 2**20, 512, nationwide=True
         ),
+        "A02": Endpoint(
+            "GET", "/CityData/GetAllCityDayAQIModels", None, 2**20, 512, ("AQI",), "D", True
+        ),
         "A03": _endpoint("C", "POST", "/CityData/GetAQIDataPublishLiveInfo", "cityCode", 2**16, 1),
         "A04": _endpoint("S", "GET", "/CityData/GetAQIDataPublishLive", "cityName", 2**19, 256),
         "A05": _endpoint(
@@ -75,6 +93,14 @@ ENDPOINTS = MappingProxyType(
             2048,
             nationwide=True,
         ),
+        "A06": _endpoint(
+            "D",
+            "POST",
+            "/HourChangesPublish/GetCityDayAqiHistoryByCondition",
+            "citycode",
+            2**17,
+            48,
+        ),
         "A10": _endpoint(
             "S",
             "POST",
@@ -89,7 +115,7 @@ ENDPOINTS = MappingProxyType(
 )
 
 
-def fetch(endpoint, city_code, city_name, target, *, synthetic):
+def fetch(endpoint, city_code, city_name, target, *, synthetic, reserved_until=None):
     contract = ENDPOINTS.get(endpoint)
     if contract is None:
         raise WireError("unregistered_profile")
@@ -122,11 +148,13 @@ def fetch(endpoint, city_code, city_name, target, *, synthetic):
             params[contract.parameter] = code
     except (ValueError, OverflowError):
         raise WireError("invalid_target") from None
-    return transport.request(contract, origin, params, content, headers)
+    return transport.request(
+        contract, origin, params, content, headers, reserved_until=reserved_until
+    )
 
 
 def observation_profile(shape, source_timezone, standard):
-    """Validate the hourly profile and return its optional source-local standard period."""
+    """Validate the product profile and its optional source-local standard period."""
     if source_timezone != TIMEZONE:
         raise WireError("unregistered_profile")
     standard = {} if standard is None else standard
@@ -162,8 +190,8 @@ def observation_profile(shape, source_timezone, standard):
         shape,
         source_timezone,
         "cnemc_source_local_label",
-        "hourly_label_unspecified",
-        rule_version=VERSION,
+        "local_daily" if shape == "D" else "hourly_label_unspecified",
+        rule_version=DAILY_VERSION if shape == "D" else VERSION,
         standard_series=series,
         standard_basis=basis,
         standard_evidence=evidence,
@@ -177,7 +205,23 @@ def observation_profile(shape, source_timezone, standard):
     return profile, period
 
 
-def _time(profile, raw):
+def _time(profile, raw, *, epoch_day=False):
+    if profile.shape == "D":
+        label = raw.get("TimePoint")
+        stamp = _daily_label(wire._source_time(profile, label)[0] if epoch_day else label)
+        display = raw.get("TimePointStr")
+        if isinstance(display, str):
+            if epoch_day and wire.DOTNET.fullmatch(display):
+                other = _daily_label(wire._source_time(profile, display)[0])
+            elif wire.ISO_LABEL.match(display):
+                other = _daily_label(display)
+            elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", display):
+                other = display
+            else:
+                other = stamp  # Short presentation labels do not identify a report day.
+            if other != stamp:
+                raise Rejected("source_time_conflict")
+        return stamp, replace(normalize_time(profile, stamp), source_time=label)
     stamp, observed, _ = wire._time(profile, raw)
     # Some arrays provide a full local label in addition to epoch milliseconds.
     display = raw.get("TimePointStr")
@@ -189,6 +233,20 @@ def _time(profile, raw):
         if wire.normalize_time(profile, label).observed_at_utc != observed.observed_at_utc:
             raise Rejected("source_time_conflict")
     return stamp, observed
+
+
+def _daily_label(raw):
+    if not isinstance(raw, str):
+        raise Rejected("invalid_time")
+    try:
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T00:00:00", raw):
+            return date.fromisoformat(raw[:10]).isoformat()
+        local = parse_time(raw).astimezone(ZoneInfo(TIMEZONE))
+    except (ValueError, OverflowError):
+        raise Rejected("invalid_time") from None
+    if local.hour or local.minute or local.second or local.microsecond:
+        raise Rejected("invalid_time")
+    return local.date().isoformat()
 
 
 def _included(selection, contract):
@@ -241,15 +299,27 @@ def parse(
         raise WireError("invalid_shape", responded=True)
     if len(payload) > contract.max_rows:
         raise WireError("response_too_many_rows", responded=True)
-    check_all_times = contract.exact or single_release
-    if single_release and not payload:
+    daily = contract.shape == "D"
+    rolling_day = endpoint == "A06"
+    check_all_times = contract.exact or single_release or daily
+    if (single_release or daily and not rolling_day) and not payload:
         raise WireError("exact_target_mismatch", responded=True)
-    if check_all_times and end != start + timedelta(hours=1):
+    if daily:
+        day = normalize_time(profile, start.astimezone(ZoneInfo(TIMEZONE)).date().isoformat())
+        until = (
+            day.window_start + timedelta(days=RECENT_REPORT_DAYS) if rolling_day else day.window_end
+        )
+        if (start, end) != (day.window_start, until) or end > fetched_at:
+            raise WireError("invalid_target", responded=True)
+        if rolling_day and (not city_code or not city_name):
+            raise WireError("invalid_target", responded=True)
+    elif check_all_times and end != start + timedelta(hours=1):
         raise WireError("invalid_target", responded=True)
 
     selected = []
     issues = set()
     trend_slots = set()
+    release_start = None
     rejected = []
     for ordinal, raw in enumerate(payload, 1):
         if not isinstance(raw, dict):
@@ -262,10 +332,31 @@ def parse(
         # Finish validation before handing any observation to the writer.
         if check_all_times:
             try:
-                stamp, observed = _time(profile, raw)
+                stamp, observed = _time(profile, raw, epoch_day=rolling_day)
             except Rejected as exc:
                 raise WireError(exc.code, responded=True) from None
-            if observed.observed_at_utc != start:
+            if rolling_day:
+                try:
+                    packet_city, _, _, _ = wire._identity("D", raw, city_code, city_name)
+                except Rejected as exc:
+                    raise WireError(exc.code, responded=True) from None
+                if packet_city != city_code:
+                    raise WireError("city_mismatch", responded=True)
+                if observed.window_end > end:
+                    raise WireError("exact_target_mismatch", responded=True)
+            elif daily:
+                if release_start is None:
+                    release_start = observed.window_start
+                if observed.window_start != release_start or release_start > start:
+                    raise WireError("exact_target_mismatch", responded=True)
+                if release_start < start:
+                    # A stale release is just a gap only if the whole packet is a city report.
+                    try:
+                        wire._identity(contract.shape, raw, city_code, city_name)
+                    except Rejected as exc:
+                        raise WireError(exc.code, responded=True) from None
+                    continue
+            elif observed.observed_at_utc != start:
                 raise WireError("exact_target_mismatch", responded=True)
         wire_code = raw.get("StationCode" if contract.shape == "S" else "CityCode")
         try:
@@ -297,7 +388,7 @@ def parse(
             issues.add(exc.code)
             rejected.append((ordinal, exc.code))
             continue
-        at = observed.observed_at_utc
+        at = observed.window_start if daily else observed.observed_at_utc
         if contract.shape == "T":
             trend_slots.add(at)
             if len(trend_slots) > 24:
@@ -308,6 +399,8 @@ def parse(
         if indicators:
             selected.append((ordinal, identity, stamp, observed, raw, indicators))
 
+    if endpoint == "A02" and release_start < start:
+        raise WireError("report_not_published", responded=True)
     rows = []
     unverified = replace(
         profile, standard_series="unknown", standard_basis="unknown", standard_evidence=""
@@ -333,7 +426,8 @@ def parse(
             if indicator not in indicators:
                 continue
             key = indicator.replace(".", "_")
-            reading = {key: raw[key]} if key in raw else {}
+            column = DAY_COLUMNS[indicator] if rolling_day else key
+            reading = {key: raw[column]} if column in raw else {}
             if indicator == "AQI" and description:
                 reading["Quality"] = description
             fields.append(
@@ -359,5 +453,10 @@ def parse(
                 ordinal,
             )
         )
-    rows.sort(key=lambda row: (row.time.observed_at_utc, row.object_code))
+    rows.sort(
+        key=lambda row: (
+            row.time.local_report_date if daily else row.time.observed_at_utc,
+            row.object_code,
+        )
+    )
     return wire.Parsed(tuple(rows), tuple(sorted(issues)), tuple(rejected))

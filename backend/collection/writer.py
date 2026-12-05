@@ -7,7 +7,7 @@ from datetime import timedelta
 from django.db import transaction
 from observations import revisions
 from observations.catalog import resolve, resolve_city
-from observations.models import Batch, QualityIssue, Receipt
+from observations.models import Batch, City, QualityIssue, Receipt
 from observations.policy import Denied, Scope, clock
 from observations.quality_events import record_run_issue
 
@@ -29,11 +29,25 @@ class Cell:
     values: list
 
 
-def identify(run, row, *, for_write=False):
+def identify(run, row, *, for_write=False, report_city_id=None):
     p = run.job.product
     t = row.time
+    if run.endpoint == "A06":
+        from .report_cities import rolling_city
+
+        return rolling_city(run, row)
+    if run.endpoint == "A02":
+        city = City.objects.filter(pk=report_city_id, source_id=p.source_id, name=row.area).first()
+        if city is None:
+            raise Denied("city_identity_conflict")
+        return city, city.geography
     entity, geo = resolve(
-        p, row.object_code, t.observed_at_utc, t.window_start, t.window_end, for_write=for_write
+        p,
+        row.object_code,
+        t.observed_at_utc or t.window_start,
+        t.window_start,
+        t.window_end,
+        for_write=for_write,
     )
     city = entity.city if p.level == "station" else entity
     if (run.job.city_id and city.pk != run.job.city_id) or city.name != row.area:
@@ -70,6 +84,8 @@ def batch_for(run):
 def manifest(run_id, owner, parsed):
     run = locked(run_id)
     fence(run, owner)
+    if run.reason == "compare_hour":
+        raise Denied("comparison_read_only")
     authorized(run)
     if run.request_state != "responded" or run.manifest_count is not None:
         raise Denied("invalid_manifest")
@@ -77,6 +93,7 @@ def manifest(run_id, owner, parsed):
     problems = set(parsed.issues)
     rejected = defaultdict(list)
     current_station = uses_current_station_catalog(run)
+    report_cities = {}
     city_conflicts = (
         register_current_cities(run, parsed.rows)
         if run.job.product.national_publication or (current_station and run.endpoint == "A07")
@@ -85,6 +102,10 @@ def manifest(run_id, owner, parsed):
     station_conflicts = (
         register_current_stations(run, parsed.rows, city_conflicts) if current_station else {}
     )
+    if run.endpoint == "A02":
+        from .report_cities import bind_report_cities
+
+        report_cities, city_conflicts = bind_report_cities(run, parsed.rows)
     for ordinal, reason in parsed.rejected_rows:
         rejected[reason].append(ordinal)
     from observations.national_source import local_sample
@@ -94,7 +115,7 @@ def manifest(run_id, owner, parsed):
         try:
             if issue := station_conflicts.get(row.object_code) or city_conflicts.get(row.city_code):
                 raise Denied(issue)
-            entity, _ = identify(run, row)
+            entity, _ = identify(run, row, report_city_id=report_cities.get(row.object_code))
         except Denied as exc:
             if run.job.product.shape == "C":
                 raise WireError(exc.code, responded=True) from None
@@ -105,7 +126,9 @@ def manifest(run_id, owner, parsed):
         for value in row.fields:
             if sample_aqi_only and value.indicator != "AQI":
                 continue
-            key = cell_key(entity.pk, row.time.observed_at_utc, value.indicator)
+            key = cell_key(
+                entity.pk, row.time.local_report_date or row.time.observed_at_utc, value.indicator
+            )
             if run.window.expected is not None and key not in run.window.expected:
                 # S03 fixture profiles use the roster as their processing selector. CNEMC
                 # already projected the separate, frozen processing selection in parse().
@@ -152,12 +175,14 @@ def chunks(cells):
 
 
 def metadata(product, data, row):
-    from observations.cnemc_sources import beijing_sample
+    from observations.cnemc_sources import beijing_sample, report_statistic
     from observations.national_source import local_sample
 
     if local_sample(product.source_reference) or beijing_sample(product.source_reference):
         return None  # Canonical times and normalized measurements suffice for these samples.
     values = {"source_time": data.time.source_time}
+    if statistic := report_statistic(product, data.indicator):
+        values["report_statistic"] = statistic
     if data.indicator == "AQI":
         values.update(
             source_description=data.source_description,
@@ -170,7 +195,7 @@ def metadata(product, data, row):
 def write_cell(ctx, run, cell, ordinal):
     row = cell.row
     field = cell.values[0][1]
-    entity, geo = identify(run, row, for_write=True)
+    entity, geo = identify(run, row, for_write=True, report_city_id=cell.entity_id)
     if entity.pk != cell.entity_id:
         raise Denied("identity_changed")
     good = [(r, m.data) for r, m in cell.values if m.data is not None]
@@ -188,6 +213,8 @@ def write_cell(ctx, run, cell, ordinal):
         object_code=row.object_code,
         indicator=field.indicator,
         observed_at=row.time.observed_at_utc,
+        local_report_date=row.time.local_report_date,
+        report_city_id=entity.pk if row.time.local_report_date else None,
         owner=run.owner,
         generation=run.generation,
         accepted=accepted,
@@ -197,7 +224,11 @@ def write_cell(ctx, run, cell, ordinal):
     for code in sorted({m.issue for _, m in cell.values if m.data is None and m.issue}):
         record_run_issue(run, code, scope, item=item, batch=ctx.batch, rule=1)
     for r, data in good:
-        if r != row and identify(run, r, for_write=True)[0].pk != cell.entity_id:
+        if (
+            r != row
+            and identify(run, r, for_write=True, report_city_id=cell.entity_id)[0].pk
+            != cell.entity_id
+        ):
             raise Denied("identity_changed")
         details = metadata(ctx.product, data, r)
         # Original representations and optional source text belong to this reading.
@@ -207,7 +238,7 @@ def write_cell(ctx, run, cell, ordinal):
             source_description="",
             time=replace(
                 data.time,
-                source_time=data.time.observed_at_utc.isoformat(),
+                source_time=(data.time.local_report_date or data.time.observed_at_utc).isoformat(),
                 timezone_basis=(
                     data.time.timezone_basis if run.endpoint else "fixture_source_label"
                 ),
@@ -274,6 +305,8 @@ def summarize(run, response_anomaly):
 def commit_chunk(run_id, owner, cells, ordinal, last, *, response_anomaly):
     run = locked(run_id)
     fence(run, owner)
+    if run.reason == "compare_hour":
+        raise Denied("comparison_read_only")
     authorized(run)
     if run.request_state != "responded" or run.manifest_count is None:
         raise Denied("invalid_manifest")

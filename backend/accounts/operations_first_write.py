@@ -89,7 +89,13 @@ class FirstWrite:
             return set()
         accepted = bounded(
             items.values(
-                "id", "item_key", "object_code", "indicator", "observed_at", "run__batch_id"
+                "id",
+                "item_key",
+                "object_code",
+                "indicator",
+                "observed_at",
+                "local_report_date",
+                "run__batch_id",
             ),
             MAX_KEYS,
         )
@@ -112,6 +118,7 @@ class FirstWrite:
             key_fields + "object_code",
             key_fields + "indicator",
             key_fields + "observed_at_utc",
+            key_fields + "local_report_date",
         )
         for (
             item_id,
@@ -124,6 +131,7 @@ class FirstWrite:
             code,
             ind,
             at,
+            report_day,
         ) in bounded(rows):
             item = by_id[item_id]
             if (
@@ -134,9 +142,10 @@ class FirstWrite:
                 or key is None
                 or code != item["object_code"]
                 or ind != item["indicator"]
-                or at is None
+                or (at is None) == (report_day is None)
                 or at != item["observed_at"]
-                or cell_key(entity, at, ind) != item["item_key"]
+                or report_day != item["local_report_date"]
+                or cell_key(entity, report_day or at, ind) != item["item_key"]
             ):
                 raise Unproved
             lineage.add(item_id)

@@ -53,6 +53,24 @@ def register_current_cities(run, rows):
                     names[code] = {identity.city.name}
                     break
     cities, identities = [], []
+    # An hourly publication establishes a new hourly period using its own code/name.
+    # Reuse the City where a prior report already recorded the same pair.
+    day_cities = defaultdict(set)
+    unmatched = names.keys() - existing.keys()
+    if unmatched:
+        from .models import RunItem
+
+        reports = RunItem.objects.filter(
+            run__endpoint="A02",
+            window__product__source=source,
+            report_city__source=source,
+            object_code__in=unmatched,
+            local_report_date__isnull=False,
+        )
+        for code, city_id, name in reports.values_list(
+            "object_code", "report_city_id", "report_city__name"
+        ).distinct():
+            day_cities[(code, name)].add(city_id)
     for code, labels in names.items():
         label = next(iter(labels))
         match_codes = known_names.get(label) or name_codes[label]
@@ -87,8 +105,15 @@ def register_current_cities(run, rows):
                 if changes:
                     identity.save(update_fields=changes)
             continue
-        city = City(source=source, name=label, geography=code)
-        cities.append(city)
+        known_ids = day_cities[(code, label)]
+        if len(known_ids) > 1:
+            issues[code] = "city_identity_conflict"
+            continue
+        if known_ids:
+            city = City(pk=next(iter(known_ids)))
+        else:
+            city = City(source=source, name=label, geography=code)
+            cities.append(city)
         point = current_place(code, label, since[code]) if maps_current_publication else None
         identities.append((city, code, point))
     City.objects.bulk_create(cities)

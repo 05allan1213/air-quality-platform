@@ -9,8 +9,10 @@ from django.db.models import F, Q
 
 from .models import SourceReference
 
-# No profile exists for A10. Enabling another endpoint requires its own material.
+# A10 comparison material is deliberately not an observation product profile.
 PROFILES = {
+    "city-list-day": ("A02", "D"),
+    "city-trend-day": ("A06", "D"),
     "city-live-hour": ("A03", "C"),
     "station-city-hour": ("A04", "S"),
     "city-trend-hour": ("A05", "T"),
@@ -51,7 +53,7 @@ def endpoint_for(product):
         and product.shape == profile[1]
         and product.level == ("station" if profile[1] == "S" else "city")
         and product.family == ("F" if product.synthetic else profile[1])
-        and product.contract_version == "cnemc.hour.v1"
+        and product.contract_version == ("cnemc.day.v1" if profile[1] == "D" else "cnemc.hour.v1")
         and product.source_timezone == "Asia/Shanghai"
         and product.source.namespace == ("cnemc.fixture" if product.synthetic else "cnemc")
     ):
@@ -72,6 +74,27 @@ def source_material(product, endpoint):
         dict(row, checked_on=date.fromisoformat(row["checked_on"]))
         for row in _material().get(product.source.namespace, {}).get(endpoint, ())
     )
+
+
+def station_comparison_material(product):
+    if endpoint_for(product) != "A07":
+        return None
+    rows = _material().get(product.source.namespace, {}).get("A10", ())
+    if len(rows) == 1:
+        return dict(rows[0], checked_on=date.fromisoformat(rows[0]["checked_on"]))
+    return None
+
+
+def city_report(product):
+    return endpoint_for(product) in {"A02", "A06"}
+
+
+def report_statistic(product, indicator):
+    if product.code != "city-trend-day" or endpoint_for(product) != "A06":
+        return None
+    if indicator in {"SO2", "NO2", "PM10", "PM2.5", "CO"}:
+        return "daily_mean"
+    return {"AQI": "daily_aqi", "O3": "daily_max_8h_mean"}.get(indicator)
 
 
 def reference_matches(product, endpoint, reference):
@@ -97,6 +120,9 @@ def directory_sources(product, *, station):
     editions = _material().get(product.source.namespace, {})
     for endpoint in ("A04", "A07") if station else ("A01", "A03", "A04", "A05", "A07"):
         for row in editions.get(endpoint, ()):
+            refs |= material_rows(product.source_id, row)
+    if not station and city_report(product):
+        for row in editions.get(endpoint_for(product), ()):
             refs |= material_rows(product.source_id, row)
     return refs
 
@@ -132,6 +158,17 @@ def publication_runs(product):
             )
         )
     )
+    if endpoint == "A06":
+        from django.db.models import TextField, Value
+        from django.db.models.functions import Concat
+
+        runs = runs.filter(
+            job__city__source_id=product.source_id,
+            window__scope_key=Concat(Value("city:"), F("job__city_id"), output_field=TextField()),
+            job__profile="cnemc-day-v1",
+            window__profile=F("job__profile"),
+            executor_id=F("job__executor_id"),
+        )
     if product.source.namespace == "cnemc":
         runs = runs.filter(
             ~Q(source_reference__version=BEIJING_VERSION)

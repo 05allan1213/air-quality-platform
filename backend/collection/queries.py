@@ -1,7 +1,7 @@
 """Read coverage from this window's evidence and the current S02 qualification."""
 
 from copy import copy
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -9,14 +9,15 @@ from django.db import transaction
 from django.db.models import F, Q, TextField, Value
 from django.db.models.functions import Concat
 from observations.catalog import resolve
+from observations.cnemc_sources import city_report, publication_runs
 from observations.cnemc_sources import endpoint_for as source_endpoint
-from observations.cnemc_sources import publication_runs
 from observations.models import CityIdentifier, QualityIssue, Receipt, SiteEpoch, StationIdentifier
 from observations.normalization import INDICATORS
 from observations.policy import Denied, Scope, actor, clock, locked_product
-from observations.quality_events import issue_linkage
+from observations.quality_events import issue_linkage, source_receipts
 from observations.queries import params_once
 from observations.revisions import key_scope, tables
+from psycopg.types.range import Range
 
 from . import cnemc_jobs, control
 from .admission import data_scope, fixture_runs, is_fixture_product, is_fixture_profile
@@ -33,15 +34,15 @@ def ledger_runs(product):
         return fixture_runs(product)
     return publication_runs(product).filter(
         Q(batch__isnull=True) | Q(batch__profile=F("window__profile")),
-        Q(endpoint__in=("A01", "A07"), job__city__isnull=True, window__scope_key="national")
+        Q(endpoint__in=("A01", "A02", "A07"), job__city__isnull=True, window__scope_key="national")
         | Q(
-            endpoint__in=("A03", "A04", "A05"),
+            endpoint__in=("A03", "A04", "A05", "A06"),
             job__city__source_id=product.source_id,
             window__scope_key=Concat(Value("city:"), F("job__city_id"), output_field=TextField()),
         ),
         job__disposed=False,
         job__validation_grant_id=None,
-        job__profile=cnemc_jobs.PROFILE,
+        job__profile=cnemc_jobs.profile_for(product),
         window__profile=F("job__profile"),
         executor_id=F("job__executor_id"),
     )
@@ -59,6 +60,7 @@ def tally(
     runs, mixed = window_attempts(window)
     publication = uses_publication_ledger(window.product)
     expected = None if mixed else window.expected
+    time_field = "local_report_date" if window.product.shape == "D" else "observed_at"
 
     def included(code, ind):
         return (not object_code or code == object_code) and (not indicator or ind == indicator)
@@ -66,7 +68,7 @@ def tally(
     cells = {
         k: dict(
             object_code=code,
-            observed_at=at,
+            **{time_field: at},
             indicator=ind,
             received=False,
             accepted=False,
@@ -86,18 +88,18 @@ def tally(
     attempts = 0
     slots = set()
     for i in items.values(
-        "item_key", "object_code", "observed_at", "indicator", "accepted", "status", "reason"
+        "item_key", "object_code", time_field, "indicator", "accepted", "status", "reason"
     ).iterator():
         attempts += 1
         k = i["item_key"]
-        at = i["observed_at"].isoformat()
+        at = i[time_field].isoformat()
         if expected is None or k in expected:
             slots.add(k.rsplit("/", 1)[0])
         cell = cells.setdefault(
             k,
             dict(
                 object_code=i["object_code"],
-                observed_at=at,
+                **{time_field: at},
                 indicator=i["indicator"],
                 received=False,
                 accepted=False,
@@ -109,7 +111,7 @@ def tally(
             cell.update(received=True, reason=i["reason"] or "invalid_field")
         elif i["status"] == "absent" and not cell["received"]:
             cell["reason"] = "missing_key"
-    obs, _, _, _, rf = tables(window.product.level)
+    obs, rev, _, _, rf = tables(window.product.level)
     fields = ("collection_item__item_key", rf + "__key_id")
     contributing_items = (
         items.filter(status__in=("accepted", "reread")) if mixed else items.filter(accepted=True)
@@ -120,6 +122,11 @@ def tally(
     receipts = receipts.filter(
         batch_id=F("collection_item__run__batch_id"), batch__product_id=window.product_id
     )
+    exact_station_hour = source_endpoint(window.product) == "A07"
+    if window.profile == cnemc_jobs.DAY_PROFILE or exact_station_hour:
+        receipts = source_receipts(window.product, receipts)
+    if exact_station_hour:
+        receipts = receipts.filter(collection_item__observed_at=window.target_start)
     links = dict(receipts.values_list(*fields))
     keys = obs.objects.filter(
         product_id=window.product_id, pk__in=set(links.values()), revisions__is_current=True
@@ -134,15 +141,23 @@ def tally(
             and keys.filter(revisions__kind="local_mapping_fix").exists()
         ):
             origins |= mapping_receipts(window.product)
-        keys = keys.filter(
-            revisions__pk__in=origins.filter(**{rf + "__is_current": True}).values(rf)
-        )
-    current = {
-        pk: (disputed, retired, quality)
-        for pk, disputed, retired, quality in keys.values_list(
-            "pk", "disputed", "retired", "revisions__quality"
-        )
-    }
+        if exact_station_hour:
+            # First bind the revision and its proof to the same exact hour. Otherwise PG
+            # may scan every historical source receipt once for each of 11k station keys.
+            proofs = origins.filter(station_revision__key__observed_at_utc=window.target_start)
+            states = rev.objects.filter(
+                is_current=True,
+                key__product_id=window.product_id,
+                key_id__in=set(links.values()),
+                pk__in=proofs.values(rf),
+            ).values_list("key_id", "key__disputed", "key__retired", "quality")
+        else:
+            keys = keys.filter(
+                revisions__pk__in=origins.filter(**{rf + "__is_current": True}).values(rf)
+            )
+    if not exact_station_hour:
+        states = keys.values_list("pk", "disputed", "retired", "revisions__quality")
+    current = {pk: (disputed, retired, quality) for pk, disputed, retired, quality in states}
     for k, pk in links.items():
         # A receipt is evidence of arrival even if the current revision cannot be attributed.
         if publication:
@@ -170,7 +185,7 @@ def tally(
     # A permitted observation outside the independent monitoring schedule still has
     # receipts and an exact key. It cannot enlarge E or fill a different expected slot.
     covered = cells if expected is None else {k: c for k, c in cells.items() if k in expected}
-    if expected is not None and window.profile == cnemc_jobs.PROFILE:
+    if expected is not None and window.profile in (cnemc_jobs.PROFILE, cnemc_jobs.DAY_PROFILE):
         for k, cell in cells.items():
             cell["expected"] = k in expected
     total = len(covered) if expected is not None else None
@@ -186,7 +201,7 @@ def tally(
             c["reason"] = "not_acquired"
 
     def last(field):
-        return max((c["observed_at"] for c in cells.values() if c[field]), default=None)
+        return max((c[time_field] for c in cells.values() if c[field]), default=None)
 
     latest = last("received")
     latest_valid = last("valid")
@@ -216,10 +231,15 @@ def tally(
         valid_ratio=valid / total if total else None,
         by_indicator=by_indicator,
         attempted_cells=attempts,
-        latest_observed_at=latest,
-        latest_valid_at=latest_valid,
+        latest_observed_at=latest if time_field == "observed_at" else None,
+        latest_valid_at=latest_valid if time_field == "observed_at" else None,
+        **(
+            {"latest_report_date": latest, "latest_valid_report_date": latest_valid}
+            if time_field == "local_report_date"
+            else {}
+        ),
         observation_age_seconds=(now - datetime.fromisoformat(latest)).total_seconds()
-        if latest
+        if latest and time_field == "observed_at"
         else None,
     ), cells
 
@@ -229,16 +249,26 @@ def catalogue_scopes(product, entries):
     by_hour = {}
     for key, (code, at, indicator) in entries.items():
         if isinstance(at, str):
-            at = datetime.fromisoformat(at)
+            at = date.fromisoformat(at) if product.shape == "D" else datetime.fromisoformat(at)
         by_hour.setdefault(at, []).append((key, code, indicator))
     zone = ZoneInfo(product.source_timezone)
     result = {}
     for at, cells in by_hour.items():
+        if product.shape == "D":
+            local = at
+            period = Range(
+                datetime.combine(at, time.min, tzinfo=zone),
+                datetime.combine(at + timedelta(days=1), time.min, tzinfo=zone),
+                "[)",
+            )
+        else:
+            local = at.astimezone(zone).date()
+            period = at
         filters = dict(
             source_id=product.source_id,
             code__in={code for _, code, _ in cells},
             kind="code",
-            active_period__contains=at,
+            active_period__contains=period,
         )
         if product.level == "city":
             locations = {
@@ -247,6 +277,20 @@ def catalogue_scopes(product, entries):
                     city__source_id=product.source_id, **filters
                 ).values_list("code", "city_id", "city__geography")
             }
+            if city_report(product):
+                from .report_cities import report_items
+
+                dates = report_items(product).filter(
+                    local_report_date=at, object_code__in=filters["code__in"]
+                )
+                locations.update(
+                    {
+                        code: (city, geo)
+                        for code, city, geo in dates.values_list(
+                            "object_code", "report_city_id", "report_city__geography"
+                        ).distinct()
+                    }
+                )
         else:
             identifiers = dict(
                 StationIdentifier.objects.filter(
@@ -262,7 +306,6 @@ def catalogue_scopes(product, entries):
                 ).values_list("station_id", "pk", "city__geography")
             }
             locations = {code: cities[sid] for code, sid in identifiers.items() if sid in cities}
-        local = at.astimezone(zone).date()
         for key, code, indicator in cells:
             if code in locations and key.split("/", 1)[0] == str(locations[code][0]):
                 result[key] = Scope(
@@ -309,7 +352,10 @@ def project_window(window, job, requested_code, indicator, *, match_object):
         raise Denied()
     items = window.items.filter(run__in=runs)
     for k, code, at, ind in items.values_list(
-        "item_key", "object_code", "observed_at", "indicator"
+        "item_key",
+        "object_code",
+        "local_report_date" if window.product.shape == "D" else "observed_at",
+        "indicator",
     ):
         if mode == "all" or ind in objects.get(code, ()):
             entries[k] = (code, at, ind)
@@ -510,6 +556,8 @@ def read_window(actor_id, window_id, params=None, *, rechecks=None):
     page_receipts = Receipt.objects.filter(
         collection_item_id__in=page_items, batch_id=F("collection_item__run__batch_id")
     )
+    if window.profile == cnemc_jobs.DAY_PROFILE:
+        page_receipts = source_receipts(product, page_receipts)
     for receipt in page_receipts.select_related("collection_item").order_by("pk")[:101]:
         entry = dict(
             id=receipt.pk,

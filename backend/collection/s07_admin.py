@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from accounts.research_session import request_transaction
 from django.db.models import Avg, Count, Exists, F, OuterRef, Q, Subquery
+from django.db.models.functions import TruncDate
 from observations.catalog import resolve
 from observations.cnemc_sources import PROFILES
 from observations.models import (
@@ -509,8 +510,146 @@ def permitted_days(product, values, start, end):
     )
 
 
+def write_receipts(product, values, start, end, zone, job):
+    from observations.projection import publication_receipts
+    from observations.revisions import tables
+
+    fk = tables(product.level)[4]
+    stamp = fk + "__created_at"
+    attempts = ledger_runs(product)
+    if job is not None:
+        attempts = attempts.filter(job=job)
+    origins = publication_receipts(product).filter(
+        Q(outcome="first", **{fk + "__kind": "initial"})
+        | Q(outcome="content_changed", **{fk + "__kind": "source_revision"}),
+        collection_item__run__in=attempts,
+        batch__redacted=False,
+        **{
+            stamp + "__gte": datetime.combine(start, time.min, zone),
+            stamp + "__lt": datetime.combine(end, time.min, zone),
+            fk + "__candidate": False,
+        },
+    )
+    for selector in ("object_code", "indicator"):
+        if selector in values:
+            origins = origins.filter(**{"collection_item__" + selector: values[selector]})
+    return origins.annotate(write_day=TruncDate(stamp, tzinfo=zone))
+
+
+def write_trend(product, values, start, end, selected_job, jobs, auth):
+    from .station_write_days import station_write_days
+
+    zone = ZoneInfo(product.source_timezone)
+
+    def bulk_proof():
+        return station_write_days(product, values, start, end, zone, MAX_WINDOWS)
+
+    bulk = bulk_proof()
+    if bulk is not None and not bulk.review_windows:
+        return render_write_days(
+            product,
+            values,
+            start,
+            end,
+            selected_job,
+            auth,
+            bulk.totals,
+            lambda: bulk_proof() == bulk,
+        )
+    writes = write_receipts(product, values, start, end, zone, selected_job)
+    # Aggregate contributions once; only partial projections need to look back into their cells.
+    full_windows = []
+    totals = defaultdict(Counter)
+    checked = []
+    windows = window_candidates(product, values, None)
+    if bulk is not None:
+        windows = windows.filter(pk__in=bulk.review_windows)
+        writes = writes.filter(collection_item__window_id__in=bulk.review_windows)
+        for day, counts in bulk.totals.items():
+            totals[day].update(counts)
+    else:
+        windows = windows.filter(pk__in=writes.order_by().values("collection_item__window_id"))
+
+    def accumulate(selected):
+        for row in selected.order_by().values("write_day", "outcome").annotate(n=Count("pk")):
+            totals[row["write_day"]][row["outcome"]] += row["n"]
+
+    for window in windows.order_by("pk").iterator(chunk_size=100):
+        window.product = product
+        job = selected_job or jobs.get(window.first_job)
+        try:
+            authorization = review_window(window, job, values)
+        except Denied as exc:
+            if exc.code == "invalid_request":
+                raise
+            continue
+        checked.append((window, job, authorization))
+        if len(checked) + (len(bulk.proven_windows) if bulk is not None else 0) > MAX_WINDOWS:
+            raise Denied("query_too_large")
+        full, allowed, indicators = authorization
+        if full and (allowed is None or window.selection.get("mode") == "all"):
+            full_windows.append(window.pk)
+        else:
+            visible = writes.filter(collection_item__window=window)
+            if allowed is not None:
+                visible = visible.filter(collection_item__item_key__in=allowed)
+            if indicators is not None:
+                visible = visible.filter(collection_item__indicator__in=indicators)
+            accumulate(visible)
+    accumulate(writes.filter(collection_item__window_id__in=full_windows))
+    return render_write_days(
+        product,
+        values,
+        start,
+        end,
+        selected_job,
+        auth,
+        totals,
+        lambda: (
+            (bulk is None or bulk_proof() == bulk)
+            and all(before == review_window(window, job, values) for window, job, before in checked)
+        ),
+    )
+
+
+def render_write_days(product, values, start, end, selected_job, auth, totals, recheck):
+    dates = [start + offset * DAY for offset in range((end - start).days)]
+    empty_days = {
+        d
+        for d in dates
+        if d not in totals and permitted_empty_day(product, values, d, selected_job)
+    }
+    if not totals and not empty_days:
+        raise Denied()
+    now = auth.finish(())
+    if not recheck():
+        raise Denied()
+    if any(not permitted_empty_day(product, values, d, selected_job) for d in empty_days):
+        raise Denied()
+    return {
+        "product": product.pk,
+        "synthetic": product.synthetic,
+        "start": start,
+        "end": end,
+        "bucket_timezone": product.source_timezone,
+        "evaluated_at": now,
+        "write_anchor": "revision_created_at",
+        "write_buckets": [
+            {
+                "date": d,
+                "new_keys": totals.get(d, {}).get("first", 0),
+                "source_revisions": totals.get(d, {}).get("content_changed", 0),
+            }
+            for d in dates
+            if d in totals or d in empty_days
+        ],
+    }
+
+
 def trends(request):
-    values = selector(request, {"product", "scope"} | WINDOW_KEYS)
+    values = selector(request, {"product", "scope", "metric"} | WINDOW_KEYS)
+    if "metric" in values and values["metric"] != "writes":
+        raise Denied("invalid_request")
     start, end = days(values, required=True)
     with request_transaction():
         principal(request.user.pk, diagnose=True)
@@ -518,13 +657,15 @@ def trends(request):
         auth = control.lock_principals(request)
         principal(request.user.pk, diagnose=True)
         zone = ZoneInfo(product.source_timezone)
-        candidates = window_candidates(product, values, (start, end)).order_by("pk")
         jobs = {row.pk: row for row in Job.objects.filter(product=product).select_related("city")}
         for job in jobs.values():
             job.product = product
         selected_job = jobs.get(pk(values["job"])) if "job" in values else None
         if "job" in values and (selected_job is None or selected_job.disposed):
             raise Denied()
+        if values.get("metric") == "writes":
+            return write_trend(product, values, start, end, selected_job, jobs, auth)
+        candidates = window_candidates(product, values, (start, end)).order_by("pk")
         buckets = defaultdict(list)
         checked = []
         supported_code, indicator = values.get("object_code"), values.get("indicator")
@@ -541,6 +682,10 @@ def trends(request):
             if len(checked) > MAX_WINDOWS:
                 raise Denied("query_too_large")
             full, allowed, indicators = authorization
+            # A full all-mode projection has admitted every item. Passing the entire
+            # manifest back as an IN list can add 11k redundant keys per A07 window.
+            if full and window.selection.get("mode") == "all":
+                allowed = None
             coverage, _ = tally(
                 window,
                 supported_code,
@@ -558,16 +703,16 @@ def trends(request):
                 items = items.filter(indicator=indicator)
             if allowed is not None:
                 items = items.filter(item_key__in=allowed)
-            first_receipts = Receipt.objects.filter(
-                collection_item_id__in=items.values("pk"),
-                outcome="first",
-                batch_id=F("collection_item__run__batch_id"),
-            )
+            origins = Receipt.objects.all()
             if uses_publication_ledger(product):
                 from observations.projection import publication_receipts
 
-                first_receipts = first_receipts.filter(pk__in=publication_receipts(product))
-            first = first_receipts.exists()
+                origins = publication_receipts(product)
+            first = origins.filter(
+                collection_item_id__in=items.values("pk"),
+                outcome="first",
+                batch_id=F("collection_item__run__batch_id"),
+            ).exists()
             day = (window.target_end - timedelta(microseconds=1)).astimezone(zone).date()
             buckets[day].append((window.pk, window.result if full else None, coverage, first))
         # An authorized window proves access to its projection. An empty day needs
@@ -600,6 +745,7 @@ def trends(request):
             "end": end,
             "bucket_timezone": product.source_timezone,
             "window_anchor": "target_end_exclusive",
+            "write_metric": "writes",
             "evaluated_at": now,
             "buckets": rendered,
         }

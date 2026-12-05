@@ -238,6 +238,105 @@ def compare_attempts(product, data, job_id=None):
             }
 
 
+def test_write_days_are_not_window_or_fetch_days(django_user_model, monkeypatch, settings):
+    from observations.models import CityRevision, Receipt
+
+    operator = account(django_user_model, "write-days", superuser=True)
+    job, (first, partial, *_, other, _retry) = seed_windows(operator, monkeypatch, settings)
+    # Move only this test's revision clocks across a local midnight, far from the observed dates.
+    before = datetime(2024, 2, 1, 15, 59, tzinfo=UTC)
+    keys = CityRevision.objects.filter(key__product=job.product)
+    keys.update(created_at=before)
+    one = Receipt.objects.get(batch=first.batch, collection_item__indicator="CO")
+    keys.filter(pk=one.city_revision_id).update(created_at=before + timedelta(minutes=2))
+    eligible = Receipt.objects.filter(city_revision__key__product=job.product, outcome="first")
+    assert eligible.filter(batch=other.batch).exists() and other.job_id != job.pk
+    query = dict(product=job.product_id, scope="synthetic", start="2024-02-01", end="2024-02-04")
+    with loopback(operator) as (web, _):
+
+        def verify(extra, counts, *, empty_visible=False):
+            data = success(web.get(TRENDS, params=query | extra | {"metric": "writes"}))
+            assert data["write_anchor"] == "revision_created_at"
+            assert [
+                (b["date"], b["new_keys"], b["source_revisions"]) for b in data["write_buckets"]
+            ] == [
+                ("2024-02-01", counts[0], 0),
+                ("2024-02-02", counts[1], 0),
+            ] + ([("2024-02-03", 0, 0)] if empty_visible else [])
+            assert "buckets" not in data
+
+        legacy = success(web.get(TRENDS, params=query))
+        assert legacy["write_metric"] == "writes" and "write_buckets" not in legacy
+        assert all(b["window_count"] == 0 for b in legacy["buckets"])
+
+        verify({}, (eligible.count() - 1, 1), empty_visible=True)
+        # This fixture city's identifier ended in January: a specific Job/object may see
+        # its February writes but not an unrelated empty February day through that identity.
+        verify({"job": job.pk}, (eligible.filter(collection_item__run__job=job).count() - 1, 1))
+        verify(
+            {"object_code": "123", "indicator": "CO"},
+            (eligible.filter(collection_item__indicator="CO").count() - 1, 1),
+        )
+        # A redacted original cannot add to any day, even though its revision remains in PG.
+        type(partial.batch).objects.filter(pk=partial.batch_id).update(redacted=True)
+        verify({}, (eligible.exclude(batch=partial.batch).count() - 1, 1), empty_visible=True)
+
+
+def test_write_days_count_source_revision_not_rereads_or_hidden_lineage(
+    django_user_model, monkeypatch, settings
+):
+    from copy import copy
+
+    from observations.models import CityRevision, Receipt
+
+    operator = account(django_user_model, "write-lineage", superuser=True)
+    job, (first, *_) = seed_windows(operator, monkeypatch, settings)
+    origin = Receipt.objects.get(batch=first.batch, collection_item__indicator="CO")
+    previous = origin.city_revision
+    previous.is_current = False
+    previous.save(update_fields=["is_current"])
+    changed = copy(previous)
+    changed.pk = None
+    changed.revision_no += 1
+    changed.kind, changed.is_current, changed.source_token = "source_revision", True, 2
+    changed.value = 0  # valid zero; the next revision really changed
+    changed.save(force_insert=True)
+    at = datetime(2024, 2, 1, 16, tzinfo=UTC)
+    CityRevision.objects.filter(pk__in=(previous.pk, changed.pk)).update(created_at=at)
+
+    def receipt(ordinal, outcome):
+        return Receipt.objects.create(
+            batch=first.batch,
+            city_revision=changed,
+            collection_item=origin.collection_item,
+            ordinal=ordinal,
+            rule_version=1,
+            source_token=2,
+            outcome=outcome,
+        )
+
+    receipt(9001, "content_changed")
+    receipt(9002, "duplicate")
+    query = dict(
+        product=job.product_id,
+        scope="synthetic",
+        start="2024-02-02",
+        end="2024-02-03",
+        metric="writes",
+    )
+    with loopback(operator) as (web, _):
+
+        def verify(revisions):
+            data = success(web.get(TRENDS, params=query))
+            assert data["write_buckets"] == [
+                {"date": "2024-02-02", "new_keys": 1, "source_revisions": revisions}
+            ]
+
+        verify(1)
+        receipt(9003, "content_changed")  # an ambiguous producer is not an attributable write
+        verify(0)
+
+
 def test_v17_trends_match_independent_sql(
     django_user_model, monkeypatch, settings, record_property, http_witness
 ):

@@ -258,6 +258,8 @@ def test_a01_standard_filter_does_not_replace_the_publication(dataset):
         standard_series=STANDARD_2012,
     )["points"]
     assert prior["comparable"] == 1 and latest["state"] == "no_data"
+    assert prior["rights_attributions"] == [p.source_reference.credit]
+    assert latest["rights_attributions"] == []
 
 
 def test_hourly_per_slot_source_roster_and_quality(dataset):
@@ -295,6 +297,12 @@ def test_hourly_per_slot_source_roster_and_quality(dataset):
     ]
     assert (pts[0]["expected"], pts[0]["coverage"]) == (2, "complete")
     assert (pts[1]["expected"], pts[1]["coverage"]) == (None, "unknown")
+    assert [slot["rights_attributions"] for slot in pts] == [
+        [p.source_reference.credit],
+        [p.source_reference.credit],
+        [p.source_reference.credit],  # An attributable missing observation is not an empty slot.
+        [],
+    ]
     for invalid in (
         {"standard_series": "unknown"},
         {"end": (at + 25 * HOUR).isoformat()},

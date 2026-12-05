@@ -111,7 +111,7 @@ def catalog(django_user_model, settings, request, monkeypatch):
             active_period=Range(AT - 2 * HOUR, None),
         )
 
-    def run(endpoint="A07", *, at=AT, reason="manual", in_progress=False):
+    def run(endpoint="A07", *, at=AT, reason="manual", in_progress=False, selection=None):
         name = "station-city-hour" if endpoint == "A04" else "station-national-hour"
         product, _ = Product.objects.get_or_create(
             source=source,
@@ -137,7 +137,12 @@ def catalog(django_user_model, settings, request, monkeypatch):
                 source_reference=ref
             )
         job = Job.objects.create(
-            product=product, city=city, executor=actor, profile=PROFILE, enabled=in_progress
+            product=product,
+            city=city,
+            executor=actor,
+            profile=PROFILE,
+            enabled=in_progress,
+            selection=selection or {},
         )
         window, _ = WorkWindow.objects.get_or_create(
             product=product,
@@ -145,6 +150,7 @@ def catalog(django_user_model, settings, request, monkeypatch):
             target_start=at,
             target_end=at + HOUR,
             profile=job.profile,
+            defaults={"selection": job.selection},
         )
         attempt = {}
         if in_progress:
@@ -388,6 +394,138 @@ def write_fixture_station(run, *, at, row_fields=None, standard=None):
     ).station_revision
 
 
+def test_national_station_write_bucket_requires_exact_contribution_and_window(catalog):
+    from collection.station_write_days import station_write_days
+
+    _, _, make_run = catalog
+    run = make_run(in_progress=True, selection={"mode": "all"})
+    revision = write_fixture_station(run, at=AT)
+    origin = Receipt.objects.get(station_revision=revision, outcome="first")
+    zone = ZoneInfo("Asia/Shanghai")
+    day = revision.created_at.astimezone(zone).date()
+
+    def buckets(values=None, date=day):
+        return station_write_days(
+            run.job.product, values or {}, date, date + timedelta(days=1), zone, 10
+        )
+
+    assert buckets().totals == {day: {"first": 1}}
+    counts, (cell,) = tally(run.window, indicator="AQI")
+    assert (counts["E"], counts["O"], counts["accepted"], counts["V"]) == (None, 1, 1, 1)
+    assert buckets().proven_windows == {run.window_id}
+    assert buckets(date=day + timedelta(days=1)).totals == {}
+    assert buckets({"object_code": "9001A"}) is None
+    origin.pk = None
+    origin.outcome, origin.ordinal = "duplicate", 101
+    origin.save(force_insert=True)
+    assert buckets().totals == {day: {"first": 1}}
+    counts, cells = tally(run.window, indicator="AQI")
+    assert (counts["O"], counts["accepted"], counts["V"]) == (1, 1, 1)
+    assert cells[cell]["received"] and cells[cell]["accepted"] and cells[cell]["valid"]
+    origin.pk = None
+    origin.outcome, origin.ordinal = "first", 102
+    origin.save(force_insert=True)
+    assert buckets().totals == {}  # two producers, neither safely attributable
+    counts, cells = tally(run.window, indicator="AQI")
+    assert (counts["O"], counts["accepted"], counts["V"]) == (1, 1, 0)
+    assert cells[cell]["received"] and cells[cell]["accepted"] and not cells[cell]["valid"]
+    assert cells[cell]["reason"] == "insufficient_evidence"
+    restricted = make_run(
+        in_progress=True, at=AT + HOUR, selection={"mode": "include", "objects": {"9001A": ["AQI"]}}
+    )
+    write_fixture_station(restricted, at=AT + HOUR)
+    assert buckets().totals == {}
+    assert buckets().review_windows == {restricted.window_id}
+
+
+@pytest.mark.parametrize("wrong_dimension", ["station", "indicator", "hour"])
+def test_a07_tally_does_not_count_mismatched_receipt(catalog, wrong_dimension):
+    _, _, make_run = catalog
+    run = make_run("A07", in_progress=True, selection={"mode": "all"})
+    original = write_fixture_station(run, at=AT, row_fields={"CO": 0.5})
+    receipt = Receipt.objects.get(station_revision=original, outcome="first")
+    code = original.key.object_code
+    counts, (cell,) = tally(run.window, object_code=code, indicator="AQI")
+    assert (counts["O"], counts["accepted"], counts["V"]) == (1, 1, 1)
+
+    if wrong_dimension == "station":
+        # A separate site/code at the same time and with the same indicator.
+        other = make_run("A07", at=AT, in_progress=True, selection={"mode": "all"})
+        target = write_fixture_station(other, at=AT, row_fields={"StationCode": "9002A"})
+    elif wrong_dimension == "indicator":
+        target = Receipt.objects.get(
+            batch=receipt.batch, collection_item__indicator="CO"
+        ).station_revision
+    else:
+        other = make_run("A07", at=AT + HOUR, in_progress=True, selection={"mode": "all"})
+        target = write_fixture_station(other, at=AT + HOUR)
+
+    def dimensions(key):
+        return key.object_code, key.indicator, key.observed_at_utc
+
+    assert target.key.product_id == original.key.product_id
+    assert target.is_current and target.quality == "valid"
+    assert [
+        name
+        for name, old, new in zip(
+            ("station", "indicator", "hour"),
+            dimensions(original.key),
+            dimensions(target.key),
+            strict=True,
+        )
+        if old != new
+    ] == [wrong_dimension]
+    # Keep the accepted item and its batch unchanged. PG enforces that relationship
+    # but does not check the revision's station/indicator/hour against the item.
+    assert Receipt.objects.filter(pk=receipt.pk).update(station_revision=target) == 1
+    counts, cells = tally(run.window, object_code=code, indicator="AQI")
+    assert (counts["E"], counts["O"], counts["accepted"], counts["V"]) == (None, 0, 0, 0)
+    assert set(cells) == {cell}
+    assert not any(cells[cell][key] for key in ("received", "accepted", "valid"))
+    assert cells[cell]["reason"] == "insufficient_evidence"
+
+
+def test_station_write_trend_reviews_only_exception_window_and_shares_limit(
+    catalog, client, monkeypatch
+):
+    from collection import s07_admin
+
+    _, _, make_run = catalog
+    all_stations = {"mode": "all"}
+    ordinary = make_run(in_progress=True, selection=all_stations)
+    write_fixture_station(ordinary, at=AT)
+    retried = make_run(in_progress=True, selection=all_stations, at=AT + HOUR)
+    revision = write_fixture_station(retried, at=AT + HOUR)
+    make_run(at=AT + HOUR, reason="retry", selection=all_stations)
+    day = revision.created_at.astimezone(ZoneInfo(cnemc.TIMEZONE)).date()
+    query = dict(
+        product=ordinary.job.product_id,
+        scope="synthetic",
+        metric="writes",
+        start=day.isoformat(),
+        end=(day + timedelta(days=1)).isoformat(),
+    )
+    client.force_login(ordinary.actor)
+    visited = []
+    review = s07_admin.review_window
+
+    def observe(window, *args):
+        visited.append(window.pk)
+        return review(window, *args)
+
+    monkeypatch.setattr(s07_admin, "review_window", observe)
+    url = "/api/v1/admin/operations/trends/"
+    response = client.get(url, query)
+    assert response.status_code == 200, response.json()
+    assert response.json()["write_buckets"] == [
+        dict(date=day.isoformat(), new_keys=2, source_revisions=0)
+    ]
+    assert visited == [retried.window_id, retried.window_id]  # before and after the session check
+    monkeypatch.setattr(s07_admin, "MAX_WINDOWS", 1)
+    response = client.get(url, query)
+    assert response.status_code == 400 and response.json()["code"] == "query_too_large"
+
+
 @pytest.mark.parametrize("catalog", [True], indirect=True)
 @pytest.mark.parametrize("endpoint", ["A04", "A07"])
 def test_same_code_open_unverified_epoch_isolated_from_formal_publication(
@@ -522,11 +660,14 @@ def assert_audited_action(client, kind, target, expected):
 
 
 @pytest.mark.parametrize("catalog", [True], indirect=True)
-def test_formal_grade_mapping_keeps_origin_and_reads_derived(catalog, client, django_user_model):
+@pytest.mark.parametrize("endpoint", ["A04", "A07"])
+def test_formal_grade_mapping_keeps_origin_and_reads_derived(
+    catalog, client, django_user_model, endpoint
+):
     from django.contrib.auth.models import Permission
 
     _, _, make_run = catalog
-    run = make_run("A04", in_progress=True)
+    run = make_run(endpoint, in_progress=True)
     original = write_fixture_station(
         run,
         at=AT,
@@ -541,6 +682,7 @@ def test_formal_grade_mapping_keeps_origin_and_reads_derived(catalog, client, dj
     )
     key, product = original.key, run.job.product
     origin = Receipt.objects.get(station_revision=original)
+    assert cnemc_sources.endpoint_for(product) == endpoint and not product.synthetic
     assert origin.collection_metadata["source_grade"] == 1
     assert original.provenance["grade"] == 1 and original.raw_value is None
     # Model a previously faulty local grade projection. The original source value is unchanged.
@@ -596,7 +738,8 @@ def test_formal_grade_mapping_keeps_origin_and_reads_derived(catalog, client, dj
     assert mapped.provenance["grade"] == 1 and mapped.provenance["mapping"] == FORMAL_MAPPING
     proof = Receipt.objects.get(station_revision=mapped).collection_metadata
     assert proof == origin.collection_metadata | {"derived_from_receipt": origin.pk}
-    assert tally(run.window, indicator="AQI")[0]["V"] == 1
+    counts, _ = tally(run.window, indicator="AQI")
+    assert (counts["E"], counts["O"], counts["accepted"], counts["V"]) == (None, 1, 1, 1)
     assert (
         QualityDecision.objects.filter(station_before=original, station_after=mapped).count() == 1
     )

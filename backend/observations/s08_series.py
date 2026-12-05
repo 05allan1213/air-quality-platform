@@ -14,6 +14,7 @@ from .queries import pk
 from .s04_http import instant, params
 
 METHODS = {"statistics", "compare", "pearson"}
+PROJECTIONS = {"products", "station_cities"}
 KEYS = {
     "purpose",
     "method",
@@ -22,8 +23,10 @@ KEYS = {
     "scope",
     "product",
     "city",
+    "station_city",
     "site_epoch",
     "indicator",
+    "projection",
     "page_size",
     "cursor",
 }
@@ -31,6 +34,7 @@ KEYS = {
 
 def selection(query):
     values = params(query, KEYS)
+    projection = values.get("projection")
     if (
         values.get("purpose") != "analysis"
         or values.get("method") not in METHODS
@@ -38,6 +42,12 @@ def selection(query):
         or values.get("scope", "formal") not in {"formal", "synthetic"}
         or {"city", "site_epoch"} <= values.keys()
         or ("indicator" in values and values["indicator"] not in (*CONCENTRATIONS, "AQI"))
+        or (projection is not None and projection not in PROJECTIONS)
+        or (projection == "station_cities" and ("product" not in values or "city" in values))
+        or (
+            "station_city" in values
+            and (projection is not None or "product" not in values or "city" in values)
+        )
     ):
         raise Denied("invalid_request")
     start, end = instant(values["start"]), instant(values["end"])
@@ -53,6 +63,8 @@ def selection(query):
         method=values["method"],
         synthetic=values.get("scope") == "synthetic",
         product=pk(values["product"]) if "product" in values else None,
+        projection=projection,
+        station_city=pk(values["station_city"]) if "station_city" in values else None,
         object_kind=object_kind,
         object_id=pk(values[object_kind]) if object_kind else None,
         indicator=values.get("indicator"),

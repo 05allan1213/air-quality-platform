@@ -1,6 +1,6 @@
 """Quality event lineage and versioning shared by ingestion and review."""
 
-from datetime import timedelta
+from datetime import time, timedelta
 from zoneinfo import ZoneInfo
 
 from django.db.models import F, Q, TextField, Value
@@ -33,7 +33,7 @@ def uses_source_lineage(product):
 
 def quality_runs(product):
     from collection.admission import fixture_runs, is_fixture_product
-    from collection.cnemc_jobs import PROFILE
+    from collection.cnemc_jobs import profile_for
 
     from .cnemc_sources import publication_runs
 
@@ -41,15 +41,15 @@ def quality_runs(product):
         return fixture_runs(product)
     return publication_runs(product).filter(
         Q(batch__isnull=True) | Q(batch__profile=F("window__profile")),
-        Q(endpoint__in=("A01", "A07"), job__city__isnull=True, window__scope_key="national")
+        Q(endpoint__in=("A01", "A02", "A07"), job__city__isnull=True, window__scope_key="national")
         | Q(
-            endpoint__in=("A03", "A04", "A05"),
+            endpoint__in=("A03", "A04", "A05", "A06"),
             job__city__source_id=product.source_id,
             window__scope_key=Concat(Value("city:"), F("job__city_id"), output_field=TextField()),
         ),
         job__disposed=False,
         job__validation_grant_id=None,
-        job__profile=PROFILE,
+        job__profile=profile_for(product),
         executor_id=F("job__executor_id"),
         window__profile=F("job__profile"),
         request_state="responded",
@@ -71,7 +71,7 @@ def source_receipts(product, rows):
         return rows.filter(uci_receipt_lineage(product))
     if product.level == "city":
         rows = rows.filter(
-            ~Q(batch__collection_run__endpoint__in=("A03", "A05"))
+            ~Q(batch__collection_run__endpoint__in=("A03", "A05", "A06"))
             | Q(city_revision__key__city_id=F("batch__collection_run__job__city_id")),
             city_revision__key__city__source_id=product.source_id,
         )
@@ -84,15 +84,25 @@ def source_receipts(product, rows):
             station_revision__key__site_epoch__city__source_id=product.source_id,
             station_revision__key__site_epoch__station__source_id=product.source_id,
         )
+    time_match = (
+        Q(
+            collection_item__local_report_date=F(fk + "local_report_date"),
+            collection_item__report_city_id=F(fk + "city_id"),
+        )
+        if product.shape == "D"
+        else Q(
+            collection_item__observed_at__gte=F("batch__collection_run__window__target_start"),
+            collection_item__observed_at__lt=F("batch__collection_run__window__target_end"),
+            collection_item__observed_at=F(fk + "observed_at_utc"),
+        )
+    )
     return rows.filter(
+        time_match,
         batch__collection_run__in=quality_runs(product),
         collection_item__status__in=("accepted", "reread"),
         collection_item__run_id=F("batch__collection_run__id"),
         collection_item__window_id=F("batch__collection_run__window_id"),
-        collection_item__observed_at__gte=F("batch__collection_run__window__target_start"),
-        collection_item__observed_at__lt=F("batch__collection_run__window__target_end"),
         collection_item__object_code=F(fk + "object_code"),
-        collection_item__observed_at=F(fk + "observed_at_utc"),
         collection_item__indicator=F(fk + "indicator"),
     )
 
@@ -202,14 +212,31 @@ def source_issue(product, event, key, scope):
             raise Denied()
     elif event.run_item_id:
         item = event.run_item
-        if item.observed_at is None:
-            raise Denied()
-        day = item.observed_at.astimezone(ZoneInfo(product.source_timezone)).date()
-        if (
-            not run.window.target_start <= item.observed_at < run.window.target_end
-            or (scope.object_code, scope.indicator) != (item.object_code, item.indicator)
-            or (scope.start, scope.end) != (day, day + timedelta(days=1))
-        ):
+        if product.shape == "D":
+            day = item.local_report_date
+            start = run.window.target_start.astimezone(ZoneInfo(product.source_timezone))
+            rolling = run.endpoint == "A06"
+            days = 14 if rolling else 1
+            if (
+                start.time() != time.min
+                or day is None
+                or not start.date() <= day < start.date() + timedelta(days=days)
+                or start + timedelta(days=days) != run.window.target_end
+                or rolling
+                and item.report_city_id != run.job.city_id
+            ):
+                raise Denied()
+        else:
+            if (
+                item.observed_at is None
+                or not run.window.target_start <= item.observed_at < run.window.target_end
+            ):
+                raise Denied()
+            day = item.observed_at.astimezone(ZoneInfo(product.source_timezone)).date()
+        if (scope.object_code, scope.indicator) != (item.object_code, item.indicator) or (
+            scope.start,
+            scope.end,
+        ) != (day, day + timedelta(days=1)):
             raise Denied()
     else:
         from collection.admission import data_scope

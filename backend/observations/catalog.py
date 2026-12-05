@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 from django.db import transaction
 from psycopg.types.range import Range
 
+from .cnemc_sources import city_report
 from .models import CityIdentifier, SiteEpoch, Station, StationIdentifier
 from .policy import Denied, Scope
 
@@ -60,6 +61,22 @@ def resolve_city(source, code, at, start=None, end=None):
 
 def resolve(product, code, at, start=None, end=None, *, for_write=False):
     if product.level == "city":
+        if city_report(product) and start and end:
+            from collection.report_cities import report_day_items
+
+            matches = list(
+                report_day_items(product, start, end)
+                .filter(object_code=code)
+                .values_list("report_city_id", flat=True)
+                .distinct()[:2]
+            )
+            if len(matches) > 1:
+                raise Denied("city_identity_conflict")
+            if matches:
+                from .models import City
+
+                city = City.objects.get(pk=matches[0], source_id=product.source_id)
+                return city, city.geography
         city = resolve_city(product.source, code, at, start, end)
         return city, city.geography
     at = identity_instant(at, end)

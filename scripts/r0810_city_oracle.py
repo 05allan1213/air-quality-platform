@@ -90,7 +90,7 @@ def valid(row):
     return row["quality"] == "valid" and row["value"] is not None
 
 
-def same_readings(rows, expected, product, entity, stage):
+def same_readings(rows, expected, product, entity, stage, *, credit=CREDIT):
     actual = {
         r["revision"]: (
             r[entity],
@@ -128,7 +128,7 @@ def same_readings(rows, expected, product, entity, stage):
         and actual == target
         and all(
             r["product"] == product
-            and r["attribution"] == CREDIT
+            and r["attribution"] == credit
             and r["source"] == "cnemc"
             and r["synthetic"] is False
             for r in rows
@@ -137,7 +137,7 @@ def same_readings(rows, expected, product, entity, stage):
     )
 
 
-def history(client, product, entity, identity, hours, expected):
+def history(client, product, entity, identity, hours, expected, *, credit=CREDIT):
     # These two A03/A04 products publish seven indicators in one hourly window.
     selector = "cities" if entity == "city" else "site_epochs"
     stage = entity + "_all_quality_history"
@@ -164,7 +164,7 @@ def history(client, product, entity, identity, hours, expected):
         and result["selection"][selector] == [identity],
         stage,
     )
-    same_readings(result["results"], expected, product, entity, stage)
+    same_readings(result["results"], expected, product, entity, stage, credit=credit)
     return len(result["results"])
 
 

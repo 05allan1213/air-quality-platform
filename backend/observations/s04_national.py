@@ -330,9 +330,18 @@ def _hourly_shares(ctx, product, start, end, standard, window, *, publish):
         contributors = (
             rows.order_by().values_list("pk").union(unclassified.order_by().values_list("pk"))
         )
+        origins = publication_receipts(product)
+        if batches is not None:
+            # The A01 slots are already pinned. Bound the outer receipt scan as well as
+            # the contributor relation; joining the full receipt history is costly.
+            origins = origins.filter(
+                batch_id__in=batches,
+                city_revision__key__indicator="AQI",
+                city_revision__key__observed_at_utc__gte=start,
+                city_revision__key__observed_at_utc__lt=end,
+            )
         credits = (
-            publication_receipts(product)
-            .filter(city_revision_id__in=contributors)
+            origins.filter(city_revision_id__in=contributors)
             .values_list("city_revision__key__observed_at_utc", "batch__source_reference__credit")
             .distinct()
         )
@@ -673,16 +682,29 @@ def _rank_preview(ctx, product, catalog_rows, rankable, selection):
     }
 
 
+def _national_context(user_id, product, *, siblings=False):
+    source_id = product.source_id
+    # Keep the original product lock scope; a source lock would also block unrelated jobs.
+    product_ids = [product.pk]
+    if siblings:
+        product_ids.extend(
+            Product.objects.filter(
+                source_id=source_id, synthetic=product.synthetic, shape__in=("C", "T", "S", "H")
+            ).values_list("pk", flat=True)
+        )
+    ctx = ReadContext(user_id, product_ids, product.synthetic, shared_lock=True)
+    if any(row.source_id != source_id for row in ctx.products.values()):
+        raise Denied("page_changed")
+    return ctx
+
+
 def _read_national(user_id, query, session_binding=None):
     product, selection, token = _selection(query)
     conditions = selection.conditions()
     route = ROUTE + "-home" if selection.home else ROUTE
     binding = [user_id, session_binding] if selection.home else user_id
     after = decode_cursor(token, route, binding, conditions)
-    sibling_ids = Product.objects.filter(
-        source_id=product.source_id, synthetic=product.synthetic, shape__in=("C", "T", "S", "H")
-    ).values_list("pk", flat=True)
-    ctx = ReadContext(user_id, [product.pk, *sibling_ids], product.synthetic)
+    ctx = _national_context(user_id, product, siblings=True)
     product = ctx.products[product.pk]
     if (selection.as_of is not None and selection.as_of > ctx.now) or (
         selection.at is not None and not _on_source_hour(product, selection.at)
@@ -849,7 +871,7 @@ def read_national(user_id, query, request=None):
 def _snapshot_read(user_id, request, project):
     if request is not None:
         with transaction.atomic():
-            SessionCheck(request)
+            SessionCheck(request, shared_lock=True)
     with transaction.atomic():
         with connection.cursor() as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -857,7 +879,7 @@ def _snapshot_read(user_id, request, project):
     # Revalidate the caller and any time-limited sample after leaving the snapshot.
     with transaction.atomic():
         if request is not None:
-            SessionCheck(request)
+            SessionCheck(request, shared_lock=True)
         snapshot.finish()
     return result
 
@@ -871,7 +893,7 @@ def _read_hourly(user_id, query):
     product, selected, _ = _selection(
         {k: v for k, v in values.items() if k not in ("start", "end")}
     )
-    ctx = ReadContext(user_id, [product.pk], selected.synthetic)
+    ctx = _national_context(user_id, product)
     product = ctx.products[product.pk]
     start, end = instant(values["start"]), instant(values["end"])
     pts = _hourly_shares(ctx, product, start, end, selected.standard, selected.window, publish=True)

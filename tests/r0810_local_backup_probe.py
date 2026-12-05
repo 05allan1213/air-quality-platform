@@ -499,6 +499,11 @@ def run_probe(root):
     blocked("unreviewed_database_trigger")
     with connection.cursor() as cur:
         cur.execute("DROP TRIGGER probe_unknown ON collection_runitem")
+        cur.execute("ALTER TABLE collection_runitem DISABLE TRIGGER s09_item_time_dimension")
+    blocked("unreviewed_database_trigger")
+    passed[-1] = "disabled_daily_time_trigger_rejected"
+    with connection.cursor() as cur:
+        cur.execute("ALTER TABLE collection_runitem ENABLE TRIGGER s09_item_time_dimension")
     from django.apps import apps
     from django.db import DatabaseError, transaction
 
@@ -550,6 +555,28 @@ def run_probe(root):
     Batch.objects.filter(product=p).delete()
     p.delete()
     sample.delete()
+    current = next(
+        material
+        for material in publication_material()["cnemc"]
+        if material["version"] == "local-thesis-facts-v1"
+    )
+    reference = SourceReference.objects.create(source=cn, **current)
+    p = Product.objects.create(
+        source=cn,
+        source_reference=reference,
+        code="city-list-hour",
+        family="L",
+        shape="L",
+        level="city",
+        contract_version="cnemc.hour.v1",
+        source_timezone="Asia/Shanghai",
+    )
+    Batch.objects.create(product=p, profile="cnemc-hour-v1", source_reference=reference)
+    blocked("uncopyable_source")
+    passed[-1] = "mixed_with_current_cnemc_rejected"
+    Batch.objects.filter(product=p).delete()
+    p.delete()
+    reference.delete()
     cn.delete()
 
     def fail(cur, table, columns, output):

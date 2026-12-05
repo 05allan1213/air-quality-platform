@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
+from io import StringIO
 from pathlib import Path
 from queue import Queue
 from uuid import uuid4
@@ -19,6 +20,7 @@ from collection.adapters import transport
 from collection.models import ControlEvent, Job, Run, RunItem, WorkWindow
 from collection.queries import read_window
 from django.contrib.auth.models import Permission
+from django.core.management import CommandError, call_command
 from django.db import IntegrityError, connection, transaction
 from observations.models import (
     Batch,
@@ -122,6 +124,33 @@ def job(operator, source):
     return make_job(operator, source)
 
 
+def test_fixture_registration_command_and_startup_scan_keep_jobs_disabled(
+    operator, source, settings
+):
+    settings.S03_FIXTURE_HTTP = True
+    product = create_product("L", "L", source)
+    product.contract_version = "s03.f.v1"
+    product.save(update_fields=["contract_version"])
+    args = [
+        "--actor",
+        str(operator.pk),
+        "--executor",
+        str(operator.pk),
+        "--product",
+        str(product.pk),
+        "--profile",
+        "f-exact-v1",
+    ]
+    out = StringIO()
+    call_command("s03_register_job", *args, stdout=out)
+    job = Job.objects.get(pk=int(out.getvalue()))
+    assert job.product == product and not job.enabled and job.next_due_at is None
+    with pytest.raises(CommandError, match="invalid_job"):
+        call_command("s03_register_job", *args, "--cadence", "0")
+    call_command("s03_reconcile_due")
+    assert Job.objects.count() == 1 and not Run.objects.exists() and not WorkWindow.objects.exists()
+
+
 @pytest.fixture(autouse=True)
 def published(monkeypatch, settings):
     settings.S03_FIXTURE_HTTP = True
@@ -162,6 +191,54 @@ def test_v01_database_rejects_duplicate_window_invalid_fence_and_cross_window_it
     with pytest.raises(IntegrityError, match="s03_item_states"), transaction.atomic():
         sql_copy(accepted, item_key="different-key", status="reread")
     assert list(RunItem.objects.values_list("pk", flat=True)) == [accepted.pk]
+
+
+def test_daily_item_has_one_civil_date_bound_to_its_product_and_full_window(operator, source, job):
+    p = create_product("s09-daily", "D", source)
+    p.source_timezone = "Asia/Shanghai"
+    p.save(update_fields=["source_timezone"])
+    daily_job = Job.objects.create(product=p, executor=operator, profile="f-daily-ddl")
+    start = BOUNDARY.replace(hour=16)
+    day = (start + timedelta(hours=8)).date()
+    window = WorkWindow.objects.create(
+        product=p,
+        profile=daily_job.profile,
+        scope_key="national",
+        target_start=start,
+        target_end=start + timedelta(days=1),
+    )
+    run = Run.objects.create(
+        job=daily_job, window=window, actor=operator, executor=operator, reason="manual"
+    )
+    item = RunItem.objects.create(
+        run=run,
+        window=window,
+        generation=1,
+        owner=uuid4(),
+        item_key=f"1/{day}/AQI",
+        object_code="123",
+        indicator="AQI",
+        local_report_date=day,
+        report_city=job.city,
+        accepted=True,
+        status="accepted",
+    )
+    for fields, error in [
+        ({"observed_at": start}, "s09_item_one_time_key"),
+        ({"local_report_date": None}, "item time dimension"),
+        ({"local_report_date": day - timedelta(days=1)}, "item time dimension"),
+        ({"local_report_date": None, "observed_at": start}, "item time dimension"),
+    ]:
+        with pytest.raises(IntegrityError, match=error), transaction.atomic():
+            sql_copy(item, item_key="another", **fields)
+    hourly = services.submit(operator.pk, request(job))
+    with pytest.raises(IntegrityError, match="item time dimension"), transaction.atomic():
+        sql_copy(item, item_key="another", run=hourly.pk, window=hourly.window_id)
+    with (
+        pytest.raises(IntegrityError, match="immutable collection acceptance"),
+        transaction.atomic(),
+    ):
+        RunItem.objects.filter(pk=item.pk).update(object_code="changed")
 
 
 def test_v07_concurrent_equivalent_jobs_and_shared_idempotency_use_one_window(operator, job):

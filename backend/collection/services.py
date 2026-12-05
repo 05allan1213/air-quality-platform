@@ -59,6 +59,7 @@ WIRE_QUALITY_CODES = frozenset(
         "station_mismatch",
         "identity_window_crossing",
         "exact_target_mismatch",
+        "report_not_published",
         "too_many_duplicates",
     }
 )
@@ -120,6 +121,8 @@ def register(job, actor_id, target, reason, *, request_id=None, scheduled_for=No
         actor(actor_id, "review_observation")
     check_sample_trigger(endpoint, job.product.source_reference, reason, scheduled_for)
     now = clock()
+    if endpoint == "A06":
+        target_code(job, now)
     if schedule_segments.handoff_pause_pending(job, now):
         raise Denied("collection_paused")
     key = schedule_segments.scope_key(job)
@@ -133,7 +136,9 @@ def register(job, actor_id, target, reason, *, request_id=None, scheduled_for=No
             if (prior.job_id, prior.reason, prior.window.target_end) != (job.pk, reason, end):
                 raise Denied("request_conflict")
             return prior
-    schedule_segments.check_owner(job, end - HOUR, now)
+    schedule_segments.check_owner(
+        job, target if job.profile == cnemc_jobs.DAY_PROFILE else end - HOUR, now
+    )
     # Even with E unknown, local identity and processing selectors must be independently proven.
     if (
         endpoint
@@ -245,7 +250,14 @@ def locked(run_id):
         or not (window.disposed or job.disposed)
         and (window.selection != job.selection or window.standard != job.standard)
         or run.validation_grant_id != job.validation_grant_id
-        or window.scope_key != (f"city:{job.city_id}" if job.city_id else "national")
+        or window.scope_key
+        != (
+            f"compare:{run.predecessor.window_id}"
+            if run.reason == "compare_hour" and run.endpoint == "A10" and run.predecessor_id
+            else f"city:{job.city_id}"
+            if job.city_id
+            else "national"
+        )
     ):
         raise Denied("window_contract_conflict")
     run.job = job
@@ -254,6 +266,10 @@ def locked(run_id):
 
 
 def authorized(run):
+    if run.reason == "compare_hour":
+        from .station_comparison import authority
+
+        return authority(run)
     if run.window.disposed:
         raise Denied("window_disposed")
     if run.validation_grant_id:
@@ -266,6 +282,9 @@ def authorized(run):
         actor(run.actor_id, "review_observation")
     if run.endpoint != cnemc_jobs.endpoint_for(run.job, intent(run)):
         raise Denied("window_contract_conflict")
+    if run.job.profile == cnemc_jobs.DAY_PROFILE and run.request_state == "unsent":
+        now = clock()
+        schedule_segments.check_owner(run.job, now, now)
     caps = admission(
         run.job, run.actor_id, run.window.target_start, run.window.target_end, endpoint=run.endpoint
     )
@@ -404,7 +423,6 @@ def reserve(run_id, owner):
         if run.endpoint and w.runs.filter(reserved_at__isnull=False).count() >= 2 * MAX_ATTEMPTS:
             raise Denied("window_budget_exhausted")
         budget(job, caps, now)
-        code = target_code(job, w.target_end - HOUR)
         final_caps = authorized(run)
         now = clock()
         if final_caps != caps:
@@ -421,6 +439,7 @@ def reserve(run_id, owner):
         return None
     if not can_fetch(job, w.target_end, now):
         raise Denied("backfill_unavailable")
+    code = target_code(job, now if run.endpoint == "A06" else w.target_end - HOUR)
     run.source_reference_id = job.product.source_reference_id
     run.request_state = "possible"
     run.reserved_at = now
@@ -428,6 +447,10 @@ def reserve(run_id, owner):
 
     run.occupied_until = now + timedelta(seconds=HTTP_DEADLINE + 2)
     run.save(update_fields=["source_reference", "request_state", "reserved_at", "occupied_until"])
+    if run.job.profile == cnemc_jobs.DAY_PROFILE:
+        # Fence the reservation itself at midnight or handoff. An already reserved
+        # response remains attributable to its original window after that boundary.
+        run.rights_boundary = quota_check_at(run, w.target_end + timedelta(days=1))
     guard_update(run, owner, lease_until=now + LEASE)
     if run.endpoint:
         return (
@@ -493,7 +516,7 @@ def retry_time(run, now):
 def recover_owner(window, now):
     old = Run.objects.select_for_update().get(window=window, owner=window.owner, status="running")
     terminal(old, "expired", "lease_expired")
-    if old.attempt < MAX_ATTEMPTS and not window.disposed:
+    if old.reason != "compare_hour" and old.attempt < MAX_ATTEMPTS and not window.disposed:
         old.next_retry_at = retry_time(old, now)
         old.save(update_fields=["next_retry_at"])
     window.owner = None
@@ -501,6 +524,23 @@ def recover_owner(window, now):
     if not window.closed_at:
         window.result = "partial" if window.items.filter(accepted=True).exists() else "failed"
     window.save(update_fields=["owner", "lease_until", "result"])
+
+
+def pause_target(run, action, code, retry_after):
+    target = run.job.product.source if action == "source" else run.job.product
+    before = control.state(action, target)
+    target.collection_pause = code
+    fields = ["collection_pause"]
+    if action == "source":
+        if retry_after and target.collection_resume_after:
+            retry_after = max(retry_after, target.collection_resume_after)
+        target.collection_resume_after = retry_after or target.collection_resume_after
+        fields.append("collection_resume_after")
+    target.save(update_fields=fields)
+    version = control.bump_shared(action, target)
+    control.automatic(
+        run.job, action, target, before, "paused", version - 1, version, code, run=run
+    )
 
 
 @transaction.atomic
@@ -527,29 +567,7 @@ def record_failure(run_id, owner, code, *, action="fail", responded=False, retry
         scope = data_scope(run.job, w.target_start, w.target_end)
         record_run_issue(run, code, scope, rule=1)
     if action in {"source", "product"}:
-        target = run.job.product.source if action == "source" else run.job.product
-        before = control.state(action, target)
-        target.collection_pause = code
-        fields = ["collection_pause"]
-        if action == "source":
-            # A later event cannot shorten an existing cooldown.
-            if retry_after and target.collection_resume_after:
-                retry_after = max(retry_after, target.collection_resume_after)
-            target.collection_resume_after = retry_after or target.collection_resume_after
-            fields.append("collection_resume_after")
-        target.save(update_fields=fields)
-        after_version = control.bump_shared(action, target)
-        control.automatic(
-            run.job,
-            action,
-            target,
-            before,
-            "paused",
-            after_version - 1,
-            after_version,
-            code,
-            run=run,
-        )
+        pause_target(run, action, code, retry_after)
     if action == "retry" and run.attempt < MAX_ATTEMPTS and can_fetch(run.job, w.target_end, now):
         run.next_retry_at = retry_time(run, now)
         run.save(update_fields=["next_retry_at"])
@@ -566,6 +584,11 @@ def record_failure(run_id, owner, code, *, action="fail", responded=False, retry
 
 
 def quota_check_at(run, available_at):
+    if run.job.profile == cnemc_jobs.DAY_PROFILE:
+        boundary = schedule_segments.segment_end(run.job)
+        return min(
+            available_at, run.window.target_end + timedelta(days=1), boundary or available_at
+        )
     if run.job.profile == "f-latest-v1" or run.endpoint:
         return min(available_at, run.window.target_end)
     return available_at
@@ -672,6 +695,20 @@ def scheduled(job_id):
     due = job.next_due_at
     cadence = timedelta(seconds=job.cadence_seconds)
     boundary = job.effective_until
+    if job.profile == cnemc_jobs.DAY_PROFILE:
+        boundary = schedule_segments.segment_end(job)
+        if boundary and now >= boundary:
+            if due < boundary:
+                ControlEvent.objects.create(
+                    job=job,
+                    actor_id=job.executor_id,
+                    action="skipped_slots",
+                    slot_start=due,
+                    slot_end=boundary,
+                )
+            job.next_due_at = None
+            job.save(update_fields=["next_due_at"])
+            return
     if boundary and due >= boundary:
         job.next_due_at = None
         job.save(update_fields=["next_due_at"])
@@ -927,7 +964,9 @@ def execute(run_id):
     except adapters.WireError as exc:
         code = exc.code
         action = (
-            "retry"
+            "fail"
+            if code == "report_not_published"
+            else "retry"
             if code in {"upstream_transient", "timeout"}
             else "source"
             if code
@@ -1057,7 +1096,11 @@ def register_job(
     )
     if city_id is not None and city is None:
         raise Denied("invalid_job")
-    parse_due = cnemc_jobs.due_time if profile == cnemc_jobs.PROFILE else parse_hour
+    parse_due = (
+        cnemc_jobs.due_time
+        if profile in (cnemc_jobs.PROFILE, cnemc_jobs.DAY_PROFILE)
+        else parse_hour
+    )
     due = parse_due(first_due) if first_due else None
     job = Job(
         product=product,

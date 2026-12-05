@@ -262,7 +262,9 @@ class RunItem(models.Model):
     item_key = text(160)
     object_code = text()
     indicator = text(32)
-    observed_at = models.DateTimeField()
+    observed_at = models.DateTimeField(null=True)
+    local_report_date = models.DateField(null=True)
+    report_city = models.ForeignKey(City, null=True, on_delete=models.PROTECT)
     generation = models.PositiveBigIntegerField()
     owner = models.UUIDField()
     accepted = models.BooleanField(default=False)
@@ -271,6 +273,11 @@ class RunItem(models.Model):
 
     class Meta:
         constraints = [
+            models.CheckConstraint(
+                condition=Q(observed_at__isnull=False, local_report_date__isnull=True)
+                | Q(observed_at__isnull=True, local_report_date__isnull=False),
+                name="s09_item_one_time_key",
+            ),
             models.UniqueConstraint(fields=["run", "item_key"], name="s03_run_item"),
             models.UniqueConstraint(
                 fields=["window", "item_key"],

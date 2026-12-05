@@ -11,7 +11,7 @@ from django.db import connection, transaction
 from django.db.models import DateTimeField, Func, Subquery
 from django.utils.crypto import constant_time_compare
 from observations.models import Product, SiteEpoch, Source, Station
-from observations.policy import Denied, clock
+from observations.policy import Denied, clock, share_row_ids
 from observations.research_access import Access, ResearchContext
 from observations.s04_http import decode_cursor, encode_cursor, page_size, params
 from rest_framework.response import Response
@@ -115,10 +115,11 @@ def lock_users_and_groups(ids):
 class SessionCheck:
     """Recheck the signed database session referenced by the incoming cookie."""
 
-    def __init__(self, request):
+    def __init__(self, request, *, shared_lock=False):
         self.user_id = request.user.pk
         self.key = request.COOKIES.get(settings.SESSION_COOKIE_NAME)
-        user = get_user_model().objects.select_for_update().filter(pk=self.user_id).first()
+        users = get_user_model().objects.filter(pk=self.user_id)
+        user = self._locked_first(users, shared_lock)
         if not self.key or request.session.session_key != self.key:
             raise Denied("not_authenticated")
         # The user lock serializes every session-generation writer. Read the bound
@@ -128,9 +129,17 @@ class SessionCheck:
                 AccountState.objects.filter(pk=self.user_id).values("session_generation")[:1]
             )
         )
-        row = self.rows.select_for_update().first()
+        row = self._locked_first(self.rows, shared_lock)
         self.now = clock()
         self.verify(user, row, self.now)
+
+    @staticmethod
+    def _locked_first(rows, shared_lock):
+        if not shared_lock:
+            return rows.select_for_update().first()
+        # Fetch after locking so generation and session contents cannot predate a wait.
+        locked = share_row_ids(rows)
+        return rows.filter(pk__in=locked).first()
 
     def finish(self, relations):
         user = get_user_model().objects.filter(pk=self.user_id).first()

@@ -64,10 +64,47 @@ def requests(monkeypatch):
     return caught
 
 
+def test_a10_transport_will_not_dispatch_if_reservation_expired_during_setup(
+    settings, requests, monkeypatch
+):
+    settings.CNEMC_FIXTURE_HTTP = True
+    until = TARGET + timedelta(seconds=17)
+    instants = iter([TARGET, until])
+
+    class Wall(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(instants)
+
+    monkeypatch.setattr(cnemc.transport, "datetime", Wall)
+    with pytest.raises(WireError, match="comparison_reservation_expired"):
+        cnemc.fetch("A10", None, "", TARGET, synthetic=True, reserved_until=until)
+    assert requests == []
+
+
+def test_a10_slow_response_is_cut_off_at_the_absolute_reservation_deadline(settings, monkeypatch):
+    import asyncio
+
+    seen = []
+
+    async def slow(request):
+        seen.append(request)
+        await asyncio.sleep(4)
+        return httpx.Response(200, stream=Stream())
+
+    settings.CNEMC_FIXTURE_HTTP = True
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(slow))
+    until = datetime.now(UTC) + timedelta(seconds=1)
+    with pytest.raises(WireError, match="^timeout$"):
+        cnemc.fetch("A10", None, "", TARGET, synthetic=True, reserved_until=until)
+    assert len(seen) == 1 and datetime.now(UTC) < until + timedelta(seconds=2)
+
+
 @pytest.mark.parametrize(
     ("endpoint", "method", "path", "query", "form"),
     [
         ("A01", "GET", "/CityData/GetAllCityRealTimeAQIModels", {}, {}),
+        ("A02", "GET", "/CityData/GetAllCityDayAQIModels", {}, {}),
         ("A03", "POST", "/CityData/GetAQIDataPublishLiveInfo", {"cityCode": CODE}, {}),
         ("A04", "GET", "/CityData/GetAQIDataPublishLive", {"cityName": AREA}, {}),
         (
@@ -78,6 +115,13 @@ def requests(monkeypatch):
             {},
         ),
         ("A07", "POST", "/HourChangesPublish/GetAllAQIPublishLive", {}, {}),
+        (
+            "A06",
+            "POST",
+            "/HourChangesPublish/GetCityDayAqiHistoryByCondition",
+            {"citycode": CODE},
+            {},
+        ),
         (
             "A10",
             "POST",
@@ -156,6 +200,141 @@ def test_projection_keeps_levels_concentrations_and_trend_distinct():
     assert live["CO"].data.unit == "mg/m³" and live["CO"].data.value == Decimal("0.31")
     assert not live["O3"].present and live["O3"].issue == "missing_key"
     assert tuple(fields(trend)) == ("AQI",)
+
+
+def daily(packet, **kwargs):
+    return cnemc.parse(
+        "A02",
+        json.dumps(packet).encode(),
+        TARGET + timedelta(days=1, hours=2),
+        start=TARGET,
+        end=TARGET + timedelta(days=1),
+        **{"selection": ALL, **kwargs},
+    )
+
+
+def test_daily_aqi_uses_civil_day_and_only_the_published_measure():
+    packet = [
+        ROW | {"AQI": 0, "PM2_5Level": 1, "PM2_5": 42},
+        ROW | {"CityCode": "888888", "AQI": "/"},
+    ]
+    by_code = {row.object_code: row for row in daily(packet).rows}
+    row = by_code[CODE]
+    assert tuple(fields(row)) == ("AQI",)
+    v = fields(row)["AQI"].data
+    assert v.value == 0 and v.quality == "valid" and v.unit == "1"
+    assert v.standard_series == "unknown" and not v.comparable and v.grade is None
+    assert (
+        row.time.observed_at_utc is None and row.time.local_report_date.isoformat() == "2026-04-02"
+    )
+    assert (row.time.window_start, row.time.window_end) == (TARGET, TARGET + timedelta(days=1))
+    assert (row.time.report_kind, row.time.window_definition) == ("daily", "local_daily")
+    assert fields(by_code["888888"])["AQI"].data.value is None
+
+
+@pytest.mark.parametrize(
+    ("bad", "error"),
+    [
+        ("2026-04-01T00:00:00", "exact_target_mismatch"),
+        ("2026-04-03T00:00:00", "exact_target_mismatch"),
+        ("2026-04-02T01:00:00", "invalid_time"),
+    ],
+)
+def test_daily_mixed_release_rejected_before_selected_city_projection(bad, error):
+    with pytest.raises(WireError, match=error):
+        daily(
+            [ROW, ROW | {"CityCode": "888888", "TimePoint": bad}],
+            selection={"mode": "include", "objects": {CODE: ["AQI"]}},
+        )
+
+
+def test_daily_rejects_empty_conflicting_label_and_incomplete_day():
+    with pytest.raises(WireError, match="exact_target_mismatch"):
+        daily([])
+    with pytest.raises(WireError, match="source_time_conflict"):
+        daily([ROW | {"TimePointStr": "2026-04-01T00:00:00"}])
+    with pytest.raises(WireError, match="invalid_target"):
+        parse("A02", [ROW])
+
+
+def test_daily_only_a_coherent_older_city_packet_is_a_publication_gap():
+    old = ROW | {"TimePoint": "2026-04-01T00:00:00"}
+    with pytest.raises(WireError, match="report_not_published"):
+        daily([old, old | {"CityCode": "888888"}])
+    for row, error in [
+        (old | {"TimePoint": "2026-03-31T00:00:00"}, "exact_target_mismatch"),
+        (ROW, "exact_target_mismatch"),
+        (old | {"Area": None}, "invalid_identity"),
+        (old | {"StationCode": "F-1"}, "shape_mismatch"),
+        (None, "invalid_row"),
+    ]:
+        with pytest.raises(WireError, match=error):
+            daily([old, row])
+
+
+def test_daily_offset_instant_retains_its_label_but_is_not_an_hourly_observation():
+    (row,) = daily([ROW | {"TimePoint": TARGET.isoformat(), "TimePointStr": "2026-04-02"}]).rows
+    assert row.time.source_time == TARGET.isoformat() and row.time.observed_at_utc is None
+    assert row.time.local_report_date.isoformat() == "2026-04-02"
+    with pytest.raises(WireError, match="invalid_target"):
+        cnemc.parse(
+            "A02",
+            json.dumps([ROW]).encode(),
+            TARGET + timedelta(hours=12),
+            start=TARGET,
+            end=TARGET + timedelta(days=1),
+            selection=ALL,
+        )
+
+
+def test_a06_rolling_report_rows_keep_civil_days_and_daily_statistics_distinct():
+    end = TARGET + timedelta(days=14)
+    first = ROW | dict(
+        TimePoint=dotnet(TARGET),
+        CO="0.91",
+        O3=99,
+        PM2_5=80,
+        SO2_24h=7,
+        NO2_24h=8,
+        PM10_24h=9,
+        CO_24h="0.40",
+        O3_8h_24h=0,
+    )
+    last = first | dict(TimePoint=dotnet(end - timedelta(days=1)), PM2_5_24h="/", O3_8h_24h=29)
+
+    def report(packet):
+        return cnemc.parse(
+            "A06",
+            json.dumps(packet).encode(),
+            end + timedelta(hours=2),
+            start=TARGET,
+            end=end,
+            city_code=CODE,
+            city_name=AREA,
+            selection=ALL,
+        )
+
+    parsed = report([last, first, first | {"TimePoint": dotnet(TARGET - timedelta(days=1))}])
+    a, b = parsed.rows
+    assert parsed.issues == ("outside_target",)
+    assert [r.time.local_report_date.isoformat() for r in (a, b)] == ["2026-04-02", "2026-04-15"]
+    assert a.time.observed_at_utc is b.time.observed_at_utc is None
+    assert a.time.source_time == first["TimePoint"] and a.time.window_end == TARGET + timedelta(
+        days=1
+    )
+    f = fields(a)
+    assert f["CO"].data.value == Decimal("0.40") and f["CO"].data.unit == "mg/m³"
+    assert f["O3"].data.value == 0 and f["O3"].data.unit == "µg/m³"
+    assert [f[k].data.value for k in ("AQI", "SO2", "NO2", "PM10")] == [43, 7, 8, 9]
+    assert not f["PM2.5"].present and fields(b)["PM2.5"].data.quality == "missing"
+    for bad, error in [
+        (dict(CityCode="888888"), "city_mismatch"),
+        (dict(Area="F other"), "city_mismatch"),
+        (dict(TimePoint=dotnet(end)), "exact_target_mismatch"),
+        (dict(TimePointStr=dotnet(TARGET + timedelta(days=1))), "source_time_conflict"),
+    ]:
+        with pytest.raises(WireError, match=error):
+            report([first, first | bad])
 
 
 def test_c_checks_array_shape_city_scope_and_timestamp():

@@ -5,6 +5,7 @@ from datetime import timedelta
 from django.db.models import Q
 from observations.policy import Denied
 
+from .cnemc_jobs import DAY_PROFILE
 from .models import ControlEvent, Job, WorkWindow
 
 HOUR = timedelta(hours=1)
@@ -22,9 +23,23 @@ def same_scope(job):
     return Job.objects.filter(product_id=job.product_id, city_id=job.city_id, profile=job.profile)
 
 
+def segment_end(job):
+    if job.plan_state != "legacy":
+        return job.effective_until
+    return (
+        same_scope(job)
+        .filter(plan_state="active")
+        .order_by("effective_from")
+        .values_list("effective_from", flat=True)
+        .first()
+    )
+
+
 def check_owner(job, target, now):
+    # Daily delivery slots can refer to the same report across an intraday handoff.
+    last = max(target, now) if job.profile == DAY_PROFILE else target
     if job.plan_state == "legacy":
-        if same_scope(job).filter(plan_state="active", effective_from__lte=target).exists():
+        if same_scope(job).filter(plan_state="active", effective_from__lte=last).exists():
             raise Denied("precondition_conflict")
         return
     if (
@@ -32,7 +47,7 @@ def check_owner(job, target, now):
         or target < job.effective_from
         or now < job.effective_from
         or job.effective_until is not None
-        and target >= job.effective_until
+        and last >= job.effective_until
     ):
         raise Denied("precondition_conflict")
 

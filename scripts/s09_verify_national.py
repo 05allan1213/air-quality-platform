@@ -44,7 +44,11 @@ def ledger():
     windows = facts["windows"]
     require(windows and facts["rows"] and not facts["raw"], "missing_or_raw_facts")
     for window in windows:
-        require(facts["counts"].get(window["run"]) == window["manifest"], "uncounted_manifest")
+        require(
+            facts["counts"].get(window["run"]) == window["accepted"]
+            and window["accepted"] + window["rejected"] == window["items"] == window["manifest"],
+            "uncounted_manifest",
+        )
     rows = [
         (
             as_time(hour),

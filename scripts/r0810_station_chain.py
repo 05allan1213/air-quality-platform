@@ -7,6 +7,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlencode
@@ -53,7 +54,7 @@ def station(code, city_code, stamp, *, name="Fixture station", area="Fixture cit
     }
 
 
-def origin(first, events):
+def origin(first, events, *, capacity=False):
     def milliseconds(stamp):
         return f"/Date({int(stamp.timestamp()) * 1000})/"
 
@@ -84,7 +85,23 @@ def origin(first, events):
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self):
-            rows = responses.pop((self.command, self.path), None)
+            if capacity:
+                rows = None
+                if (self.command, self.path) == ("POST", A07) and len(events) < 2:
+                    stamp = milliseconds(first + len(events) * HOUR)
+                    rows = [
+                        station(
+                            f"F{i:05}",
+                            str(900000 + i % 341),
+                            stamp,
+                            name=f"Fixture station {i}",
+                            area=f"Fixture city {i % 341}",
+                        )
+                        | dict(PM2_5=8, PM10=12, CO=0.3, NO2=4, SO2=5, O3=21)
+                        for i in range(1601)
+                    ]
+            else:
+                rows = responses.pop((self.command, self.path), None)
             events.append({"method": self.command, "path_matches": rows is not None})
             if rows is None:
                 self.send_error(404)
@@ -158,7 +175,7 @@ def job(operator, endpoint):
     return record
 
 
-def verify(root, runtime, first, result):
+def verify(root, runtime, first, result, *, capacity=False):
     from collection.models import Run
     from collection.services import submit
     from config.celery import app
@@ -173,7 +190,7 @@ def verify(root, runtime, first, result):
     )
     events = result["origin_requests"] = []
     attempts = result["runs"] = []
-    with origin(first, events) as port:
+    with origin(first, events, capacity=capacity) as port:
         runtime.start("worker", sys.executable, __file__, "_worker", str(port))
 
         def subscribed():
@@ -181,10 +198,12 @@ def verify(root, runtime, first, result):
             return app.control.inspect(destination=[runtime.node], timeout=1).active_queues()
 
         wait_for("08.10 S Worker subscription", subscribed, seconds=15)
-        for offset, endpoint in enumerate(PRODUCTS):
+        for offset, endpoint in enumerate(("A07", "A07") if capacity else PRODUCTS):
             stamp = first + offset * HOUR
             advance(root, stamp + timedelta(minutes=10))
-            record = job(operator, endpoint)
+            if not capacity or offset == 0:
+                record = job(operator, endpoint)
+            started = time.monotonic()
             run = submit(
                 operator.pk,
                 dict(
@@ -199,7 +218,7 @@ def verify(root, runtime, first, result):
                 current = Run.objects.get(pk=run_id)
                 return current if current.status not in {"pending", "running"} else None
 
-            run = wait_for("station Worker write", settled, seconds=25)
+            run = wait_for("station Worker write", settled, seconds=610 if capacity else 25)
             require(run.status == "finished", f"station_{run.status}_{run.error_code}")
             require(
                 run.source_reference_id
@@ -211,6 +230,7 @@ def verify(root, runtime, first, result):
             attempts.append(
                 {
                     "endpoint": endpoint,
+                    "elapsed_seconds": round(time.monotonic() - started, 3),
                     "status": run.status,
                     "accepted": run.items.filter(accepted=True).count(),
                     "quality_rows": {
@@ -221,6 +241,26 @@ def verify(root, runtime, first, result):
                     "expected": run.window.expected,
                 }
             )
+
+    if capacity:
+        from observations.models import Receipt
+
+        require(len(events) == 2 and all(r["path_matches"] for r in events), "capacity_requests")
+        require(
+            StationIdentifier.objects.count() == SiteEpoch.objects.count() == 1601,
+            "capacity_station_epochs",
+        )
+        require(CityIdentifier.objects.count() == 341, "capacity_cities")
+        require(
+            all(r["accepted"] == 7 * 1601 and not r["quality_rows"] for r in attempts),
+            "capacity_items",
+        )
+        require(
+            Receipt.objects.filter(station_revision__is_current=True, outcome="first").count()
+            == 2 * 7 * 1601,
+            "capacity_receipts",
+        )
+        return
 
     with connection.cursor() as cur:
         cur.execute("""
@@ -272,7 +312,7 @@ def verify(root, runtime, first, result):
     result["station_epochs"] = SiteEpoch.objects.count()
 
 
-def sandbox(env):
+def sandbox(env, *, capacity=False):
     root = check_environment(env)
     result = {"status": "FAIL", "network": check_process_network(env["S06_HOST_NET_NS"])}
     result["database"] = check_database(env, empty=True)
@@ -289,7 +329,7 @@ def sandbox(env):
             call_command("migrate", verbosity=0, interactive=False)
             first = (datetime.now(UTC) + HOUR).replace(minute=0, second=0, microsecond=0)
             with clock_patch:
-                verify(root, runtime, first, result)
+                verify(root, runtime, first, result, capacity=capacity)
         result["status"] = "PASS"
     finally:
         result["lifecycle"] = runtime.lifecycle
@@ -297,12 +337,14 @@ def sandbox(env):
     return 0
 
 
-def host():
+def host(*, capacity=False):
     name = f"s07-b-{secrets.token_hex(6)}"
     root = make_root(name)
     env = environment(name, root)
     result = {
-        "scope": "08.10 A03/A04/A05/A07 Worker",
+        "scope": "S09 A07 two 1601-station F packages"
+        if capacity
+        else "08.10 A03/A04/A05/A07 Worker",
         "origin": "F",
         "status": "FAIL",
         "rejections": [],
@@ -311,9 +353,12 @@ def host():
     try:
         with freeze_source(root) as (snapshot, digest), cluster(env, result):
             result["source_sha256"] = digest
-            cmd = sandbox_command(env, snapshot, "guard")[:-3] + [__file__, "_sandbox"]
+            cmd = sandbox_command(env, snapshot, "guard")[:-3] + [
+                __file__,
+                "_capacity" if capacity else "_sandbox",
+            ]
             result["sandbox_exit"] = subprocess.run(
-                cmd, cwd=ROOT, env=env, check=False, timeout=100
+                cmd, cwd=ROOT, env=env, check=False, timeout=1300 if capacity else 100
             ).returncode
         result["status"] = "PASS" if result["sandbox_exit"] == 0 else "FAIL"
     finally:
@@ -327,11 +372,11 @@ def host():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["_sandbox"]:
-        raise SystemExit(sandbox(os.environ))
+    if sys.argv[1:] in (["_sandbox"], ["_capacity"]):
+        raise SystemExit(sandbox(os.environ, capacity=sys.argv[1] == "_capacity"))
     if len(sys.argv) == 3 and sys.argv[1] == "_worker":
         worker(os.environ, int(sys.argv[2]))
-    elif len(sys.argv) == 1:
-        raise SystemExit(host())
+    elif sys.argv[1:] in ([], ["--capacity"]):
+        raise SystemExit(host(capacity=bool(sys.argv[1:])))
     else:
         raise IsolationError("invalid_argument")

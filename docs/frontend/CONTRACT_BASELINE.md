@@ -47,6 +47,8 @@
 | M04/05/07 `me/saved-queries/`、`{item_id}/`、`{item_id}/run/` | 创建/更新只接受 `statistics/compare/pearson`，PATCH 带 `intent_revision`，陈旧为 `409/input_changed`。run 的 `current/data_changed/baseline_unavailable` 有结果与意图修订，`target_unavailable` 只给 state，`method_changed` 给 `method_version`。 | `detail` 留给明细父意图，不能保存。取单个方案只读本人意图，重跑时复核当前来源、批次及父选择。机器规范已校正保存方案的方法枚举。BG-022/041。方案 `air-quality-platform:backend/accounts/research_saved.py` |
 | M04–07 `POST me/exports/` 与票据 GET/DELETE/download | `kind=detail/aggregate,groups:[规范父意图+研究input_version],fields?`。实装 1–2 组、同一域，≤12000 格/5 对象/7 指标。`fields` 省略或 `[]` 取全部必备列，附加列按导出类型白名单。签发 201 `{id:UUID,kind,created_at,expires_at}` 或 200 `{state:"no_data"}`。GET 单票只给四字段。 | 本轮将现行 OpenAPI 的 `ExportIntent.groups.maxItems` 从 5 校为 2。M06 当前在用户确认后才预读整组 `method=detail,support=observed`，随即签票。预读可包括可披露的非 valid 已报行。确认前展示实际父范围是 §6.5 的验收条件。下载成功为 `text/csv`，最多 10000 行/4 MiB，拒绝无附件。票据元数据 GET 对本人仍保留的过期票可回 200。现行票与旧签名票拒绝顺序见 §6.5。当前 `s05.csv.v2` 逐行写入 `data_scope`，旧版票据的兼容处理见 §6.5。D 正式导出验收独立排期。BG-015–018/043。票据及 CSV `air-quality-platform:backend/accounts/research_exports.py` |
 
+前述研究工作台的 `GET catalog/series/` 可按 `projection=products` 获取产品、时标与统计口径，或按 `projection=station_cities&product=…` 获取所选 S/H 产品的所属城市；均返回 `{projection,results,page}`。按 `product` 与 `station_city` 取全窗可用的城内明细，不与 `city`、`projection` 混用。默认不带这些参数时仍返回原有的可分析片段。候选不能代替运行研究时的同城、兼容性与当期来源核验，不据此推断任何应到数。
+
 ## 4. 治理 —— 权限、状态与回执
 
 | 页面和读取入口 | 已核对的实装行为 | 写、恢复和隐匿边界 |
@@ -60,6 +62,10 @@
 | M10 `GET admin/operations/health/` 与 `admin/operations/trends/` | 独立 `diagnose_operations` 能力可见组件；窗口需附加具名审阅权且有可见运行范围。`include=first_valid_write` 取窗口最近首次有效写入，`known/none/unavailable` 分开。趋势按获权产品和 `[start,end)` 源地方日，最长 30 日，分子分母未知、局部和截断分别投影。 | 保留现有有效覆盖、平均执行时间两图及表格。全局深度/源端健康、小时分母待定义。账号 REST 按 `manage_accounts` 的有效权限与目标管辖核，原生 `/admin/` 另需 active staff。导航投影对账号动作也要求 staff，这三者分别验收。BG-023/024/038–040。诊断 `air-quality-platform:backend/accounts/operations.py` · 账号管辖 `air-quality-platform:backend/accounts/governance.py` |
 
 治理命令的现代信封以非负 `expected_version` 和同一 `request_id` 绑定原操作、主体与参数。在支持该协议的入口，同信封查原回执，换参数/旧版本按冲突处理。登录、方案创建、签票和导入各有自己的恢复行为。超时优先保留原身份或编号再读，使用新 UUID 重写可能产生另一个动作。调度、控制、质量的理由按端点分开，现有调度已逐动作校验，质量/部分采集仅校验理由全集。BG-037 的整改必须保留原已提交命令的可查证性。命令身份 `air-quality-platform:backend/accounts/governance.py` · 调度校验 `air-quality-platform:backend/collection/s08_schedule.py`
+
+**第 09 阶段 M10 写入量**：`readOperationsTrend` 默认保留 `window_anchor=target_end_exclusive` 及原 `buckets`。`listManagementProducts` 在 `purpose=operations` 的产品条目上独立声明 `write_metric=writes`；默认覆盖读取被拒绝不取消该入口。查看写入时另读相同条件的 `metric=writes`，返回 `write_anchor=revision_created_at` 和独立的 `write_buckets[{date,new_keys,source_revisions}]`，不重算覆盖或时延。旧后端没有能力标记仍可读原图。按产品源地方时区对修订创建日分桶。新增键、后续源修订只取当前可见采集 Run 中有唯一来源回执的写入；排除重读、冲突候选和人工处置，不要求历史写入仍为当前修订，缺测修订也是写入。不是全部 PG 写入、精确提交时间、获取时间、观测时次或有效样本数。Job 筛选按实际写入 Run。无独立可见依据的日期不填 0，不从差值推算不可见数量。M10 可在覆盖图中切换写入量，同日数据表分别显示两类贡献。
+
+**第 09 阶段 M02/M06 日报**：`discoverObjects?observation_city=…` 的 D 条目可由服务端给出 `dataset_label`。产品号是身份，标签和来源用于展示；同城同日 A02 的全国摘要与 A06 的单城明细是两个结果，不合并、不补值。`readExactObservation` 按选定产品、城市、指标及 `local_report_date` 精确读。A06 首次来源回执明确且匹配指标时，行可带 `report_statistic=daily_aqi | daily_mean | daily_max_8h_mean`，分别为日 AQI、日均、日最大 8 小时平均；不凭 D 形状推断。日浓度的 `standard_series=not_applicable`，日 AQI 按自身标准证据。缺测、无报与有效零不等价。
 
 ## 5. 路由、下钻和返回
 

@@ -4,6 +4,7 @@ from django.db.models import Exists, F, OuterRef, Q, Subquery, TextField
 from django.db.models.functions import Cast
 
 from . import authored_fixture
+from .cnemc_sources import report_statistic
 from .dataset_reads import collection_runs, receipt_credit
 from .models import Receipt
 from .policy import Denied
@@ -55,9 +56,18 @@ def publication_receipts(product):
         collection_item__run_id=F("batch__collection_run__id"),
         collection_item__window_id=F("batch__collection_run__window_id"),
         collection_item__object_code=F(fk + "__key__object_code"),
-        collection_item__observed_at=F(fk + "__key__observed_at_utc"),
+        **(
+            {
+                "collection_item__local_report_date": F(fk + "__key__local_report_date"),
+                "collection_item__report_city_id": F(fk + "__key__city_id"),
+            }
+            if product.shape == "D"
+            else {"collection_item__observed_at": F(fk + "__key__observed_at_utc")}
+        ),
         collection_item__indicator=F(fk + "__key__indicator"),
     )
+    if product.code == "city-trend-day":
+        lineage &= Q(collection_item__report_city_id=F("batch__collection_run__job__city_id"))
     return unique_contributions(product, lineage)
 
 
@@ -231,6 +241,7 @@ def originals(product, revisions):
                 and item.object_code == r.key.object_code
                 and item.indicator == r.key.indicator
                 and item.observed_at == r.key.observed_at_utc
+                and item.local_report_date == r.key.local_report_date
             ):
                 continue
         # Ambiguous attribution is unknown, even if the two receipt texts happen to match.
@@ -246,7 +257,7 @@ def originals(product, revisions):
     return result
 
 
-def metadata(revision, receipt, permitted=None):
+def metadata(product, revision, receipt, permitted=None):
     prov = {key: revision.provenance.get(key) for key in PROVENANCE}
     source = {}
     if receipt is not None:
@@ -258,6 +269,12 @@ def metadata(revision, receipt, permitted=None):
         source.update(receipt.collection_metadata or {})
     for field in OPTIONAL:
         prov[field] = source.get(field) if permitted is None or permitted(field) else None
+    if (
+        (statistic := source.get("report_statistic"))
+        and statistic == report_statistic(product, revision.key.indicator)
+        and (permitted is None or permitted("report_statistic"))
+    ):
+        prov["report_statistic"] = statistic
     return prov
 
 
@@ -274,7 +291,7 @@ def public_rows(ctx, product, revisions):
         receipt = original.get(revision.pk)
         credit = receipt_credit(product, receipt)
         credits = [credit]
-        prov = metadata(revision, receipt)
+        prov = metadata(product, revision, receipt)
         disputed = key.disputed
         reliable = not disputed and revision.quality == "valid" and revision.value is not None
         if disputed:

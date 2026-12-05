@@ -12,11 +12,16 @@ from .models import Job
 
 HOUR = timedelta(hours=1)
 PROFILE = "cnemc-hour-v1"
+DAY_PROFILE = "cnemc-day-v1"
 CATALOG = {"catalog"}
 
 
 def managed(job):
-    return job.product.contract_version == cnemc.VERSION
+    return job.product.contract_version in (cnemc.VERSION, cnemc.DAILY_VERSION)
+
+
+def profile_for(product):
+    return DAY_PROFILE if product.shape == "D" else PROFILE
 
 
 def endpoint_for(job, reason):
@@ -25,7 +30,7 @@ def endpoint_for(job, reason):
     default = cnemc.PRODUCTS.get(job.product.code)
     if not default:
         raise Denied("unregistered_profile")
-    if reason == "backfill" and default == "A07":
+    if reason == "backfill" and default in {"A07", "A02", "A06"}:
         raise Denied("backfill_unavailable")
     return default
 
@@ -37,7 +42,8 @@ def registry(job, endpoint, *, registration=False):
     if job.disposed:
         raise Denied("job_disposed")
     if not (
-        job.profile == PROFILE
+        job.profile == profile_for(p)
+        and p.contract_version == (cnemc.DAILY_VERSION if contract.shape == "D" else cnemc.VERSION)
         and p.source_timezone == cnemc.TIMEZONE
         and p.shape == contract.shape
         and (
@@ -122,6 +128,8 @@ def configure(job):
         raise Denied("obsolete_validation_allocation")
     if job.next_due_at and job.cadence_seconds % 3600:
         raise Denied("invalid_schedule")
+    if job.product.shape == "D" and job.cadence_seconds != 86400:
+        raise Denied("invalid_schedule")
 
 
 def due_time(value):
@@ -140,6 +148,13 @@ def resolved(job, codes, at):
     restrictions = dict(
         source_id=p.source_id, kind="code", code__in=codes, active_period__contains=at
     )
+    if p.shape == "D":
+        from psycopg.types.range import Range
+
+        start = at.astimezone(ZoneInfo(cnemc.TIMEZONE)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        restrictions["active_period__contains"] = Range(start, start + timedelta(days=1), "[)")
     if p.level == "city":
         data = {
             code: (city, geo, city)
@@ -181,12 +196,17 @@ def expected(job, start, end):
         data = resolved(job, job.expected_codes, start)
         for code, fields in job.expected_codes.items():
             for indicator in fields:
-                cells[cell_key(data[code][0], start, indicator)] = [
+                key_time = (
+                    start.astimezone(ZoneInfo(cnemc.TIMEZONE)).date()
+                    if job.product.shape == "D"
+                    else start
+                )
+                cells[cell_key(data[code][0], key_time, indicator)] = [
                     code,
-                    start.isoformat(),
+                    key_time.isoformat(),
                     indicator,
                 ]
-        start += HOUR
+        start += timedelta(days=1) if job.product.shape == "D" else HOUR
     return cells
 
 
@@ -205,7 +225,7 @@ def scopes(job, start, end):
         for code, fields in codes.items():
             for indicator in fields:
                 found.add(Scope(data[code][1], code, indicator, day, day + timedelta(days=1)))
-        start += HOUR
+        start += timedelta(days=1) if job.product.shape == "D" else HOUR
     return found
 
 
@@ -225,7 +245,7 @@ def ensure_schedule(job, *, due=None, replace=None):
     others = (
         Job.objects.filter(
             product__source_id=job.product.source_id,
-            profile=PROFILE,
+            profile=job.profile,
             disposed=False,
         )
         .filter(

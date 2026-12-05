@@ -1,5 +1,41 @@
 {
   "cnemc": {
+    "A10": [
+      {
+        "dataset": "CNEMC national station hour comparison",
+        "version": "local-thesis-station-comparison-v1",
+        "source_url": "https://air.cnemc.cn:18007/About/Index",
+        "checked_on": "2026-12-05",
+        "credit": "中国环境监测总站 · 全国城市空气质量实时发布平台（站点指定整点）；本地研究对照，非官方评价",
+        "use_basis": "公开发布平台指定整点的监测事实；结合发布说明、总站法律声明及校内非商业研究场景作项目判断，非机构许可。",
+        "scope": "按需对照已取得的一个近期 A07 全国批次，逐站址、指标核实同整点的规范值及质量，保留来源回执和汇总。",
+        "restrictions": "共享同源预算，不留原包、不开放原值附件、不用对照覆盖首包或新建站址。不用于任意历史抓取、补采写入或自动轮询；遇来源限制停止。"
+      }
+    ],
+    "A06": [
+      {
+        "dataset": "CNEMC city rolling daily observations",
+        "version": "local-thesis-city-daily-v1",
+        "source_url": "https://air.cnemc.cn:18007/About/Index",
+        "checked_on": "2026-12-05",
+        "credit": "中国环境监测总站 · 全国城市空气质量实时发布平台（单城日报明细）；本地研究整理，非官方评价",
+        "use_basis": "官方城市页按城码展示近期各自然日监测事实。结合公开发布说明、总站法律声明及校内非商业学习研究用途作项目判断，不代表总站授权或签发许可。",
+        "scope": "按需低频请求已识别城市的一个近期滚动包，在本机规范化保存实得报告日、城码及名称、日AQI、五项日均浓度、日最大8小时平均臭氧、单位、质量及批次，用于认证查询与校内现场展示。",
+        "restrictions": "共享同源预算，不逐日请求、不轮询全国城市；不留原包、页面或图表，不建立镜像或公开原值附件。不承诺完整14日、不倒推小时身份、应到名册或达标评价，不补写全国日报摘要。遇访问限制停止并复核。仅适用于新A06批次。"
+      }
+    ],
+    "A02": [
+      {
+        "dataset": "CNEMC national daily city AQI",
+        "version": "local-thesis-daily-aqi-v1",
+        "source_url": "https://air.cnemc.cn:18007/About/Index",
+        "checked_on": "2026-12-05",
+        "credit": "中国环境监测总站 · 全国城市空气质量实时发布平台（城市日报）；本地研究整理，非官方评价",
+        "use_basis": "公开城市日报页面以全国整包发布监测事实。依据公开发布说明、总站法律声明及校内非商业学习研究场景作项目判断，不代表总站授权或签发许可。",
+        "scope": "按上海地方日每日一次获取全国城市日报摘要，在本机规范化保存报告日、城码及名称、日AQI、来源描述、质量和批次，用于认证查询与校内现场展示。",
+        "restrictions": "共享同源预算，不逐城重复请求、不指定历史日、不留原包和页面、不建立镜像或公开原值附件。不推导日浓度、历史小时身份、达标评价或应到名册；遇访问限制停止并复核。仅适用于新批次，不适用于A06或其他发布方。"
+      }
+    ],
     "A03": [
       {
         "dataset": "CNEMC Beijing city hourly observations",
@@ -10,6 +46,28 @@
         "use_basis": "总站公开发布说明、法律声明及个人学习研究条件。经官方页面正常路径少量取用已公开的监测事实。",
         "scope": "2026-12-04 北京时间20时、21时北京市城市七项指标。每时次一次。限本人在本机认证核对规范化指标、身份、缺测和分析。",
         "restrictions": "当日核完即回收实验库与副本，最迟北京时间23:30。原包仅在内存处理。禁止原值附件、公开发布与连续归档。"
+      },
+      {
+        "dataset": "CNEMC city hourly observations",
+        "version": "local-thesis-city-v1",
+        "source_url": "https://air.cnemc.cn:18007/About/Index",
+        "checked_on": "2026-12-05",
+        "credit": "中国环境监测总站 · 全国城市空气质量实时发布平台；本地研究计算，非官方评价",
+        "use_basis": "官方城市页面按城码读取最新小时监测事实。结合发布说明、总站法律声明及校内非商业研究用途作项目判断，非总站签发的许可。",
+        "scope": "按需选择已识别城市，低频读取并在本机归档城市身份、时刻、AQI、六项浓度及质量、标准和批次。用于认证查询、校内现场展示和本地历史分析。",
+        "restrictions": "不全城逐个轮询、不留原始包或页面，不向公众分发数据、建立镜像或对外提供原值附件。不作达标评价，遇实际访问限制停止并复核。本版不适用于此前批次。"
+      }
+    ],
+    "A07": [
+      {
+        "dataset": "CNEMC national station hourly observations",
+        "version": "local-thesis-stations-v1",
+        "source_url": "https://air.cnemc.cn:18007/About/Index",
+        "checked_on": "2026-12-05",
+        "credit": "中国环境监测总站 · 全国城市空气质量实时发布平台（监测点位）；本地研究计算，非官方评价",
+        "use_basis": "官方点位页以一次全国整包请求发布最新小时站点事实。结合该端点不可按站筛选、发布说明、总站法律声明及本地非商业研究用途作项目判断，非机构许可。",
+        "scope": "每发布周期低频读取全国站点包；本机仅规范化留存站码、站名、城码及城市、时刻、AQI 和六浓度、质量、标准与来源批次。供认证查询、同城分析、校内现场展示。",
+        "restrictions": "单并发，与同源其他产品共用预算；不按城重复拉取全国包，不留原包、源站图表、页面或数据库副本，不公开分发原值。不替代坐标、历史站址、应到名册或达标评价；遇访问限制停用复核。"
       }
     ],
     "A04": [
@@ -22,10 +80,68 @@
         "use_basis": "总站公开发布说明、法律声明及个人学习研究条件。经官方页面正常路径少量取用已公开的监测事实。",
         "scope": "2026-12-04 北京时间20时、21时北京市同城站点七项指标。每时次一次。限本人在本机认证核对规范化指标、身份、缺测和分析。",
         "restrictions": "当日核完即回收实验库与副本，最迟北京时间23:30。原包仅在内存处理。禁止原值附件、公开发布与连续归档。"
+      },
+      {
+        "dataset": "CNEMC city station hourly observations",
+        "version": "local-thesis-city-stations-v1",
+        "source_url": "https://air.cnemc.cn:18007/About/Index",
+        "checked_on": "2026-12-05",
+        "credit": "中国环境监测总站 · 全国城市空气质量实时发布平台（城市点位）；本地研究计算，非官方评价",
+        "use_basis": "官方城市页选城时通过站点列表接口读取该城公开监测事实。结合总站法律声明、发布说明和校内非商业个案研究作项目判断，非机构许可。",
+        "scope": "按需取已识别城市的点位，规范化留存站码、站名、归属、时次、AQI 和六浓度、质量、标准及来源批次，用于本机同城对照、查询和校内现场展示。",
+        "restrictions": "不全城轮询，与全国包同源共预算，不安排重复周期，不建立镜像或公开原值附件，不留原包。零城码不作为身份；不推断历史站址、坐标或应到名单。遇访问限制停用；不改变旧北京批次。"
+      }
+    ],
+    "A05": [
+      {
+        "dataset": "CNEMC city recent hourly AQI",
+        "version": "local-thesis-city-trend-v1",
+        "source_url": "https://air.cnemc.cn:18007/About/Index",
+        "checked_on": "2026-12-05",
+        "credit": "中国环境监测总站 · 全国城市空气质量实时发布平台（城市近期趋势）；本地研究计算，非官方评价",
+        "use_basis": "官方城市页的过去24小时曲线按所选城市请求近期事实。结合发布说明、总站法律声明及校内非商业研究用途作项目判断，非机构许可。",
+        "scope": "仅按需低频取已识别城市的近期滚动包，在本机规范化保存城市身份、实得小时、AQI、质量、标准和来源批次，用于认证查询、分析、校内现场展示。",
+        "restrictions": "不全城轮询、不存原包或图表、不提供公开数据库、原值附件或镜像；不宣称24槽完整、任意日期回溯、达标结论或六浓度。遇访问限制停用，不替换其他端点或历史批次。"
       }
     ]
   },
   "cnemc.fixture": {
+    "A10": [
+      {
+        "dataset": "Loopback A10 comparison fixture",
+        "version": "s09-station-comparison-f-v1",
+        "source_url": "https://example.invalid/s09-a10-fixture",
+        "checked_on": "2026-12-05",
+        "credit": "S09 authored comparison fixture",
+        "use_basis": "Project-authored isolated fixture",
+        "scope": "In-memory comparison of an A10 packet with one original A07 batch",
+        "restrictions": "No publication, observation write or actual CNEMC access."
+      }
+    ],
+    "A06": [
+      {
+        "dataset": "Loopback A06 fixture",
+        "version": "s09-city-daily-f-v1",
+        "source_url": "https://example.invalid/s09-a06-fixture",
+        "checked_on": "2026-12-05",
+        "credit": "S09 authored city daily report fixture",
+        "use_basis": "Project-authored isolated fixture",
+        "scope": "Task-owned A06 rolling city reports",
+        "restrictions": "Not an actual CNEMC publication or a general source edition."
+      }
+    ],
+    "A02": [
+      {
+        "dataset": "Loopback A02 fixture",
+        "version": "s09-daily-aqi-f-v1",
+        "source_url": "https://example.invalid/s09-a02-fixture",
+        "checked_on": "2026-12-05",
+        "credit": "S09 authored daily AQI fixture",
+        "use_basis": "Project-authored isolated fixture",
+        "scope": "Task-owned A02 local report day and city AQI",
+        "restrictions": "Not an actual CNEMC publication or a general source edition."
+      }
+    ],
     "A03": [
       {
         "dataset": "Loopback A03 fixture",

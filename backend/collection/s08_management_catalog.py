@@ -110,7 +110,7 @@ def _check_execution(job, user, target, reason, now):
     if not can_fetch(job, end, now):
         raise Denied()
     budget(job, caps, now)
-    target_code(job, target)
+    target_code(job, now if endpoint == "A06" else target)
     if (
         endpoint
         and job.selection.get("mode") == "include"
@@ -236,6 +236,7 @@ def _product_options(products, purpose, span):
                     "product": product.pk,
                     "source": product.source.namespace,
                     "shape": product.shape,
+                    **({"write_metric": "writes"} if purpose == "operations" else {}),
                     "links": links,
                 },
                 (product, basis),

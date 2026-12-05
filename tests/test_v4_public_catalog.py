@@ -89,6 +89,19 @@ def test_unavailable_a01_does_not_hide_shenzhen_daily_reports(django_user_model)
     assert response.status_code == 200
     [item] = response.json()["results"]
     assert item["product"] == batch.product_id != national.pk and item["shape"] == "D"
+    endpoint = "/api/v1/catalog/objects/"
+    assert web.get(endpoint, {"observation_city": item["city"]}).json()["results"] == [item]
+    assert (
+        web.get(endpoint, {"favorite_city": item["city"]}).json()["results"] == []
+    )  # D is not a favorite product
+    from observations.models import City
+
+    foreign = City.objects.create(source=national.source, name=item["name"], geography="other")
+    for identity in (foreign.pk, foreign.pk + 9999):
+        scoped = web.get(endpoint, {"observation_city": identity})
+        assert scoped.status_code == 200 and scoped.json()["results"] == []
+    mixed = web.get(endpoint, {"city": item["city"], "observation_city": item["city"]})
+    assert mixed.status_code == 400 and mixed.json() == {"code": "invalid_request"}
     assert (
         item["local_report_date"] == "2026-01-01"
         and item["attribution"] == batch.source_reference.credit

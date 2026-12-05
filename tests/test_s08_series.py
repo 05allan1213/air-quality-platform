@@ -8,18 +8,20 @@ from io import StringIO
 import pytest
 from accounts.models import AccountState
 from legacy_receipts import grant_count
-from observations import import_uci
+from observations import import_uci, s08_series_selection
 from observations.models import (
     Batch,
     Product,
     Receipt,
     SiteEpoch,
     Source,
+    StationIdentifier,
     StationObservation,
     StationRevision,
 )
 from observations.uci_catalog import register_uci
 from observations.uci_source import TZ
+from psycopg.types.range import Range
 from s05_http import loopback
 from s05_support import START, candidate, city, ingest, product, site
 from s07_contract import check_response, specification
@@ -171,6 +173,39 @@ def test_series_cursor_is_stable_under_unattributed_catalog_changes(actors):
     check_response(revoked, URL, 403, code="use_denied")
 
 
+def test_series_prunes_impossible_key_shapes_but_requires_receipts(actors, monkeypatch):
+    operator, reader = actors
+    station_product = product("series-observed-shapes", shape="S")
+    station = site(station_product)
+    city_product = product("series-outside-bound", shape="C")
+    city(city_product)
+    ingest(operator, station_product, [candidate(station_product, indicator="CO")])
+    ingest(operator, station_product, [candidate(station_product, indicator="NO2")])
+    Batch.objects.filter(product=station_product).latest("pk").receipts.all().delete()
+    ingest(
+        operator,
+        city_product,
+        [candidate(city_product, at=START + DAY, indicator="O3")],
+    )
+    seen = []
+    sql_page = s08_series_selection._sql_page
+
+    def observe_page(ranges, *args):
+        seen.extend((row["product"], row["indicator"], row["window_name"]) for row in ranges)
+        return sql_page(ranges, *args)
+
+    monkeypatch.setattr(s08_series_selection, "_sql_page", observe_page)
+    with loopback(reader) as (web, _):
+        body = check_response(web.get(URL, params=query(method="compare")), URL, 200)
+    assert set(seen) == {
+        (station_product.pk, "CO", "hourly_label_unspecified"),
+        (station_product.pk, "NO2", "hourly_label_unspecified"),
+    }
+    assert [(row["site_epoch"], row["indicator"]) for row in body["results"]] == [
+        (station.pk, "CO"),
+    ]
+
+
 def test_series_can_return_empty_for_an_unsupported_indicator(actors):
     _, reader = actors
     p = product("series-history", shape="H")
@@ -217,6 +252,347 @@ def test_series_discovers_contributing_station_city_and_binds_it_to_cursor(actor
         check_response(
             web.get(URL, params=filters | {"cursor": cursor}), URL, 409, code="page_changed"
         )
+
+
+def test_series_projections_only_show_full_anchored_series_and_station_cities(actors):
+    operator, reader = actors
+    partial = product("series-projection-partial", shape="S")
+    pivot = START + DAY / 2
+    first = site(partial, "001", end=pivot)
+    second = site(partial, "002", parent=first.city, start=pivot)
+    ingest(operator, partial, [candidate(partial), candidate(partial, "002", pivot)])
+
+    complete = product("series-projection-complete", shape="S")
+    anchored = site(complete, "001")
+    early_code = StationIdentifier.objects.get(station=anchored.station)
+    late_code = StationIdentifier.objects.create(
+        source=complete.source,
+        station=anchored.station,
+        code="002",
+        active_period=Range(pivot, START + DAY, "[)"),
+        evidence=early_code.evidence,
+    )
+    StationIdentifier.objects.filter(pk=early_code.pk).update(
+        active_period=Range(START, pivot, "[)")
+    )
+    ingest(
+        operator,
+        complete,
+        [candidate(complete), candidate(complete, late_code.code, pivot + timedelta(hours=1))],
+    )
+    unproved = site(complete, "003")
+    ingest(operator, complete, [candidate(complete, "003")])
+    Batch.objects.filter(product=complete).latest("pk").receipts.all().delete()
+
+    with loopback(reader) as (web, _):
+        unfiltered = web.get(URL, params=query(product=partial.pk)).json()
+        assert {row["site_epoch"] for row in unfiltered["results"]} == {first.pk, second.pk}
+
+        products = web.get(URL, params=query(projection="products"))
+        assert products.status_code == 200
+        assert products.json() == {
+            "projection": "products",
+            "results": [
+                {
+                    "product": complete.pk,
+                    "shape": "S",
+                    "source": complete.source.namespace,
+                    "source_timezone": "UTC",
+                    "report_kind": "hourly",
+                    "window_definition": "hourly_label_unspecified",
+                }
+            ],
+            "page": {"page_size": 25, "next_cursor": None},
+        }
+        filters = query(projection="station_cities", product=complete.pk)
+        cities = web.get(URL, params=filters)
+        assert cities.status_code == 200
+        assert cities.json() == {
+            "projection": "station_cities",
+            "results": [
+                products.json()["results"][0]
+                | {"station_city": anchored.city_id, "station_city_name": anchored.city.name}
+            ],
+            "page": {"page_size": 25, "next_cursor": None},
+        }
+
+        details = web.get(URL, params=query(product=complete.pk, station_city=anchored.city_id))
+        assert details.status_code == 200
+        (row,) = details.json()["results"]
+        assert row["site_epoch"] == anchored.pk
+        assert row["permitted_from"] == START.isoformat()
+        assert row["permitted_until"] == (START + DAY).isoformat()
+        assert "projection" not in details.json()
+
+        hidden = web.get(URL, params=query(product=complete.pk, station_city=unproved.city_id))
+        assert hidden.status_code == 200 and hidden.json()["results"] == []
+        partial_city = web.get(URL, params=query(product=partial.pk, station_city=first.city_id))
+        assert partial_city.status_code == 200 and partial_city.json()["results"] == []
+
+        StationIdentifier.objects.filter(pk=late_code.pk).update(
+            active_period=Range(pivot + timedelta(minutes=1), START + DAY, "[)")
+        )
+        still_anchored = web.get(URL, params=query(product=complete.pk))
+        assert still_anchored.status_code == 200 and len(still_anchored.json()["results"]) == 2
+        broken = web.get(URL, params=filters)
+        assert broken.status_code == 200 and broken.json()["results"] == []
+
+
+def test_series_projection_methods_cannot_promote_unknown_aqi(actors):
+    operator, reader = actors
+    unknown = product("series-projection-aqi-unknown", shape="C")
+    city(unknown)
+    known = product("series-projection-aqi-known", shape="C")
+    city(known)
+    ingest(operator, unknown, [candidate(unknown, indicator="AQI")])
+    ingest(
+        operator,
+        known,
+        [
+            candidate(
+                known,
+                indicator="AQI",
+                standard_series="HJ633-2012",
+                standard_basis="source_stated",
+                standard_evidence="F",
+            )
+        ],
+    )
+    with loopback(reader) as (web, _):
+        for method, expected in (
+            ("statistics", [unknown.pk, known.pk]),
+            ("compare", [known.pk]),
+            ("pearson", []),
+        ):
+            response = web.get(URL, params=query(projection="products", method=method))
+            assert response.status_code == 200
+            assert [row["product"] for row in response.json()["results"]] == expected
+
+
+def test_series_rechecks_limited_receipt_after_sql_without_limiting_permanent_rows(
+    actors, monkeypatch
+):
+    from collection.models import Job, Run, RunItem, WorkWindow
+    from observations import national_source
+    from observations.cnemc_sources import BEIJING_DEADLINE, BEIJING_TIMES, source_material
+    from observations.models import (
+        City,
+        CityIdentifier,
+        CityObservation,
+        CityRevision,
+        SourceReference,
+    )
+    from observations.policy import Denied
+
+    operator, reader = actors
+    start, later = BEIJING_TIMES
+    hour = timedelta(hours=1)
+    source = Source.objects.create(namespace="cnemc", publisher="CNEMC")
+    p = Product.objects.create(
+        source=source,
+        family="C",
+        shape="C",
+        level="city",
+        code="city-live-hour",
+        contract_version="cnemc.hour.v1",
+        source_timezone="Asia/Shanghai",
+    )
+    sample_material, permanent_material = source_material(p, "A03")
+    limited = SourceReference.objects.create(source=source, **sample_material)
+    permanent = SourceReference.objects.create(source=source, **permanent_material)
+    p.source_reference = permanent
+    p.save(update_fields=["source_reference"])
+    entity = City.objects.create(source=source, name="北京市", geography="110000")
+    CityIdentifier.objects.create(
+        source=source,
+        city=entity,
+        code="110000",
+        source_reference=permanent,
+        active_period=Range(start, None, "[)"),
+        evidence="isolated permanent directory",
+    )
+    job = Job.objects.create(product=p, city=entity, executor=operator, profile="cnemc-hour-v1")
+
+    def observe(edition, at):
+        batch = Batch.objects.create(product=p, source_reference=edition, profile=job.profile)
+        window = WorkWindow.objects.create(
+            product=p,
+            profile=job.profile,
+            scope_key=f"city:{entity.pk}",
+            target_start=at,
+            target_end=at + hour,
+        )
+        run = Run.objects.create(
+            job=job,
+            window=window,
+            executor=operator,
+            actor=operator,
+            endpoint="A03",
+            reason="scheduled",
+            scheduled_for=at,
+            source_reference=edition,
+            batch=batch,
+            status="finished",
+            request_state="responded",
+            reserved_at=at,
+            fetched_at=at,
+        )
+        item = RunItem.objects.create(
+            run=run,
+            window=window,
+            item_key=f"{entity.pk}/{at.isoformat()}/CO",
+            object_code="110000",
+            indicator="CO",
+            observed_at=at,
+            generation=1,
+            owner=run.pk,
+            accepted=True,
+            status="accepted",
+        )
+        key = CityObservation.objects.create(
+            product=p,
+            city=entity,
+            object_code="110000",
+            indicator="CO",
+            report_kind="hourly",
+            window_definition="hourly_label_unspecified",
+            standard_series="not_applicable",
+            observed_at_utc=at,
+            source_local_date=at.date(),
+        )
+        rev = CityRevision.objects.create(
+            key=key,
+            revision_no=1,
+            is_current=True,
+            actor=operator,
+            value=1,
+            unit="mg/m³",
+            kind="initial",
+            quality="valid",
+        )
+        Receipt.objects.create(
+            batch=batch,
+            city_revision=rev,
+            collection_item=item,
+            ordinal=1,
+            rule_version=1,
+            outcome="first",
+        )
+
+    observe(limited, start)
+    observed_deadlines = []
+    state = {"live": True, "stop_after_sql": False}
+    original_sample_rows = national_source.supervised_sample_rows
+
+    def sample_rows(rows, deadline):
+        if deadline != BEIJING_DEADLINE:
+            return original_sample_rows(rows, deadline)
+        return rows if state["live"] else rows.none()
+
+    def verify_sample(deadline):
+        observed_deadlines.append(deadline)
+        if not state["live"]:
+            raise Denied("outside_source_sample")
+
+    real_page = s08_series_selection._sql_page
+
+    def page_then_stop(*args):
+        result = real_page(*args)
+        if state["stop_after_sql"]:
+            state["live"] = False
+        return result
+
+    # Inject only the supervisor transition. Permanent identity selection and the
+    # originating receipt/run/batch join still run on the real database.
+    with loopback(reader) as (web, _):
+        filters = query(start, later + hour, projection="products", scope="formal", product=p.pk)
+        outside = web.get(URL, params=filters)
+        assert outside.status_code == 200 and outside.json()["results"] == []
+
+        monkeypatch.setattr(national_source, "supervised_sample_rows", sample_rows)
+        monkeypatch.setattr(national_source, "check_sample_access", verify_sample)
+        monkeypatch.setattr(s08_series_selection, "_sql_page", page_then_stop)
+        supervised = web.get(URL, params=filters)
+        assert supervised.status_code == 200 and supervised.json()["results"][0]["product"] == p.pk
+        assert observed_deadlines == [BEIJING_DEADLINE]
+
+        state["stop_after_sql"] = True
+        denied = web.get(URL, params=filters)
+        assert denied.status_code == 403 and denied.json() == {"code": "use_denied"}
+        assert observed_deadlines == [BEIJING_DEADLINE, BEIJING_DEADLINE]
+
+        observe(permanent, later)
+        state["live"] = True
+        unaffected = web.get(URL, params=filters)
+        assert unaffected.status_code == 200 and unaffected.json() == supervised.json()
+        assert observed_deadlines == [BEIJING_DEADLINE, BEIJING_DEADLINE]
+
+
+def test_series_projection_cursor_binds_level_filter_and_session(actors):
+    operator, reader = actors
+    p = product("series-projection-pages", shape="H")
+    a = site(p, "001")
+    b = site(p, "002")
+    ingest(operator, p, [candidate(p), candidate(p, "002")])
+    other = product("series-projection-second-page", shape="C")
+    city(other)
+    ingest(operator, other, [candidate(other)])
+
+    with loopback(reader) as (web, _):
+        products = query(projection="products", page_size="1")
+        one = web.get(URL, params=products)
+        assert one.status_code == 200 and one.json()["results"][0]["product"] == p.pk
+        product_cursor = one.json()["page"]["next_cursor"]
+        assert product_cursor
+        two = web.get(URL, params=products | {"cursor": product_cursor})
+        assert two.status_code == 200 and two.json()["results"][0]["product"] == other.pk
+        assert two.json()["page"]["next_cursor"] is None
+
+        cities = query(projection="station_cities", product=p.pk, page_size="1")
+        first = web.get(URL, params=cities)
+        assert first.status_code == 200 and first.json()["results"][0]["station_city"] == a.city_id
+        cursor = first.json()["page"]["next_cursor"]
+        assert cursor
+        for filters in (
+            cities | {"indicator": "NO2"},
+            products,
+            query(product=p.pk, page_size="1"),
+        ):
+            invalid = web.get(URL, params=filters | {"cursor": cursor})
+            assert invalid.status_code == 400 and invalid.json() == {"code": "invalid_cursor"}
+        second = web.get(URL, params=cities | {"cursor": cursor})
+        assert (
+            second.status_code == 200 and second.json()["results"][0]["station_city"] == b.city_id
+        )
+
+        type(b.city).objects.filter(pk=b.city_id).update(name="Revised city")
+        changed = web.get(URL, params=cities | {"cursor": cursor})
+        assert changed.status_code == 409 and changed.json() == {"code": "page_changed"}
+
+    with loopback(reader) as (another_session, _):
+        invalid = another_session.get(URL, params=cities | {"cursor": cursor})
+        assert invalid.status_code == 400 and invalid.json() == {"code": "invalid_cursor"}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"projection": "detail"},
+        {"projection": ""},
+        {"projection": "station_cities"},
+        {"projection": "station_cities", "product": 1, "city": 1},
+        {"station_city": 1},
+        {"station_city": 1, "product": 1, "projection": "products"},
+        {"station_city": 1, "product": 1, "projection": "station_cities"},
+        {"station_city": 1, "product": 1, "city": 1},
+        {"station_city": 0, "product": 1},
+    ],
+)
+def test_series_rejects_invalid_projection_filter_combinations(actors, extra):
+    _, reader = actors
+    with loopback(reader) as (web, _):
+        response = web.get(URL, params=query(**extra))
+    assert response.status_code == 400 and response.json() == {"code": "invalid_request"}
 
 
 def test_formal_uci_series_requires_unique_source_receipts_not_grants(actors):
@@ -296,6 +672,16 @@ def test_formal_uci_series_requires_unique_source_receipts_not_grants(actors):
             assert row["station_city_name"] == "Beijing"
             assert row["permitted_from"] == first_start.astimezone(UTC).isoformat()
             assert row["permitted_until"] == first_end.astimezone(UTC).isoformat()
+
+        summary = {"projection": "station_cities", "product": uci.pk}
+        outside = web.get(URL, params=first_filters | summary)
+        assert outside.status_code == 200 and outside.json()["results"] == []
+        inside = web.get(
+            URL, params=query(first_start, first_end, scope="formal", method="compare", **summary)
+        )
+        assert inside.status_code == 200
+        (station_city,) = inside.json()["results"]
+        assert station_city["station_city"] == stations["Changping"].city_id
 
         paged = first_filters | {"page_size": "1"}
         one = check_response(web.get(URL, params=paged), URL, 200)

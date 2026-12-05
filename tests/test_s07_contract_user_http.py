@@ -77,6 +77,15 @@ def test_participant_f_sample(django_user_model, http_witness):
         catalog = check_response(web.get(CATALOG, params=F_DOMAIN), CATALOG, 200)
         initial = {row["shape"]: row for row in catalog["results"]}
         assert set(initial) == {"L", "C", "T", "S"}
+        city_id = initial["C"]["city"]
+        city_options = check_response(
+            web.get(CATALOG, params=F_DOMAIN | {"favorite_city": city_id}), CATALOG, 200
+        )
+        assert city_options["results"] == [
+            row
+            for row in catalog["results"]
+            if row.get("city") == city_id and row["shape"] in {"L", "C", "T"}
+        ]
         overview = check_response(web.get(initial["L"]["link"]), NATIONAL, 200)
         (national_city,) = overview["results"]
         city_path = PREFIX + "cities/{city}/"

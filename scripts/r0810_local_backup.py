@@ -62,6 +62,7 @@ TRIGGERS = (
     }
     | {
         ("collection_runitem", "s03_preserve_acceptance", "s03_preserve_acceptance"),
+        ("collection_runitem", "s09_item_time_dimension", "s09_item_time_dimension"),
         ("observations_receipt", "s03_receipt_lineage", "s03_receipt_lineage"),
         ("observations_sourcereference", "v4_reference_version", "v4_reference_immutable"),
         ("observations_usegrant", "cnemc_freeze_validation", "cnemc_freeze_validation"),

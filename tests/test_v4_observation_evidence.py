@@ -101,9 +101,9 @@ def test_recheck_source_after_projecting_page(sample, monkeypatch):
     batch, _, reader = sample
     original = queries.metadata
 
-    def lose_lineage(revision, receipt):
+    def lose_lineage(product, revision, receipt):
         Batch.objects.filter(pk=batch.pk).update(redacted=True)
-        return original(revision, receipt)
+        return original(product, revision, receipt)
 
     monkeypatch.setattr(queries, "metadata", lose_lineage)
     with pytest.raises(Denied):

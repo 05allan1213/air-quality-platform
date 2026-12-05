@@ -1,5 +1,6 @@
 """Discover objects from attributable stored observations, not missing sibling products."""
 
+from datetime import time, timedelta
 from zoneinfo import ZoneInfo
 
 from django.db import transaction
@@ -9,8 +10,9 @@ from django.urls import path
 from . import import_uci as uci
 from .authored_fixture import MATERIAL as AUTHORED
 from .cnemc_sources import PROFILES as CURRENT_PRODUCTS
+from .cnemc_sources import city_report
 from .dataset_reads import receipt_credit, uses_batch_source
-from .models import City, Product
+from .models import City, Product, SiteEpoch, Station
 from .normalization import INDICATORS, STANDARD_2012, STANDARD_2026, WINDOWS
 from .policy import Denied
 from .projection import originals, publication_receipts
@@ -41,7 +43,7 @@ from .shenzhen_daily import SOURCE as SHENZHEN_SOURCE
 ROUTE = "catalog-objects"
 
 
-def candidates(ctx, product, at, lower, limit):
+def candidates(ctx, product, at, lower, limit, entity_ids=None):
     """Take a bounded, authorized prefix per window; merge by stable entity identity."""
     _, model, entity, _, _ = tables(product.level)
     ref = "key__" + entity + "_id"
@@ -56,19 +58,33 @@ def candidates(ctx, product, at, lower, limit):
     )
     selected = {}
     for window in windows:
-        visibility = ctx.scope(product, INDICATORS[product.shape], end=at + TICK, window=window)
+        visibility = ctx.scope(
+            product,
+            INDICATORS[product.shape],
+            entity_ids,
+            end=at + TICK,
+            window=window,
+        )
         if not visibility.permitted:
             continue
         if product.shape == "D":
-            cells = Q(pk__in=[])
-            for segment in visibility.segments:
-                cells |= Q(
-                    key__city_id=segment.entity_id,
-                    key__object_code=segment.code,
-                    key__indicator=segment.indicator,
-                    key__local_report_date__gte=segment.day_start,
-                    key__local_report_date__lt=segment.day_end,
-                )
+            if city_report(product):
+                # The originating item identifies the city over its complete report day.
+                cells = Q()
+            else:
+                cells = Q(pk__in=[])
+                zone = ZoneInfo(product.source_timezone)
+                for segment in visibility.segments:
+                    low = segment.start.astimezone(zone)
+                    high = segment.end.astimezone(zone)
+                    first = low.date() + timedelta(days=low.time() != time.min)
+                    cells |= Q(
+                        key__city_id=segment.entity_id,
+                        key__object_code=segment.code,
+                        key__indicator=segment.indicator,
+                        key__local_report_date__gte=max(first, segment.day_start),
+                        key__local_report_date__lt=min(high.date(), segment.day_end),
+                    )
             revisions = model.objects.filter(
                 cells,
                 key__product=product,
@@ -83,6 +99,8 @@ def candidates(ctx, product, at, lower, limit):
             revisions = revisions.filter(
                 pk__in=publication_receipts(product).values("city_revision_id")
             )
+            if entity_ids is not None:
+                revisions = revisions.filter(key__city_id__in=entity_ids)
             stamp_field = "key__local_report_date"
         else:
             revisions = visibility.revisions().filter(key__observed_at_utc__lte=at)
@@ -165,6 +183,15 @@ def entry(ctx, product, key, receipt=None):
     return {
         "product": product.pk,
         "shape": product.shape,
+        **(
+            {
+                "dataset_label": "单城日报明细"
+                if product.code == "city-trend-day"
+                else "全国城市日报摘要"
+            }
+            if city_report(product)
+            else {}
+        ),
         "source": product.source.namespace,
         "synthetic": product.synthetic,
         field: obj.pk,
@@ -230,13 +257,25 @@ def station_directories(ctx, city_id, at, size, after, conditions):
 
 @transaction.atomic
 def discover(user_id, query):
-    values = params(query, {"scope", "product", "city", "at", "page_size", "cursor"})
+    selectors = {"city", "observation_city", "favorite_city", "favorite_station"}
+    values = params(query, {"scope", "product", "at", "page_size", "cursor"} | selectors)
+    if len(selectors & values.keys()) > 1:
+        raise Denied("invalid_request")
     synthetic = synthetic_scope(values)
     selection = pk(values["product"]) if "product" in values else None
     size = page_size(values)
     requested = instant(values["at"]) if "at" in values else None
     conditions = [selection, synthetic, requested, size]
     city = pk(values["city"]) if "city" in values else None
+    observation_city = pk(values["observation_city"]) if "observation_city" in values else None
+    favorite_city = pk(values["favorite_city"]) if "favorite_city" in values else None
+    favorite_station = pk(values["favorite_station"]) if "favorite_station" in values else None
+    if observation_city is not None:
+        conditions.extend(("city-observations", observation_city))
+    if favorite_city is not None:
+        conditions.extend(("favorite-city", favorite_city))
+    if favorite_station is not None:
+        conditions.extend(("favorite-station", favorite_station))
     if city is not None:
         conditions.append(city)
     after = decode_cursor(values.get("cursor"), ROUTE, user_id, conditions)
@@ -266,6 +305,24 @@ def discover(user_id, query):
     products = Product.objects.filter(datasets, synthetic=synthetic)
     if city is not None:
         products = products.filter(shape="S", level="station")
+    entity_ids = None
+    city_target = observation_city or favorite_city
+    if city_target is not None:
+        entity_ids = [city_target]
+        products = products.filter(
+            level="city",
+            shape__in=("C", "T", "D") if observation_city else ("C", "T", "L"),
+            source_id__in=City.objects.filter(pk=city_target).values("source_id"),
+        )
+    elif favorite_station is not None:
+        entity_ids = SiteEpoch.objects.filter(station_id=favorite_station).values_list(
+            "pk", flat=True
+        )
+        products = products.filter(
+            level="station",
+            shape__in=("S", "H"),
+            source_id__in=Station.objects.filter(pk=favorite_station).values("source_id"),
+        )
     if selection:
         products = products.filter(pk=selection)
     if after:
@@ -280,7 +337,7 @@ def discover(user_id, query):
     seen_anchor = not after
     for product in ctx.products.values():
         lower = after["object"] if after and after["product"] == product.pk else 0
-        found = candidates(ctx, product, at, lower, size + 2)
+        found = candidates(ctx, product, at, lower, size + 2, entity_ids)
         receipts = originals(product, found) if uses_batch_source(product) else {}
         for revision in found:
             row = entry(ctx, product, revision.key, receipts.get(revision.pk))

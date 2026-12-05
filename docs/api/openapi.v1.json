@@ -573,6 +573,36 @@
               "minimum": 1,
               "maximum": 9223372036854775807
             }
+          },
+          {
+            "in": "query",
+            "name": "observation_city",
+            "description": "仅发现此城市 ID 在同一来源中可读的 C、T、D 产品，不列其他城市、站点或全国等级；与 city（查站点目录）互斥。",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            }
+          },
+          {
+            "in": "query",
+            "name": "favorite_city",
+            "description": "仅列此城市 ID 的可读 C、T、L 候选；与其他城市或站点筛选器互斥。",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            }
+          },
+          {
+            "in": "query",
+            "name": "favorite_station",
+            "description": "仅列此站点 ID 的可读 S、H 站址期候选，不按站名匹配；与其他城市或站点筛选器互斥。",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            }
           }
         ],
         "responses": {
@@ -626,7 +656,7 @@
       "get": {
         "operationId": "discoverResearchSeries",
         "summary": "发现当前用途可选的研究数据系列",
-        "description": "按一个研究方法、产品、对象和最长 30 天半开窗口列出可分析的时间片段。使用来源批次读取的产品仅列出至少有一条可追溯至唯一合格原始贡献的当前观测的系列；UCI 501 H 的片段还限定在两个已导入的 48 小时窗口内。可披露目录的 S/H 站址期给出同源所属城市，不由此授予原始读权限。正式域默认；F 显式使用 scope=synthetic。结果按稳定的产品、对象、指标、窗口、标准和片段起点分页，游标最多有效一小时。读取结束复核 Session 和当前目录投影。发现候选不等于允许访问原始材料或导出。",
+        "description": "按一个研究方法、产品、对象和最长 30 天半开窗口列出可分析的时间片段。使用来源批次读取的产品仅列出至少有一条可追溯至唯一合格原始贡献的当前观测的系列；UCI 501 H 的片段还限定在两个已导入的 48 小时窗口内。可披露目录的 S/H 站址期给出同源所属城市，不由此授予原始读权限。正式域默认；F 显式使用 scope=synthetic。结果按稳定的产品、对象、指标、窗口、标准和片段起点分页，游标最多有效一小时。读取结束复核 Session 和当前目录投影。发现候选不等于允许访问原始材料或导出。 可选 projection=products 或 station_cities 在同一授权关系上汇总；单个实体、指标、单位和标准的可分析片段须连续覆盖所选窗口。产品或城市候选不代表已有充分对比样本。省略 projection 仍返回原始明细。",
         "security": [
           {
             "Session": []
@@ -712,6 +742,31 @@
             "description": "city 与 site_epoch 互斥。"
           },
           {
+            "name": "projection",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "products",
+                "station_cities"
+              ]
+            },
+            "description": "产品或所选产品的站点所属城市；station_cities 必须指定 product。"
+          },
+          {
+            "name": "station_city",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            },
+            "description": "所选 S/H 产品的站址归属城市。仅用于带 product 的明细查询；不是城市观测参数 city。"
+          },
+          {
             "name": "indicator",
             "in": "query",
             "required": false,
@@ -749,130 +804,17 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "results": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "source": {
-                            "type": "string"
-                          },
-                          "product": {
-                            "type": "integer",
-                            "format": "int64",
-                            "minimum": 1
-                          },
-                          "shape": {
-                            "type": "string",
-                            "enum": [
-                              "C",
-                              "S",
-                              "H"
-                            ]
-                          },
-                          "city": {
-                            "type": "integer",
-                            "format": "int64",
-                            "minimum": 1
-                          },
-                          "site_epoch": {
-                            "type": "integer",
-                            "format": "int64",
-                            "minimum": 1
-                          },
-                          "station_city": {
-                            "type": "integer",
-                            "format": "int64",
-                            "minimum": 1,
-                            "description": "可发现的 S/H 站址期所属同源城市 ID，不是城市系列对象。"
-                          },
-                          "station_city_name": {
-                            "type": "string",
-                            "description": "与 station_city 同时返回的目录名称。"
-                          },
-                          "indicator": {
-                            "type": "string",
-                            "enum": [
-                              "AQI",
-                              "PM2.5",
-                              "PM10",
-                              "SO2",
-                              "NO2",
-                              "CO",
-                              "O3"
-                            ]
-                          },
-                          "unit": {
-                            "type": "string"
-                          },
-                          "report_kind": {
-                            "type": "string"
-                          },
-                          "window_definition": {
-                            "type": "string"
-                          },
-                          "standard_series": {
-                            "type": "string"
-                          },
-                          "source_timezone": {
-                            "type": "string"
-                          },
-                          "permitted_from": {
-                            "type": "string",
-                            "format": "date-time"
-                          },
-                          "permitted_until": {
-                            "type": "string",
-                            "format": "date-time"
-                          }
-                        },
-                        "required": [
-                          "source",
-                          "product",
-                          "shape",
-                          "indicator",
-                          "unit",
-                          "report_kind",
-                          "window_definition",
-                          "standard_series",
-                          "source_timezone",
-                          "permitted_from",
-                          "permitted_until"
-                        ],
-                        "additionalProperties": false,
-                        "description": "city 或 site_epoch 恰有一个，按 shape 对应。station_city 和 station_city_name 只随可披露的 S/H 站址期一起返回。"
-                      }
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ResearchSeriesDetailPage"
                     },
-                    "page": {
-                      "type": "object",
-                      "properties": {
-                        "page_size": {
-                          "type": "integer",
-                          "minimum": 1,
-                          "maximum": 50
-                        },
-                        "next_cursor": {
-                          "type": [
-                            "string",
-                            "null"
-                          ],
-                          "maxLength": 2048
-                        }
-                      },
-                      "required": [
-                        "page_size",
-                        "next_cursor"
-                      ],
-                      "additionalProperties": false
+                    {
+                      "$ref": "#/components/schemas/ResearchProductChoices"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ResearchStationCityChoices"
                     }
-                  },
-                  "required": [
-                    "results",
-                    "page"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             },
@@ -5072,7 +5014,7 @@
         ],
         "parameters": [
           {
-            "$ref": "#/components/parameters/QueryWindow"
+            "$ref": "#/components/parameters/QueryDiagnosticWindow"
           },
           {
             "$ref": "#/components/parameters/QueryObjectCode"
@@ -5179,6 +5121,18 @@
               "type": "string",
               "format": "date"
             }
+          },
+          {
+            "name": "metric",
+            "in": "query",
+            "required": false,
+            "description": "仅在查看写入量时选择；不按业务窗聚合。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "writes"
+              ]
+            }
           }
         ],
         "responses": {
@@ -5187,7 +5141,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AdminTrends"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/AdminTrends"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AdminWriteTrends"
+                    }
+                  ]
                 }
               }
             },
@@ -6633,6 +6594,15 @@
                 "type": "null"
               }
             ]
+          },
+          "report_statistic": {
+            "type": "string",
+            "enum": [
+              "daily_aqi",
+              "daily_mean",
+              "daily_max_8h_mean"
+            ],
+            "description": "单城官方日报明细的指标统计量。"
           }
         },
         "required": [
@@ -7281,6 +7251,10 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 9223372036854775807
+          },
+          "dataset_label": {
+            "type": "string",
+            "description": "城市日报资料名称，供同城多个正式日报产品选择。"
           }
         },
         "required": [
@@ -10412,6 +10386,11 @@
               "type": "object"
             },
             "maxItems": 30
+          },
+          "write_metric": {
+            "type": "string",
+            "const": "writes",
+            "description": "支持按需请求 metric=writes；旧服务可省略。"
           }
         },
         "required": [
@@ -11345,6 +11324,11 @@
       "ManagementProductOption": {
         "type": "object",
         "properties": {
+          "write_metric": {
+            "type": "string",
+            "const": "writes",
+            "description": "仅 operations 目录：支持与覆盖率独立的写入量读取，读取时仍核验实际筛选范围。"
+          },
           "product": {
             "type": "integer",
             "minimum": 1,
@@ -14836,6 +14820,20 @@
                 "type": "integer",
                 "minimum": 0
               },
+              "latest_report_date": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date"
+              },
+              "latest_valid_report_date": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date"
+              },
               "latest_observed_at": {
                 "anyOf": [
                   {
@@ -14891,6 +14889,18 @@
             "type": "array",
             "items": {
               "type": "object",
+              "oneOf": [
+                {
+                  "required": [
+                    "observed_at"
+                  ]
+                },
+                {
+                  "required": [
+                    "local_report_date"
+                  ]
+                }
+              ],
               "properties": {
                 "item_key": {
                   "type": "string"
@@ -14901,6 +14911,10 @@
                 "observed_at": {
                   "type": "string",
                   "format": "date-time"
+                },
+                "local_report_date": {
+                  "type": "string",
+                  "format": "date"
                 },
                 "indicator": {
                   "type": "string"
@@ -14924,7 +14938,6 @@
               "required": [
                 "item_key",
                 "object_code",
-                "observed_at",
                 "indicator",
                 "received",
                 "accepted",
@@ -15774,6 +15787,333 @@
           "points"
         ],
         "additionalProperties": false
+      },
+      "AdminWriteTrends": {
+        "type": "object",
+        "properties": {
+          "product": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9223372036854775807
+          },
+          "synthetic": {
+            "type": "boolean"
+          },
+          "start": {
+            "type": "string",
+            "format": "date"
+          },
+          "end": {
+            "type": "string",
+            "format": "date"
+          },
+          "bucket_timezone": {
+            "type": "string"
+          },
+          "evaluated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "write_anchor": {
+            "const": "revision_created_at"
+          },
+          "write_buckets": {
+            "type": "array",
+            "description": "按源地方写入日统计当前可见采集来源的唯一贡献；不表示观测日、批次获取时间、PG 提交时间或全库总量。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "date": {
+                  "type": "string",
+                  "format": "date"
+                },
+                "new_keys": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "source_revisions": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "date",
+                "new_keys",
+                "source_revisions"
+              ],
+              "additionalProperties": false
+            },
+            "maxItems": 30
+          }
+        },
+        "required": [
+          "product",
+          "synthetic",
+          "start",
+          "end",
+          "bucket_timezone",
+          "evaluated_at",
+          "write_anchor",
+          "write_buckets"
+        ],
+        "additionalProperties": false
+      },
+      "ResearchSeriesDetailPage": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source": {
+                  "type": "string"
+                },
+                "product": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 1
+                },
+                "shape": {
+                  "type": "string",
+                  "enum": [
+                    "C",
+                    "S",
+                    "H"
+                  ]
+                },
+                "city": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 1
+                },
+                "site_epoch": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 1
+                },
+                "station_city": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 1,
+                  "description": "可发现的 S/H 站址期所属同源城市 ID，不是城市系列对象。"
+                },
+                "station_city_name": {
+                  "type": "string",
+                  "description": "与 station_city 同时返回的目录名称。"
+                },
+                "indicator": {
+                  "type": "string",
+                  "enum": [
+                    "AQI",
+                    "PM2.5",
+                    "PM10",
+                    "SO2",
+                    "NO2",
+                    "CO",
+                    "O3"
+                  ]
+                },
+                "unit": {
+                  "type": "string"
+                },
+                "report_kind": {
+                  "type": "string"
+                },
+                "window_definition": {
+                  "type": "string"
+                },
+                "standard_series": {
+                  "type": "string"
+                },
+                "source_timezone": {
+                  "type": "string"
+                },
+                "permitted_from": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "permitted_until": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "source",
+                "product",
+                "shape",
+                "indicator",
+                "unit",
+                "report_kind",
+                "window_definition",
+                "standard_series",
+                "source_timezone",
+                "permitted_from",
+                "permitted_until"
+              ],
+              "additionalProperties": false,
+              "description": "city 或 site_epoch 恰有一个，按 shape 对应。station_city 和 station_city_name 只随可披露的 S/H 站址期一起返回。"
+            }
+          },
+          "page": {
+            "type": "object",
+            "properties": {
+              "page_size": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 50
+              },
+              "next_cursor": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 2048
+              }
+            },
+            "required": [
+              "page_size",
+              "next_cursor"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "results",
+          "page"
+        ],
+        "additionalProperties": false
+      },
+      "ResearchProductChoices": {
+        "type": "object",
+        "properties": {
+          "projection": {
+            "type": "string",
+            "const": "products"
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "product": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 1
+                },
+                "shape": {
+                  "type": "string",
+                  "enum": [
+                    "C",
+                    "S",
+                    "H"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "source_timezone": {
+                  "type": "string"
+                },
+                "report_kind": {
+                  "type": "string"
+                },
+                "window_definition": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "product",
+                "shape",
+                "source",
+                "source_timezone",
+                "report_kind",
+                "window_definition"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "page": {
+            "$ref": "#/components/schemas/CursorPage50Default25"
+          }
+        },
+        "required": [
+          "projection",
+          "results",
+          "page"
+        ],
+        "additionalProperties": false
+      },
+      "ResearchStationCityChoices": {
+        "type": "object",
+        "properties": {
+          "projection": {
+            "type": "string",
+            "const": "station_cities"
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "product": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 1
+                },
+                "shape": {
+                  "type": "string",
+                  "enum": [
+                    "S",
+                    "H"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "source_timezone": {
+                  "type": "string"
+                },
+                "report_kind": {
+                  "type": "string"
+                },
+                "window_definition": {
+                  "type": "string"
+                },
+                "station_city": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 1,
+                  "description": "可发现的 S/H 站址期所属同源城市 ID，不是城市系列对象。"
+                },
+                "station_city_name": {
+                  "type": "string",
+                  "description": "与 station_city 同时返回的目录名称。"
+                }
+              },
+              "required": [
+                "product",
+                "shape",
+                "source",
+                "source_timezone",
+                "report_kind",
+                "window_definition",
+                "station_city",
+                "station_city_name"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "page": {
+            "$ref": "#/components/schemas/CursorPage50Default25"
+          }
+        },
+        "required": [
+          "projection",
+          "results",
+          "page"
+        ],
+        "additionalProperties": false
       }
     },
     "headers": {
@@ -16021,6 +16361,16 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 9223372036854775807
+        }
+      },
+      "QueryDiagnosticWindow": {
+        "name": "window",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 999999999999999999
         }
       },
       "PathRunId": {

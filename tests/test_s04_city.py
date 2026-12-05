@@ -124,6 +124,13 @@ def test_city_and_trend_records_are_separate_with_receipt_lineage(city_lab):
         "code": "invalid_request"
     }
     assert reader.get(city_path, params | {"product": t.pk}).json() == {"code": "use_denied"}
+    trend_path = city_path + "trend/"
+    unreadable = reader.get(trend_path, NS | {"product": denied_t.pk, "anchor": START.isoformat()})
+    assert (unreadable.status_code, unreadable.json()) == (403, {"code": "use_denied"})
+    off_hour = reader.get(
+        trend_path, NS | {"product": t.pk, "anchor": (START + timedelta(minutes=1)).isoformat()}
+    )
+    assert (off_hour.status_code, off_hour.json()) == (400, {"code": "invalid_request"})
     assert (
         reader.get(city_path, params | {"at": (START + 5 * HOUR).isoformat()}).json()["state"]
         == "no_data"

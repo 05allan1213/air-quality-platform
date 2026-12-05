@@ -10,6 +10,7 @@ from django.utils.crypto import salted_hmac
 from samples.normalization import Rejected, parse_time
 
 from .catalog import catalog_change_span
+from .cnemc_sources import city_report
 from .dataset_reads import directory_rows, is_authored_fixture, receipt_credit, uses_batch_source
 from .models import (
     Change,
@@ -141,6 +142,17 @@ def historical_beijing_receipt(product, key):
 
 def exact_codes(product, entity_id, stamp, start=None, end=None):
     """Use a documented directory edition for the whole reporting window."""
+    if city_report(product) and start and end:
+        from collection.report_cities import report_day_items
+
+        daily = (
+            report_day_items(product, start, end)
+            .filter(report_city_id=entity_id)
+            .annotate(code=F("object_code"))
+            .values("code")
+        )
+        if daily.exists():
+            return daily
     period_filters = {"active_period__contains": stamp}
     if start is not None and end is not None:
         from psycopg.types.range import Range
@@ -299,7 +311,7 @@ def read_current(actor_id, params, purpose="display"):
             reason = "unresolved_dispute"
         elif current and current.quality == "valid" and current.value is not None:
             permitted_metadata = (lambda _: False) if historical_exact else None
-            fields = metadata(current, receipt, permitted_metadata)
+            fields = metadata(product, current, receipt, permitted_metadata)
             projected = project_revision(current)
             projected = {
                 k: projected[k]
@@ -394,7 +406,7 @@ def sourced_evidence(product, params, after):
             "candidate": rev.candidate,
             "kind": rev.kind,
             "rule": rev.rule_version,
-            **metadata(rev, receipt),
+            **metadata(product, rev, receipt),
         }
 
     # A receipt is not enough if the issue contradicts its batch, key or collection run.

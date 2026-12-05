@@ -46,6 +46,24 @@ def test_catalog_discovers_only_attributable_references(django_user_model):
         assert one["name"] == visible.name and one["synthetic"]
         assert one["source"] == "s03.fixture" and one["attribution"].startswith("S03")
         assert hidden.name not in str(data)
+        for station, wanted in (
+            (visible.station_id, [one]),
+            (hidden.station_id, []),
+            (hidden.station_id + 9999, []),
+        ):
+            narrowed = web.get(
+                CATALOG, params={"scope": "synthetic", "favorite_station": station, "page_size": 1}
+            )
+            assert narrowed.status_code == 200 and narrowed.json()["results"] == wanted
+        mixed = web.get(
+            CATALOG,
+            params={
+                "scope": "synthetic",
+                "favorite_station": visible.station_id,
+                "favorite_city": visible.city_id,
+            },
+        )
+        assert mixed.status_code == 400 and mixed.json()["code"] == "invalid_request"
         assert web.get(CATALOG).json()["results"] == []
         assert web.get(one["link"]).json()["site_epoch"] == visible.pk
         assert web.get(one["history_link"]).json()["results"][0]["site_epoch"] == visible.pk

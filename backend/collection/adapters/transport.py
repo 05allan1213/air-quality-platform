@@ -88,17 +88,37 @@ def _tls_failure(exc):
     return False
 
 
-async def _fetch(contract, origin, params, content, headers):
+async def _fetch(contract, origin, params, content, headers, *, reserved_until=None):
     received_headers = False
+
+    def remaining():
+        if reserved_until is None:
+            return HTTP_DEADLINE
+        seconds = (reserved_until - datetime.now(UTC)).total_seconds()
+        if seconds <= 0:
+            raise WireError("comparison_reservation_expired")
+        return min(HTTP_DEADLINE, seconds)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + remaining()
+
+    async def verify_dispatch(_request):
+        if loop.time() >= deadline:
+            raise WireError("comparison_reservation_expired")
+        remaining()  # HTTPX is now dispatching, after event-loop and client setup.
+
     transport = httpx.AsyncHTTPTransport(retries=0, verify=True, trust_env=False)
     try:
         async with (
-            asyncio.timeout(HTTP_DEADLINE),
+            asyncio.timeout_at(deadline),
             httpx.AsyncClient(
                 transport=transport,
                 trust_env=False,
                 follow_redirects=False,
-                event_hooks={"response": [_response_status]},
+                event_hooks={
+                    "request": [verify_dispatch] if reserved_until else [],
+                    "response": [_response_status],
+                },
                 timeout=httpx.Timeout(connect=2, read=5, write=5, pool=1),
             ) as client,
             client.stream(
@@ -160,9 +180,11 @@ def fetch(shape, city_code, city_name, target, profile):
     return request(contract, ORIGIN, params, b"", headers)
 
 
-def request(contract, origin, params, content, headers):
+def request(contract, origin, params, content, headers, *, reserved_until=None):
     # HTTPX logs URLs and reason phrases, and httpcore can log response headers.
     # Collection diagnostics use fixed WireError codes instead.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.CRITICAL + 1)
-    return asyncio.run(_fetch(contract, origin, params, content, headers))
+    return asyncio.run(
+        _fetch(contract, origin, params, content, headers, reserved_until=reserved_until)
+    )

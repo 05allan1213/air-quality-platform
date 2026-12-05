@@ -1,20 +1,24 @@
-# CNEMC 小时采集与 S04 交接
+# CNEMC 小时与日报采集
 
-**08.10 当前运行说明**　A01、A03、A04、A05、A07 登记均使用 `products[].source_reference: {dataset, version}`。程序按产品及端点匹配[全国来源资料](../../backend/observations/data/cnemc_a01_sources.json)或[城站来源资料](../../backend/observations/data/cnemc_sources.json)，不接受清单自行填写适用范围。迁移旧清单时移除 `grants`、`validation_allocation` 和 `validation_terms_version`，操作者需 `manage_collection`，执行者需 `run_collection`。登记固定 Run 和 Batch 的来源版本，新资料不追溯到历史批。A03/A04 的北京资料适用于下述两个时次的本人取样。A03/A04/A05/A07 的长期留存及连续调度仍缺对应材料；A10 的 `backfill_policy` 也不可登记。A01 有自己的范围限制，见 [08.10 验证](../backend-remediation/08.10/VERIFICATION.md)。
+**第 09 阶段本机运行说明**：每个产品用 `products[].source_reference: {dataset, version}` 选择[全国来源资料](../../backend/observations/data/cnemc_a01_sources.json)或[城站及日报来源资料](../../backend/observations/data/cnemc_sources.json)。操作者需 `manage_collection`，执行者需 `run_collection`。清单不自行填写适用范围，也不传 `grants`、`validation_allocation` 或 `validation_terms_version`。新 Run 与 Batch 固定对应来源版本，旧北京样本边界不变。现行本机研究版本、实际调度及首次采集见[09.2 采集记录](../integration/09/02_REAL_DATA_COLLECTION.md)。A10 暂不开放 `backfill_policy`。
 
 真实采集使用固定 HTTPS、全源滚动预算、并发上限、暂停及退避。[采集方案](../backend-remediation/08.10/03_CNEMC_COLLECTION_PLAN.md)
 
 登记和运行都使用已有 Django 应用、Celery 采集队列和 PostgreSQL。`CNEMC_MODE` 默认为 `off`；只有在核实来源范围并使用独立 Compose 项目、专用 Worker 和出口网关时，才在 `compose.yaml` 与 `compose.cnemc.yaml` 的组合中显式设为 `periodic`。运行开关不替代资料核验。`limited` 会被拒绝，旧 `compose.cnemc.once.yaml` 已退役。可复现输入使用 `cnemc.fixture` 合成来源，正式命名空间为 `cnemc`。
 
-| 产品码 | 入口 | 已登记的小时投影 | 查询实体 |
+| 产品码 | 入口 | 采集内容 | 查询实体 |
 |---|---|---|---|
 | `city-list-hour` | A01 | 全国城市 AQI、六个污染物等级 | `city` |
+| `city-list-day` | A02 | 上一个上海自然日的全国城市 AQI 摘要 | `city` + `local_report_date` |
 | `city-live-hour` | A03 | 指定城市的 AQI、SO₂、NO₂、CO、O₃、PM₁₀、PM₂.₅ | `city` |
 | `station-city-hour` | A04 | 指定城市的站点七项 | `site_epoch` |
 | `city-trend-hour` | A05 | 指定城市近 24 个小时的 AQI | `city` |
+| `city-trend-day` | A06 | 一个城市近期已完成自然日的 AQI、五项日均浓度及日最大 8 小时平均 O₃ | `city` + `local_report_date` |
 | `station-national-hour` | A07 | 全国站点最新包，各站七项 | `site_epoch` |
 
 ## 登记与运行
+
+A06 清单选 `CNEMC city rolling daily observations / local-thesis-city-daily-v1`，使用目录在当前时刻有效的 `city_code`、`selection: {"mode":"all"}`、`cadence: 86400`，按需 Job 不传 `first_due`。一次请求接收一个滚动包，不逐日循环，也不承诺返回 14 天。所有 CNEMC 产品共用单并发、45 秒最短间隔及一小时 6 次预算。取得 Run 后查原命令、Run 和 Batch；不因页面过时而重新采集。M02 选定 D 产品后在 M06 读报告日；相同城市的 A02 和 A06 不替代彼此。
 
 先在独立 PostgreSQL 演练迁移，真实原卷另行保全。`python backend/manage.py cnemc_register /private/manifest.json --actor <用户主键>` 以一个事务登记来源、产品、离线目录和禁用的 Job。合成清单见 [A01 链路](../../scripts/r08_l_chain.py)和[城站链路](../../scripts/r0810_station_chain.py)。
 

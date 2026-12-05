@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from django.contrib.auth import get_user_model
+from django.core.exceptions import EmptyResultSet
 from django.db import connection
 
 from .models import Product, Source
@@ -50,6 +51,21 @@ def clock():
     with connection.cursor() as cursor:
         cursor.execute("SELECT clock_timestamp()")
         return cursor.fetchone()[0]
+
+
+def share_row_ids(queryset):
+    """Lock a single model's rows for reading, including protection from non-key updates."""
+    if not connection.in_atomic_block:
+        raise RuntimeError("a shared row lock requires a transaction")
+    query = queryset.order_by("pk").values_list("pk", flat=True)
+    try:
+        sql, params = query.query.sql_with_params()
+    except EmptyResultSet:
+        return []
+    table = connection.ops.quote_name(queryset.model._meta.db_table)
+    with connection.cursor() as cursor:
+        cursor.execute(f"{sql} FOR SHARE OF {table}", params)
+        return [row[0] for row in cursor.fetchall()]
 
 
 def locked_product(product_id):

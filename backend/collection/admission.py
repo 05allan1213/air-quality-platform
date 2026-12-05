@@ -134,6 +134,13 @@ def parse_hour(value):
 
 
 def bounds(job, target):
+    # The supplied trigger is a delivery slot. A02 reports the previous completed civil day.
+    if job.profile == cnemc_jobs.DAY_PROFILE:
+        end = target.astimezone(ZoneInfo(cnemc_jobs.cnemc.TIMEZONE)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        days = cnemc_jobs.cnemc.RECENT_REPORT_DAYS if job.product.code == "city-trend-day" else 1
+        return end - timedelta(days=days), end
     return (target - 23 * HOUR if job.product.shape == "T" else target, target + HOUR)
 
 
@@ -228,7 +235,7 @@ def _authorized_caps(job, actor_id, start, end, allow_paused, endpoint):
 
         if not reference_matches(p, endpoint, p.source_reference):
             raise Denied("source_scope_unverified")
-    code = target_code(job, end - HOUR) if job.city_id else None
+    code = target_code(job, end - HOUR) if job.city_id and endpoint != "A06" else None
     if endpoint and beijing_sample(p.source_reference):
         if (
             start not in BEIJING_TIMES
@@ -243,6 +250,8 @@ def _authorized_caps(job, actor_id, start, end, allow_paused, endpoint):
 
 
 def can_fetch(job, end, now):
+    if job.profile == cnemc_jobs.DAY_PROFILE:
+        return end <= now < end + timedelta(days=1)
     if end - HOUR > now:
         return False
     if job.profile == "f-exact-v1":

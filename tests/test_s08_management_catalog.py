@@ -157,6 +157,7 @@ def test_ledger_quality_operations_use_different_witnesses(catalog):
     json_status(diagnose.get(ADMIN + "operations/health/"), 200)
     operations = get(both, {**DATES, "purpose": "operations"})["results"]
     assert len(operations) == 1
+    assert operations[0]["write_metric"] == "writes"
     assert set(operations[0]["links"]) == {"trends"}
     trends = json_status(both.get(operations[0]["links"]["trends"]), 200)
     assert trends["buckets"][0]["window_count"] == 0
