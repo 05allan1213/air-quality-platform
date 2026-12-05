@@ -1,0 +1,98 @@
+{
+  "a07_batch": 51,
+  "observed_at": "2026-12-05T06:00:00+00:00",
+  "a10_fetched_at": "2026-12-05T06:54:36.342207+00:00",
+  "a07": {
+    "quality": {
+      "valid": 10738,
+      "missing": 469
+    },
+    "missing": 469,
+    "missing_markers": {
+      "missing_na": 331,
+      "missing_slash": 138
+    },
+    "true_zero": 11,
+    "rejected_rows": 0,
+    "rejected_cells": 0,
+    "absent_cells": 0,
+    "sites": 1601,
+    "cells": 11207
+  },
+  "a10": {
+    "quality": {
+      "valid": 10738,
+      "missing": 469
+    },
+    "missing": 469,
+    "missing_markers": {
+      "missing_na": 331,
+      "missing_slash": 138
+    },
+    "true_zero": 34,
+    "rows": 1601,
+    "rejected_rows": 0,
+    "rejected_cells": 0,
+    "absent_cells": 0,
+    "issues": [],
+    "sites": 1601
+  },
+  "equivalent": false,
+  "packet_error": null,
+  "sites": {
+    "a07_only": 0,
+    "a10_only": 0,
+    "shared_codes": 1601,
+    "paired": 1601
+  },
+  "conflicts": {
+    "a07_identity_or_duplicate": 0,
+    "a10_duplicate": 0,
+    "cross_source_identity": 0
+  },
+  "indicators": {
+    "AQI": {
+      "matched": 0,
+      "valid_matches": 0,
+      "differences": {
+        "standard": 1601
+      }
+    },
+    "PM2.5": {
+      "matched": 1394,
+      "valid_matches": 1372,
+      "differences": {
+        "value": 207
+      }
+    },
+    "PM10": {
+      "matched": 1587,
+      "valid_matches": 1447,
+      "differences": {
+        "value": 14
+      }
+    },
+    "SO2": {
+      "matched": 1601,
+      "valid_matches": 1516,
+      "differences": {}
+    },
+    "NO2": {
+      "matched": 1601,
+      "valid_matches": 1562,
+      "differences": {}
+    },
+    "CO": {
+      "matched": 1601,
+      "valid_matches": 1495,
+      "differences": {}
+    },
+    "O3": {
+      "matched": 1601,
+      "valid_matches": 1590,
+      "differences": {}
+    }
+  },
+  "comparison_run": "4ec2fdaa-34e0-4736-b06f-51a2e82ae375",
+  "reserved_at": "2026-12-05T06:54:35.191829+00:00"
+}

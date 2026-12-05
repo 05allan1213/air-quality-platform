@@ -1,0 +1,73 @@
+{
+  "sql": "PASS",
+  "batch_ids": [
+    9,
+    12,
+    15
+  ],
+  "product": 3,
+  "city_source_code": "110000",
+  "city_id": 1,
+  "utc_half_open": [
+    "2026-12-04T18:00:00+00:00",
+    "2026-12-04T21:00:00+00:00"
+  ],
+  "local_half_open": [
+    "2026-12-05T02:00:00+08:00",
+    "2026-12-05T05:00:00+08:00"
+  ],
+  "source_reference": "local-thesis-stations-v1",
+  "endpoint": "A07",
+  "indicator": "AQI",
+  "standard_series": "HJ633-2026",
+  "window_definition": "hourly_label_unspecified",
+  "sites": {
+    "3": {
+      "E": null,
+      "O": 3,
+      "V": 3
+    },
+    "4": {
+      "E": null,
+      "O": 3,
+      "V": 3
+    }
+  },
+  "actual_pairs": 3,
+  "initial_revisions_still_current": true,
+  "login": "PASS",
+  "api_sql": "PASS",
+  "browser_sql": "PASS",
+  "csrf": "PASS",
+  "chromium": "158.0.8127.36",
+  "stopped_external_requests": 0,
+  "stopped_unapproved_methods": 0,
+  "catalog_http_counts": {
+    "200": 12
+  },
+  "web_entry": "/assets/index-Bwk-sfor.js",
+  "api_request_origin": "workbench form",
+  "compare_http": 200,
+  "api_exact_points": 6,
+  "api_paired_differences": 3,
+  "coverage": {
+    "E_common": null,
+    "P": null,
+    "paired_ratio": null,
+    "conclusion": "denominator_unknown",
+    "whole_period_ranking": null,
+    "whole_period_mean_difference": null
+  },
+  "api_paired_points_with_values": 0,
+  "csrf_http": 403,
+  "browser_paired_differences": 3,
+  "paired_dialog_operand_cells": {
+    "matched": 6,
+    "expected": 6
+  },
+  "paired_dialog_operands": "PASS",
+  "chart_openers": 1,
+  "chart_support_column": true,
+  "browser_chart_points": 6,
+  "browser_chart_support_buttons": 6
+}

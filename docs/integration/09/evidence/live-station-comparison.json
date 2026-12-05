@@ -1,0 +1,62 @@
+{
+  "date_asia_shanghai": "2026-12-05",
+  "checks": {
+    "original_batch_sql": "PASS",
+    "formal_reader_login": "PASS",
+    "formal_compare_api_vs_sql": "PASS",
+    "missing_csrf_rejected": "PASS",
+    "chromium_workbench_comparison": "FAIL",
+    "chromium_result_points_and_coverage": "NOT RUN",
+    "chromium_paired_operand_cells": "NOT RUN"
+  },
+  "baseline": {
+    "endpoint": "A07",
+    "product": 3,
+    "source_reference": "local-thesis-stations-v1",
+    "original_batches": [9, 12, 15],
+    "city_source_code": "110000",
+    "city_id": 1,
+    "window_half_open_asia_shanghai": ["2026-12-05T02:00:00+08:00", "2026-12-05T05:00:00+08:00"],
+    "indicator": "AQI",
+    "unit": "1",
+    "standard_series": "HJ633-2026",
+    "window_definition": "hourly_label_unspecified",
+    "initial_revisions_still_current": true,
+    "sites": {
+      "3": {"E": null, "O": 3, "V": 3},
+      "4": {"E": null, "O": 3, "V": 3}
+    }
+  },
+  "api": {
+    "request_origin": "direct API with browser session, after workbench failure",
+    "compare_http": 200,
+    "exact_points_matched": 6,
+    "actual_pairs": 3,
+    "pair_differences_and_relative_differences_matched": 3,
+    "paired_points_with_operand_values": 0,
+    "operand_values_location": "chart.points",
+    "E_common": null,
+    "P": null,
+    "paired_ratio": null,
+    "conclusion": "denominator_unknown",
+    "whole_period_ranking": null,
+    "whole_period_mean_difference": null,
+    "missing_csrf_http": 403,
+    "missing_csrf_code": "csrf_failed"
+  },
+  "browser": {
+    "chromium": "158.0.8127.36",
+    "web_image": "sha256:97e4597a557e76ce935821f5ef225453106959ff60ad4976f5d43e3f8f994c05",
+    "web_entry": "/assets/index-DuqGSckt.js",
+    "failure_phase": "analysis/product",
+    "failed_path": "/api/v1/catalog/series/",
+    "catalog_http": 503,
+    "catalog_error": "database_unavailable",
+    "catalog_elapsed_ms": 1058,
+    "form_compare_submitted": false,
+    "responses_replaced": false,
+    "outbound_requests_observed": 0,
+    "unapproved_methods_observed": 0
+  },
+  "limitation": "The catalog blocked the form before product selection. The authenticated direct API result does not verify the Chromium result page. PostgreSQL logged a lock timeout during the audit; it was not correlated to a specific HTTP request."
+}

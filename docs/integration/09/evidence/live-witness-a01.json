@@ -1,0 +1,127 @@
+{
+  "origin_to_postgres": {
+    "batch": 65,
+    "cities": 338,
+    "endpoint": "A01",
+    "fetched_at": "2026-12-05T11:40:04.803452+00:00",
+    "items": 2366,
+    "mismatched_fields": [],
+    "objects": 338,
+    "observed_at": "2026-12-05T11:00:00+00:00",
+    "origin_compute_ms": 23.192,
+    "outcomes": {
+      "first": 2366
+    },
+    "quality": {
+      "AQI:valid": 338,
+      "COLevel:valid": 338,
+      "NO2Level:valid": 338,
+      "O3Level:valid": 338,
+      "PM10Level:valid": 338,
+      "PM2.5Level:valid": 338,
+      "SO2Level:valid": 338
+    },
+    "receipts": 2366,
+    "result": "PASS",
+    "run": "c85877ea-1e1a-4539-af03-da71efd15f93",
+    "source_counts": {
+      "AQI": {
+        "valid_number": 338
+      },
+      "COLevel": {
+        "valid_number": 338
+      },
+      "NO2Level": {
+        "valid_number": 338
+      },
+      "O3Level": {
+        "valid_number": 338
+      },
+      "PM10Level": {
+        "valid_number": 338
+      },
+      "PM2.5Level": {
+        "valid_number": 338
+      },
+      "SO2Level": {
+        "valid_number": 338
+      }
+    },
+    "source_local_date": "2026-12-05",
+    "standards": {
+      "AQI:HJ633-2026": 338,
+      "COLevel:HJ633-2026": 338,
+      "NO2Level:HJ633-2026": 338,
+      "O3Level:HJ633-2026": 338,
+      "PM10Level:HJ633-2026": 338,
+      "PM2.5Level:HJ633-2026": 338,
+      "SO2Level:HJ633-2026": 338
+    }
+  },
+  "postgres_to_api_ui": {
+    "status": "PASS",
+    "endpoint": "A01",
+    "run": "c85877ea-1e1a-4539-af03-da71efd15f93",
+    "batch": 65,
+    "sql": "repeatable read/read only/rollback (7s statement, 1s lock)",
+    "business_writes": 0,
+    "source_requests": 0,
+    "local_hour": "2026-12-05T19:00:00+08:00",
+    "observed_at": "2026-12-05T11:00:00+00:00",
+    "scheduled_for": "2026-12-05T11:40:00+00:00",
+    "witness_pass_sha256": "e9f4db40586edb228fc89f133e7c157349fdc689686647a268dc2d998edfd3bb",
+    "guard": {
+      "inflight": 0,
+      "next_due": "2026-12-05T11:49:00+00:00",
+      "clock": "2026-12-05T11:43:02.969509+00:00",
+      "read_only": "on"
+    },
+    "web_image": "sha256:43d86a7f1e1f93d1b46eea2449f509f54dd032ad27b9c78d1c35804ee239a757",
+    "browser": {
+      "status": "PASS",
+      "phase": "complete",
+      "browser_clock": "2026-12-05T11:43:03.548Z",
+      "read_requests": 6,
+      "local_session_posts": 1,
+      "spa_document_sha256": "bbc62908ff439bec044c6dfbd4c93a63123b0442a11b4f4fee3e5f41882eaae2",
+      "checks": {
+        "source_objects": 338,
+        "list_rows": 338,
+        "pages": 4,
+        "map": {
+          "observed": 338,
+          "mapped": 338,
+          "unlocated": 0,
+          "truncated": 0
+        },
+        "beijing_surface": "map_pin",
+        "national_ui_transport_pinned": 2
+      },
+      "qualities": {
+        "valid": 338
+      },
+      "true_zeros": 0,
+      "forbidden_requests": 0,
+      "page_errors": 0
+    },
+    "sql_before_after_equal": true,
+    "sql_counts": {
+      "items": 2366,
+      "object_count": 338,
+      "accepted": 2366,
+      "firsts": 2366,
+      "first_revisions": 2366
+    },
+    "probe_sha256": {
+      "s09_verify_source_witness_ui.py": "b8b9d28e83f1bfd1cd5eb66975fde04ef7ac7457cd626776b10e2a4454cb69f3",
+      "s09_verify_source_witness_ui.mjs": "928ef07887f6c38b49662d48d2bc70803c98af62a1f82f31409c645f5f127727"
+    }
+  },
+  "previous_attempt": {
+    "status": "FAIL",
+    "phase": "SQL transport",
+    "reason": "fixed_batch_sql_no_result",
+    "browser": "NOT RUN",
+    "sha256": "d12974321df1fa2d637a93b20d731060ef2f1e5c868a3522ecb6961e59c1b335"
+  }
+}

@@ -1,0 +1,133 @@
+{
+  "origin_to_postgres": {
+    "batch": 66,
+    "cities": 341,
+    "endpoint": "A07",
+    "fetched_at": "2026-12-05T11:49:03.758982+00:00",
+    "items": 11207,
+    "mismatched_fields": [],
+    "objects": 1601,
+    "observed_at": "2026-12-05T11:00:00+00:00",
+    "origin_compute_ms": 108.632,
+    "outcomes": {
+      "first": 11207
+    },
+    "quality": {
+      "AQI:missing": 70,
+      "AQI:valid": 1531,
+      "CO:missing": 108,
+      "CO:valid": 1493,
+      "CO:valid_zero": 3,
+      "NO2:missing": 29,
+      "NO2:valid": 1572,
+      "O3:missing": 34,
+      "O3:valid": 1567,
+      "O3:valid_zero": 19,
+      "PM10:missing": 121,
+      "PM10:valid": 1480,
+      "PM2.5:missing": 21,
+      "PM2.5:valid": 1580,
+      "SO2:missing": 69,
+      "SO2:valid": 1532
+    },
+    "receipts": 11207,
+    "result": "PASS",
+    "run": "d075efa5-690f-43c0-8a06-c04281e7eb47",
+    "source_counts": {
+      "AQI": {
+        "missing": 70,
+        "valid_number": 1531
+      },
+      "CO": {
+        "missing": 108,
+        "valid_number": 1490,
+        "valid_zero": 3
+      },
+      "NO2": {
+        "missing": 29,
+        "valid_number": 1572
+      },
+      "O3": {
+        "missing": 34,
+        "valid_number": 1548,
+        "valid_zero": 19
+      },
+      "PM10": {
+        "missing": 121,
+        "valid_number": 1480
+      },
+      "PM2.5": {
+        "missing": 21,
+        "valid_number": 1580
+      },
+      "SO2": {
+        "missing": 69,
+        "valid_number": 1532
+      }
+    },
+    "source_local_date": "2026-12-05",
+    "standards": {
+      "AQI:HJ633-2026": 1601,
+      "CO:not_applicable": 1601,
+      "NO2:not_applicable": 1601,
+      "O3:not_applicable": 1601,
+      "PM10:not_applicable": 1601,
+      "PM2.5:not_applicable": 1601,
+      "SO2:not_applicable": 1601
+    }
+  },
+  "postgres_to_api_ui": {
+    "status": "PASS",
+    "endpoint": "A07",
+    "run": "d075efa5-690f-43c0-8a06-c04281e7eb47",
+    "batch": 66,
+    "sql": "repeatable read/read only/rollback (7s statement, 1s lock)",
+    "business_writes": 0,
+    "source_requests": 0,
+    "local_hour": "2026-12-05T19:00:00+08:00",
+    "observed_at": "2026-12-05T11:00:00+00:00",
+    "scheduled_for": "2026-12-05T11:49:00+00:00",
+    "witness_pass_sha256": "1190a2540e5e6f50855a1c51b32cc6e9cd5b8f5a3c8c54b45b22fbd3aa1cc6e1",
+    "guard": {
+      "inflight": 0,
+      "next_due": "2026-12-05T12:24:00+00:00",
+      "clock": "2026-12-05T11:55:50.440495+00:00",
+      "read_only": "on"
+    },
+    "web_image": "sha256:43d86a7f1e1f93d1b46eea2449f509f54dd032ad27b9c78d1c35804ee239a757",
+    "browser": {
+      "status": "PASS",
+      "phase": "complete",
+      "browser_clock": "2026-12-05T11:55:51.104Z",
+      "read_requests": 3,
+      "local_session_posts": 1,
+      "spa_document_sha256": "bbc62908ff439bec044c6dfbd4c93a63123b0442a11b4f4fee3e5f41882eaae2",
+      "checks": {
+        "exact_all_quality": 7,
+        "source_hour_valid": 7,
+        "ui_concentration_cards": 6,
+        "ui_same_window_concentrations": 6,
+        "ui_older_labeled_concentrations": 0,
+        "ui_visible_concentrations": 6
+      },
+      "qualities": {
+        "valid": 7
+      },
+      "true_zeros": 0,
+      "forbidden_requests": 0,
+      "page_errors": 0
+    },
+    "sql_before_after_equal": true,
+    "sql_counts": {
+      "items": 11207,
+      "object_count": 1601,
+      "accepted": 11207,
+      "firsts": 11207,
+      "first_revisions": 11207
+    },
+    "probe_sha256": {
+      "s09_verify_source_witness_ui.py": "b8b9d28e83f1bfd1cd5eb66975fde04ef7ac7457cd626776b10e2a4454cb69f3",
+      "s09_verify_source_witness_ui.mjs": "928ef07887f6c38b49662d48d2bc70803c98af62a1f82f31409c645f5f127727"
+    }
+  }
+}
