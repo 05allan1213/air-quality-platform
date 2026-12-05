@@ -37,7 +37,7 @@ class Command(BaseCommand):
                 raise CommandError(
                     f"{exc.code}. Select products[].source_reference with dataset and version. "
                     "Remove grants, validation_allocation and validation_terms_version. "
-                    "See docs/operations/CNEMC.md."
+                    "See docs/BACKEND_DESIGN.md."
                 ) from None
             raise CommandError(exc.code) from None
         except (

@@ -45,18 +45,37 @@ def verify(tmp, cleanup):
         project,
         "-f",
         "compose.yaml",
-        "-f",
-        "compose.cnemc.yaml",
     ]
 
     def base(*args):
-        return run(*cmd, *args, env=env)
+        return run(*cmd, "--profile", "standard", *args, env=env)
 
     def compose(*args):
-        return run(*cmd, "-f", str(overlay), *args, env=env | {"CNEMC_MODE": "periodic"})
+        return run(
+            *cmd,
+            "--profile",
+            "online",
+            "-f",
+            str(overlay),
+            *args,
+            env=env | {"AQ_ONLINE_MODE": "periodic"},
+        )
 
     def inspect(container, template):
         return run("docker", "inspect", "--format", template, container)
+
+    def running_services():
+        return set(
+            run(
+                "docker",
+                "ps",
+                "--filter",
+                f"label=com.docker.compose.project={project}",
+                "--format",
+                '{{.Label "com.docker.compose.service"}}',
+                env=env,
+            ).splitlines()
+        )
 
     def attachments(container):
         return json.loads(inspect(container, "{{json .NetworkSettings.Networks}}"))
@@ -135,7 +154,7 @@ def verify(tmp, cleanup):
         real_services[name]["environment"]["CNEMC_MODE"] == "periodic"
         for name in ("worker-cnemc", "web", "beat")
     )
-    assert real_services["worker"].get("scale") == 0
+    assert "worker" not in real_services
 
     cleanup.callback(base, "down", "-v", "--timeout", "5")
     cleanup.callback(compose, "down", "-v", "--timeout", "5")
@@ -166,7 +185,7 @@ def verify(tmp, cleanup):
     offline_db = base("ps", "-q", "db")
     offline_redis = base("ps", "-q", "redis")
     offline_backend = attachments(offline_db)[project + "_backend"]["NetworkID"]
-    assert not base("ps", "-q", "worker", "worker-cnemc", "cnemc-gateway", "beat")
+    assert running_services() == {"db", "redis", "web"}
     compose("up", "--wait", "--wait-timeout", "90", "-d", "web", "worker-cnemc")
     worker = compose("ps", "-q", "worker-cnemc")
     gateway = compose("ps", "-q", "cnemc-gateway")
@@ -178,7 +197,9 @@ def verify(tmp, cleanup):
     uplink_ip = attachments(gateway)[uplink]["IPAddress"]
     assert json.loads(inspect(gateway, "{{json .HostConfig.Dns}}")) == [outside]
     assert run("docker", "exec", gateway, "cat", "/proc/sys/net/ipv4/ip_forward") == "0"
-    assert not compose("ps", "-a", "-q", "beat", "worker")
+    assert running_services() == {"db", "redis", "web", "worker-cnemc", "cnemc-gateway"}
+    assert not compose("ps", "-a", "-q", "beat")
+    assert not base("ps", "-a", "-q", "worker")
     assert compose("ps", "-q", "db") == offline_db and compose("ps", "-q", "redis") == offline_redis
     assert attachments(offline_db)[backend]["NetworkID"] == offline_backend
     for srv in ("db", "redis"):
@@ -209,7 +230,23 @@ def verify(tmp, cleanup):
             break
     print(f"PASS {project}: single dedicated Worker in periodic mode, internal DB/Redis, no Beat")
 
-    compose("run", "--rm", "-T", "--no-deps", "worker", *PROBE, "default", gate_ip, outside)
+    run(
+        *cmd,
+        "--profile",
+        "standard",
+        "-f",
+        str(overlay),
+        "run",
+        "--rm",
+        "-T",
+        "--no-deps",
+        "worker",
+        *PROBE,
+        "default",
+        gate_ip,
+        outside,
+        env=env,
+    )
     # Positive controls on both target ports from the uplink; the gateway has no uplink listener.
     run(
         "docker",
@@ -265,7 +302,7 @@ else:
     assert logs("FIXTURE NXDOMAIN") > 0 and logs("FIXTURE TCP 18007") == tcp + 2
     compose("stop", "worker-cnemc", "cnemc-gateway")
     base("up", "-d", "--no-deps", "--force-recreate", "web")
-    assert not base("ps", "-q", "worker-cnemc", "worker", "cnemc-gateway", "beat")
+    assert running_services() == {"db", "redis", "web"}
     assert base("ps", "-q", "db") == offline_db and base("ps", "-q", "redis") == offline_redis
     assert attachments(offline_db)[backend]["NetworkID"] == offline_backend
     assert base("exec", "-T", "web", "printenv", "CNEMC_MODE") == "off"

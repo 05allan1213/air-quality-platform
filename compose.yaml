@@ -1,5 +1,6 @@
 # Generate a private instance with `python scripts/configure.py` first.
 x-app: &app
+  labels: &mode-label {airquality.mode: "${AQ_DEPLOY_MODE:-standard}"}
   image: ${COMPOSE_PROJECT_NAME:?private project required}-app:local
   build: .
   pull_policy: never
@@ -22,6 +23,10 @@ x-app: &app
   init: true
   stop_grace_period: 30s
 
+x-source-env: &source-env
+  <<: *env
+  CNEMC_MODE: ${AQ_ONLINE_MODE:-off}
+
 x-lock: &lock
   type: bind
   source: ${AQ_HOST_ROOT:?required}/custody/beat.lock
@@ -29,8 +34,21 @@ x-lock: &lock
   read_only: true
   bind: {create_host_path: false}
 
+x-worker: &worker
+  <<: *app
+  command: [python, -m, config.instance_setup, worker, sh, -ec, 'python backend/manage.py s03_reconcile_due && exec celery -A config worker -n worker@local -l WARNING -Q s01.fixture,s02.history,s03.collection --concurrency=1']
+  healthcheck:
+    test: [CMD, python, -m, config.instance_setup, health, worker]
+    interval: 10s
+    timeout: 5s
+    retries: 5
+  tmpfs:
+    - /run/s02-history:rw,noexec,nosuid,nodev,size=32m,mode=0700,uid=10001,gid=10001
+    - /run/aq-health:rw,noexec,nosuid,nodev,size=64k,mode=0700,uid=10001,gid=10001
+
 services:
   db:
+    labels: *mode-label
     image: postgres:16-alpine@sha256:1d5b02d3a9941fbd52437db4107f8c52d6297dac553ca1e5c299ebb3756b4857
     entrypoint: [sh, /install/postgres-start.sh]
     environment:
@@ -63,6 +81,7 @@ services:
       timeout: 2s
       retries: 30
   redis:
+    labels: *mode-label
     image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     environment: {REDISCLI_AUTH: '${REDIS_PASSWORD:?required}'}
     command: [sh, -ec, 'exec /usr/local/bin/docker-entrypoint.sh redis-server --appendonly yes --requirepass "$${REDISCLI_AUTH}"']
@@ -83,6 +102,8 @@ services:
     command: [python, -m, config.instance_setup, init]
   web:
     <<: *app
+    profiles: [standard, online]
+    environment: *source-env
     networks: [ui, backend]
     command: [python, -m, config.instance_setup, web, python, -m, gunicorn, config.wsgi:application, -c, 'python:config.gunicorn_local', --bind, '0.0.0.0:8000']
     healthcheck:
@@ -91,21 +112,14 @@ services:
       timeout: 3s
       retries: 12
   worker:
-    <<: *app
-    command: [python, -m, config.instance_setup, worker, sh, -ec, 'python backend/manage.py s03_reconcile_due && exec celery -A config worker -n worker@local -l WARNING -Q s01.fixture,s02.history,s03.collection --concurrency=1']
-    healthcheck:
-      test: [CMD, python, -m, config.instance_setup, health, worker]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    tmpfs:
-      - /run/s02-history:rw,noexec,nosuid,nodev,size=32m,mode=0700,uid=10001,gid=10001
-      - /run/aq-health:rw,noexec,nosuid,nodev,size=64k,mode=0700,uid=10001,gid=10001
+    <<: *worker
+    profiles: [standard]
   beat:
     <<: *app
+    profiles: [standard, online]
     tmpfs: ["/run/aq-health:rw,noexec,nosuid,nodev,size=64k,mode=0700,uid=10001,gid=10001"]
     environment:
-      <<: *env
+      <<: *source-env
       AQ_BEAT_LOCK_FILE: /run/aq-beat.lock
     volumes: [*lock]
     command: [python, -m, config.instance_setup, beat, celery, -A, config, beat, -l, WARNING]
@@ -115,6 +129,8 @@ services:
       timeout: 5s
       retries: 5
   frontend:
+    profiles: [standard, online]
+    labels: *mode-label
     image: ${COMPOSE_PROJECT_NAME:?required}-frontend:local
     build: ${AQ_FRONTEND_DIR:-../air-quality-frontend}
     ports: ['127.0.0.1:${FRONTEND_PORT:-8080}:8080']
@@ -126,6 +142,39 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+  worker-cnemc:
+    <<: *worker
+    profiles: [online]
+    environment: *source-env
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [backend, cnemc-egress]
+    dns: [127.0.0.1]  # Docker service discovery only. The Worker has no upstream resolver.
+    # A client-scoped Docker DNS alias. The gateway itself resolves the upstream name normally.
+    links: ['cnemc-gateway:air.cnemc.cn']
+    depends_on:
+      <<: *infra
+      cnemc-gateway: {condition: service_healthy}
+  cnemc-gateway:
+    profiles: [online]
+    labels: *mode-label
+    image: haproxy:3.2.27-alpine@sha256:7816a9801a6846b912bc37e48529808e2fa87c3c47992441940f68e393ebcfeb
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    sysctls:
+      net.ipv4.ip_forward: 0
+    volumes:
+      - ./docker/cnemc-egress.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      cnemc-egress: {aliases: [cnemc-worker-listener]}
+      cnemc-uplink: {}
+    healthcheck:
+      # TCP only on the local listener. No ClientHello or upstream lookup/connection.
+      test: [CMD, nc, -z, -w, '1', cnemc-worker-listener, '18007']
+      interval: 5s
+      timeout: 2s
+      retries: 3
 volumes:
   pgdata:
     labels: {airquality.instance: "${AQ_INSTANCE_ID:?required}"}
@@ -134,4 +183,13 @@ volumes:
 networks:
   public: {}
   ui: {internal: true}
-  backend: {internal: true}
+  backend:
+    internal: true
+    enable_ipv6: false
+    driver_opts: &isolated
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  cnemc-egress:
+    enable_ipv6: false
+    internal: true
+    driver_opts: *isolated
+  cnemc-uplink: {enable_ipv6: false}

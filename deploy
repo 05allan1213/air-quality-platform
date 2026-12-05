@@ -10,13 +10,43 @@ import subprocess
 from pathlib import Path
 
 
+def run_service(arguments):
+    """Only the service operand can activate a profile; the container command is opaque."""
+    takes_value = {
+        "--cap-add",
+        "--cap-drop",
+        "--entrypoint",
+        "--env",
+        "--env-from-file",
+        "--label",
+        "--name",
+        "--publish",
+        "--pull",
+        "--user",
+        "--volume",
+        "--workdir",
+    }
+    options = iter(arguments)
+    for arg in options:
+        if arg == "--":
+            return next(options, None)
+        if not arg.startswith("-"):
+            return arg
+        # Short flags may be grouped, with a value attached or in the next argument.
+        if arg in takes_value or re.fullmatch(r"-[diTPq]*[elpuvw]", arg):
+            next(options, None)
+    return None
+
+
 def main():
     repo = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, default=repo / ".runtime")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--native", action="store_true", help="publish PG/Redis to loopback")
-    mode.add_argument("--online", action="store_true", help="apply the fixed CNEMC gateway overlay")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--native", action="store_true", help="publish PG/Redis to loopback")
+    modes.add_argument(
+        "--online", action="store_true", help="use the restricted Worker and fixed CNEMC gateway"
+    )
     parser.add_argument(
         "command",
         choices=(
@@ -61,6 +91,43 @@ def main():
         parser.exit(1, "Configuration directory or project identity mismatch.\n")
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TERM") if k in os.environ}
     docker = ["docker", "--context", "default"]
+    # Profiles select services. The native overlay changes only the two infrastructure ports/networks.
+    mode = "native" if args.native else "online" if args.online else "standard"
+    env.update(
+        COMPOSE_PROFILES=mode,
+        AQ_DEPLOY_MODE=mode,
+        AQ_ONLINE_MODE=values.get("CNEMC_MODE", "off") if args.online else "off",
+    )
+    if args.command in {"up", "run", "restart", "admin"}:
+        # Compose can implicitly activate a profile when an inactive service is named explicitly.
+        excluded = {"worker"} if args.online else {"worker-cnemc", "cnemc-gateway"}
+        if args.native:
+            excluded.update({"web", "worker", "beat", "frontend", "setup"})
+        targets = args.args if args.command in {"up", "restart"} else []
+        if args.command == "run":
+            targets = [run_service(args.args)]
+        if (args.native and args.command == "admin") or excluded.intersection(targets):
+            parser.exit(1, "This service is not available in the selected deployment mode.\n")
+        # Inactive profiles can leave old containers behind; never stop or repurpose them silently.
+        existing = subprocess.check_output(
+            [
+                *docker,
+                "ps",
+                "-a",
+                "--filter",
+                f"label=com.docker.compose.project={project}",
+                "--format",
+                '{{.Label "airquality.mode"}}',
+            ],
+            env=env,
+            text=True,
+        ).splitlines()
+        if any(previous != mode for previous in existing):
+            parser.exit(
+                1,
+                "Stop native processes if any; use the previous mode's "
+                "down --remove-orphans (without -v) before changing topology.\n",
+            )
     volumes = subprocess.check_output(
         [*docker, "volume", "ls", "-q"], env=env, text=True
     ).splitlines()
@@ -89,8 +156,8 @@ def main():
         "-f",
         str(repo / "compose.yaml"),
     ]
-    if args.native or args.online:
-        cmd += ["-f", str(repo / ("compose.native.yaml" if args.native else "compose.cnemc.yaml"))]
+    if args.native:
+        cmd += ["-f", str(repo / "compose.native.yaml")]
     os.chdir(repo)
     action = (
         ["run", "--rm", "--no-deps", "web", "python", "-m", "config.instance_setup", "admin"]
