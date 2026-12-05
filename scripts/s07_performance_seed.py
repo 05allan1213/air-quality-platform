@@ -13,7 +13,6 @@ from pathlib import Path
 from time import monotonic
 
 from s06_guard import require
-from verify_s07 import identities
 
 START = datetime(2024, 1, 1, tzinfo=UTC)
 HOUR = timedelta(hours=1)
@@ -35,6 +34,12 @@ NO_KEY = {0: (206, 207, 486), 2: (318, 319), 4: (542,)}
 PEAK = {0: (100, 28.5), 2: (321, 22.75), 4: (541, 19.5)}
 PG_MARKER = "airquality.s07_instance"
 REDIS_MARKER = "airquality:s07:instance"
+
+
+def identities(instance):
+    require(re.fullmatch(r"s07a-[0-9a-f]{12}", instance or ""), "project_name")
+    suffix = instance[5:]
+    return f"s07_db_{suffix}", f"s07_app_{suffix}"
 
 
 def guard():

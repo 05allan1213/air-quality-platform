@@ -64,7 +64,7 @@ def seed(*, historical=None):
         job = Job.objects.create(product=product, executor=user, profile="cnemc-hour-v1")
         source_fields = {}
     else:
-        from r08_l_chain import seed as register_fixture
+        from backup_fixture import seed as register_fixture
 
         product, job_id, _ = register_fixture(at, at + timedelta(hours=1))
         job = Job.objects.get(pk=job_id)

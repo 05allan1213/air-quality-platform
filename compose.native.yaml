@@ -1,0 +1,10 @@
+# Only publish dedicated infrastructure to this machine for the native application.
+services:
+  db:
+    networks: [backend, host_access]
+    ports: ['127.0.0.1:${PG_HOST_PORT:?required}:5432']
+  redis:
+    networks: [backend, host_access]
+    ports: ['127.0.0.1:${REDIS_HOST_PORT:?required}:6379']
+networks:
+  host_access: {}

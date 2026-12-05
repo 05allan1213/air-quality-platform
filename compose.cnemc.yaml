@@ -5,8 +5,6 @@ x-cnemc-mode: &mode
 services:
   web:
     environment: *mode
-  migrate:
-    environment: *mode
   beat:
     environment: *mode
   worker:

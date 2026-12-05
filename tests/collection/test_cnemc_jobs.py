@@ -485,11 +485,9 @@ def test_a10_comparison_has_one_shared_reservation_but_no_observation_writes(
 ):
     from types import SimpleNamespace
 
-    from collection import station_comparison
+    from collection import station_comparison, station_hour_compare, station_hour_snapshot
     from collection.station_comparison import _reserve_comparison, compare_once
     from observations.models import Receipt, StationRevision
-
-    from scripts import s09_station_hour_compare, s09_station_hour_snapshot
 
     user, seed = lab
     config = manifest()
@@ -546,7 +544,7 @@ def test_a10_comparison_has_one_shared_reservation_but_no_observation_writes(
             raise ValueError("unverified_a07_receipt")
         return snapshot
 
-    monkeypatch.setattr(s09_station_hour_snapshot, "load_a07_snapshot", load)
+    monkeypatch.setattr(station_hour_snapshot, "load_a07_snapshot", load)
     before = WorkWindow.objects.values().get(pk=original.window_id)
     n = (Receipt.objects.count(), StationRevision.objects.count())
     if outcome == "budget":
@@ -593,7 +591,7 @@ def test_a10_comparison_has_one_shared_reservation_but_no_observation_writes(
             assert json.loads(body) == [station] and snap == snapshot and fetched_at >= target
             return dict(equivalent=outcome == "match")
 
-        monkeypatch.setattr(s09_station_hour_compare, "compare_station_hour", compare)
+        monkeypatch.setattr(station_hour_compare, "compare_station_hour", compare)
         if outcome in {"rate_limited", "late_429"}:
             with pytest.raises(cnemc.WireError, match="upstream_rate_limited"):
                 compare_once(snapshot.batch_id, user.pk)

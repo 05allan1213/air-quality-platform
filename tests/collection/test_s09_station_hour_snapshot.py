@@ -7,12 +7,11 @@ from collection import services
 from collection.adapters import cnemc
 from collection.models import Job, Run
 from collection.registration import install
+from collection.station_hour_snapshot import load_a07_snapshot
 from django.db import connection, transaction
 from observations.models import Receipt, SiteEpoch, SourceReference, StationRevision
 from observations.policy import clock
 from psycopg.types.range import Range
-
-from scripts.s09_station_hour_snapshot import load_a07_snapshot
 
 pytestmark = pytest.mark.django_db(transaction=True)
 

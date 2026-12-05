@@ -6,7 +6,7 @@ WORKDIR /app
 ENV UV_PYTHON_DOWNLOADS=never PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/backend PATH="/app/.venv/bin:$PATH"
 COPY pyproject.toml uv.lock .python-version ./
-RUN --mount=type=cache,target=/root/.cache/uv UV_HTTP_TIMEOUT=120 UV_LINK_MODE=copy uv sync --locked
+RUN --mount=type=cache,target=/root/.cache/uv UV_HTTP_TIMEOUT=120 UV_LINK_MODE=copy uv sync --locked --no-dev
 RUN useradd --create-home --uid 10001 app
 COPY backend backend
 RUN DJANGO_SECRET_KEY=collectstatic-only POSTGRES_DB=unused POSTGRES_USER=unused \
@@ -14,7 +14,6 @@ RUN DJANGO_SECRET_KEY=collectstatic-only POSTGRES_DB=unused POSTGRES_USER=unused
 RUN chown -R app:app /app/staticfiles
 COPY main.py ./
 COPY docs/api/openapi.v1.json docs/api/openapi.v1.json
-COPY tests tests
-COPY scripts scripts
 USER app
-ENV RUFF_CACHE_DIR=/tmp/ruff MYPY_CACHE_DIR=/tmp/mypy PYTEST_ADDOPTS="-o cache_dir=/tmp/pytest-cache"
+EXPOSE 8000
+CMD ["python", "-m", "gunicorn", "config.wsgi:application", "-c", "python:config.gunicorn_local", "--bind", "0.0.0.0:8000"]

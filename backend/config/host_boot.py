@@ -121,11 +121,7 @@ def migration_check():
     conn.close()
 
 
-def check_storage(values, root, *, serve_static):
-    from observations.controlled_storage import bound_directory
-    from observations.models import StagedInput
-    from observations.stage_storage import private_dir
-
+def storage_paths(values, root):
     paths = {}
     for key in ("AQ_STATIC_ROOT", "S02_STAGE_DIR"):
         if values.get(key):
@@ -136,7 +132,7 @@ def check_storage(values, root, *, serve_static):
                 private_root(path)
             paths[key] = path
     places = list(paths.values())
-    if values["POSTGRES_HOST"] != "127.0.0.1":
+    if values["POSTGRES_HOST"].startswith("/"):
         places.append(Path(values["POSTGRES_HOST"]))
     broker = urlsplit(values["CELERY_BROKER_URL"])
     if broker.scheme == "redis+socket":
@@ -148,23 +144,35 @@ def check_storage(values, root, *, serve_static):
         and len(places) == len(set(places)),
         "overlapping_private_and_static_storage",
     )
-    static = paths["AQ_STATIC_ROOT"]
+    return paths
+
+
+def check_static(static):
+    require(static.is_dir(), "staticfiles_missing_run_collectstatic")
+    require(static.stat().st_uid == os.geteuid(), "staticfiles_owner")
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        target = Path(unescape_mount_field(line.split()[4]))
+        require(not target.is_relative_to(static), "staticfiles_mounted_path")
+    for folder, dirs, files in os.walk(static):
+        require(
+            all(not (Path(folder) / name).is_symlink() for name in dirs)
+            and all(
+                S_ISREG(info.st_mode) and info.st_nlink == 1
+                for name in files
+                for info in [(Path(folder) / name).lstat()]
+            ),
+            "staticfiles_redirected_entry",
+        )
+
+
+def check_storage(values, root, *, serve_static):
+    from observations.controlled_storage import bound_directory
+    from observations.models import StagedInput
+    from observations.stage_storage import private_dir
+
+    paths = storage_paths(values, root)
     if serve_static:
-        require(static.is_dir(), "staticfiles_missing_run_collectstatic")
-        require(static.stat().st_uid == os.geteuid(), "staticfiles_owner")
-        for line in Path("/proc/self/mountinfo").read_text().splitlines():
-            target = Path(unescape_mount_field(line.split()[4]))
-            require(not target.is_relative_to(static), "staticfiles_mounted_path")
-        for folder, dirs, files in os.walk(static):
-            require(
-                all(not (Path(folder) / name).is_symlink() for name in dirs)
-                and all(
-                    S_ISREG(info.st_mode) and info.st_nlink == 1
-                    for name in files
-                    for info in [(Path(folder) / name).lstat()]
-                ),
-                "staticfiles_redirected_entry",
-            )
+        check_static(paths["AQ_STATIC_ROOT"])
     stages = StagedInput.objects.exclude(state="cleared").values_list(
         "volume_generation", flat=True
     )
@@ -202,6 +210,25 @@ def launch(values, backend, action, development):
             "S02_STAGE_DIR": values.get("S02_STAGE_DIR", str(root / "history-stage")),
         }
     )
+    if action in {"init", "admin"}:
+        from django.core.management import call_command
+
+        from .instance_setup import prepare
+
+        os.environ.clear()
+        os.environ.update(environment)
+        django.setup()
+        if action == "init":
+            static = storage_paths(values, root)["AQ_STATIC_ROOT"]
+            if static.exists():
+                check_static(static)
+            require(values.get("AQ_BEAT_LOCK_FILE"), "missing_AQ_BEAT_LOCK_FILE")
+            prepare(values, socket_only=socket_only, collect_static=True)
+        else:
+            with database(values, socket_only):
+                migration_check()
+                call_command("createsuperuser")
+        return 0
     with database(values, socket_only) as db:
         # Read-only autocommit keeps each polling snapshot current.
         broker_ready(values, allow_unavailable=action == "web")
@@ -219,7 +246,7 @@ def launch(values, backend, action, development):
         finally:
             conn.close()
         if action == "check":
-            print("[s07] config, database, broker and migrations ready", flush=True)
+            print("[air-quality] config, database, broker and migrations ready", flush=True)
             return 0
         children = Children(root, backend, environment)
         success = True
@@ -292,6 +319,8 @@ def launch(values, backend, action, development):
                         quiet=True,
                     )
                     children.ready("beat", lambda: beat_ready(db, after, publisher), 16)
+                if "web" in roles:
+                    print(f"[air-quality] API http://127.0.0.1:{port}/health/ready/", flush=True)
                 children.serve()
             except InterruptedError:
                 pass

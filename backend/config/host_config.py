@@ -111,6 +111,9 @@ def config_values(environment, selected=None):
     )
     default = Path(environment.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     default /= "air-quality-platform/backend.env"
+    local = Path(__file__).resolve().parents[2] / ".runtime/backend.env"
+    if local.exists():
+        default = local
     values = config_file(explicit or default) if explicit or default.exists() else {}
     for key in CONFIG_KEYS & environment.keys():
         require(

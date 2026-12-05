@@ -5,3 +5,6 @@ worker_class = "gthread"
 threads = 8
 accesslog = None
 graceful_timeout = 10
+
+# Each supervised instance already has a signal-based lifecycle.
+control_socket_disable = True

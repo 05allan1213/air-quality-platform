@@ -18,9 +18,8 @@ def main():
 
     django.setup()
     from collection.station_comparison import compare_once
+    from collection.station_hour_snapshot import load_a07_snapshot
     from observations.policy import actor
-
-    from scripts.s09_station_hour_snapshot import load_a07_snapshot
 
     if args.check_only:
         actor(args.actor, "review_observation")

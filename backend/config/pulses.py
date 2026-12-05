@@ -33,6 +33,10 @@ def record(component, instance, *, consumer=None, starting=False):
             if starting:
                 fields.update(consumed_at=None, queue="")
         ServicePulse.objects.update_or_create(component=component, defaults=fields)
+        if component == "worker":
+            from .service_health import record_worker_heartbeat
+
+            record_worker_heartbeat(fields["subscribed_queues"] or ())
         _last[component] = tick
     except DatabaseError:
         # The last evidence expires independently if PG is unavailable.

@@ -1,85 +1,137 @@
+# Generate a private instance with `python scripts/configure.py` first.
 x-app: &app
-  image: ${COMPOSE_PROJECT_NAME}-app:local
+  image: ${COMPOSE_PROJECT_NAME:?private project required}-app:local
+  build: .
   pull_policy: never
-  environment: &app-environment
-    DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?local secret required}
-    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?local password required}
-    POSTGRES_DB: ${POSTGRES_DB:-air_quality}
-    POSTGRES_USER: ${POSTGRES_USER:-air_local}
+  environment: &env
+    DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?required}
+    POSTGRES_HOST: db
+    POSTGRES_PORT: '5432'
+    POSTGRES_DB: ${POSTGRES_DB:?required}
+    POSTGRES_USER: ${POSTGRES_USER:?required}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
     DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-127.0.0.1,localhost}
     COOKIE_SECURE: ${COOKIE_SECURE:-0}
+    CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?required}@redis:6379/0
+    AQ_INSTANCE_ID: ${AQ_INSTANCE_ID:?required}
+    CNEMC_MODE: 'off'
   networks: [backend]
+  depends_on: &infra
+    db: {condition: service_healthy}
+    redis: {condition: service_healthy}
+  init: true
+  stop_grace_period: 30s
 
-x-after-migration: &after-migration
-  migrate: {condition: service_completed_successfully}
-  redis: {condition: service_healthy}
+x-lock: &lock
+  type: bind
+  source: ${AQ_HOST_ROOT:?required}/custody/beat.lock
+  target: /run/aq-beat.lock
+  read_only: true
+  bind: {create_host_path: false}
 
 services:
   db:
     image: postgres:16-alpine@sha256:1d5b02d3a9941fbd52437db4107f8c52d6297dac553ca1e5c299ebb3756b4857
+    entrypoint: [sh, /install/postgres-start.sh]
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-air_quality}
+      POSTGRES_DB: ${POSTGRES_DB:?required}
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?local bootstrap password required}
-      APP_DB_USER: ${POSTGRES_USER:-air_local}
-      APP_DB_PASSWORD: ${POSTGRES_PASSWORD:?local app password required}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?required}
+      APP_DB_USER: ${POSTGRES_USER:?required}
+      APP_DB_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      AQ_INSTANCE_ID: ${AQ_INSTANCE_ID:?required}
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres-start.sh:/install/postgres-start.sh:ro
       - ./docker/10-app-role.sql:/docker-entrypoint-initdb.d/10-app-role.sql:ro
+      - ./docker/renew-lock.sh:/install/renew-lock.sh:ro
+      - ./docker/20-instance.sh:/docker-entrypoint-initdb.d/20-instance.sh:ro
+      - type: bind
+        source: ${AQ_HOST_ROOT:?required}/custody
+        target: /run/aq-custody
+        bind: {create_host_path: false}
     networks: [backend]
     healthcheck:
-      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
-      interval: 2s
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$${APP_DB_PASSWORD}" psql -X -h 127.0.0.1 -U "$${APP_DB_USER}" -d "$${POSTGRES_DB}"
+          -Atqc "SELECT current_setting('airquality.s07_instance',true)
+          WHERE current_setting('airquality.beat_mode',true) IN ('host','compose','shared')
+          AND length(current_setting('airquality.beat_lock',true)) > 36" | grep -Fxq "$${AQ_INSTANCE_ID}"
+      interval: 3s
       timeout: 2s
       retries: 30
   redis:
     image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
-    command: [redis-server, --save, '', --appendonly, 'no']
-    volumes:
-      - type: tmpfs
-        target: /data
+    environment: {REDISCLI_AUTH: '${REDIS_PASSWORD:?required}'}
+    command: [sh, -ec, 'exec /usr/local/bin/docker-entrypoint.sh redis-server --appendonly yes --requirepass "$${REDISCLI_AUTH}"']
+    volumes: [redisdata:/data]
     networks: [backend]
     healthcheck:
       test: [CMD, redis-cli, ping]
-      interval: 2s
+      interval: 3s
       timeout: 2s
-      retries: 30
-  migrate:
+      retries: 20
+  setup:
     <<: *app
-    build: .
-    command: [sh, -ec, 'python backend/manage.py migrate --noinput && python backend/manage.py init_public_catalog']
-    depends_on:
-      db: {condition: service_healthy}
+    profiles: [setup]
+    environment:
+      <<: *env
+      AQ_BEAT_LOCK_FILE: /run/aq-beat.lock
+    volumes: [*lock]
+    command: [python, -m, config.instance_setup, init]
   web:
     <<: *app
-    command: [python, backend/manage.py, runserver, '0.0.0.0:8000', --noreload]
-    networks: [front, backend]
-    ports: ['127.0.0.1:${WEB_PORT:-8000}:8000']
-    depends_on:
-      migrate: {condition: service_completed_successfully}
+    networks: [ui, backend]
+    command: [python, -m, config.instance_setup, web, python, -m, gunicorn, config.wsgi:application, -c, 'python:config.gunicorn_local', --bind, '0.0.0.0:8000']
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready/', timeout=2).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
   worker:
     <<: *app
-    command: [sh, -ec, 'python backend/manage.py s03_reconcile_due && exec celery -A config worker -n worker@local -l INFO -Q s01.fixture,s02.history,s03.collection --concurrency=1']
+    command: [python, -m, config.instance_setup, worker, sh, -ec, 'python backend/manage.py s03_reconcile_due && exec celery -A config worker -n worker@local -l WARNING -Q s01.fixture,s02.history,s03.collection --concurrency=1']
+    healthcheck:
+      test: [CMD, python, -m, config.instance_setup, health, worker]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     tmpfs:
       - /run/s02-history:rw,noexec,nosuid,nodev,size=32m,mode=0700,uid=10001,gid=10001
-    depends_on: *after-migration
+      - /run/aq-health:rw,noexec,nosuid,nodev,size=64k,mode=0700,uid=10001,gid=10001
   beat:
     <<: *app
+    tmpfs: ["/run/aq-health:rw,noexec,nosuid,nodev,size=64k,mode=0700,uid=10001,gid=10001"]
     environment:
-      <<: *app-environment
-      AQ_INSTANCE_ID: ${AQ_INSTANCE_ID:-unregistered}
+      <<: *env
       AQ_BEAT_LOCK_FILE: /run/aq-beat.lock
-    volumes:
-      - type: bind
-        source: ${AQ_BEAT_LOCK_SOURCE:-./.unregistered-beat.lock}
-        target: /run/aq-beat.lock
-        read_only: true
-        bind: {create_host_path: false}
-    command: [celery, -A, config, beat, -l, INFO]
-    depends_on: *after-migration
-
+    volumes: [*lock]
+    command: [python, -m, config.instance_setup, beat, celery, -A, config, beat, -l, WARNING]
+    healthcheck:
+      test: [CMD, python, -m, config.instance_setup, health, beat]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+  frontend:
+    image: ${COMPOSE_PROJECT_NAME:?required}-frontend:local
+    build: ${AQ_FRONTEND_DIR:-../air-quality-frontend}
+    ports: ['127.0.0.1:${FRONTEND_PORT:-8080}:8080']
+    networks: [public, ui]
+    depends_on:
+      web: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8080/health/ready/']
+      interval: 5s
+      timeout: 3s
+      retries: 12
 volumes:
   pgdata:
+    labels: {airquality.instance: "${AQ_INSTANCE_ID:?required}"}
+  redisdata:
+    labels: {airquality.instance: "${AQ_INSTANCE_ID:?required}"}
 networks:
-  front: {}
+  public: {}
+  ui: {internal: true}
   backend: {internal: true}

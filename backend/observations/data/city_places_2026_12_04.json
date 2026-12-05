@@ -34,7 +34,7 @@
       "data_sha256": "9b8e3de09048ef00dfc70357dbb9fa324493f214b5e0ae4daf1aa79a8d10116b",
       "rows": 235,
       "changes": "筛选中国城市代表点。按省份、中文名称及民政部行政代码核对，另沿用已核对的西宁和哈密。坐标沿用原始几何数值。",
-      "prior_review": "docs/backend-remediation/evidence/GEO_CITY_IDENTITY.json"
+      "prior_review": "docs/sources/GEO_CITY_IDENTITY.json"
     },
     "geonames": {
       "title": "GeoNames Gazetteer CN country extract",

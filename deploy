@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Run Docker Compose against this installation's private configuration."""
+
+import argparse
+import json
+import os
+import re
+import stat
+import subprocess
+from pathlib import Path
+
+
+def main():
+    repo = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--directory", type=Path, default=repo / ".runtime")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--native", action="store_true", help="publish PG/Redis to loopback")
+    mode.add_argument("--online", action="store_true", help="apply the fixed CNEMC gateway overlay")
+    parser.add_argument(
+        "command",
+        choices=(
+            "admin",
+            "up",
+            "stop",
+            "restart",
+            "ps",
+            "run",
+            "exec",
+            "logs",
+            "build",
+            "config",
+            "down",
+        ),
+    )
+    parser.add_argument("args", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    root = args.directory.absolute()
+    file = root / "compose.env"
+    if not file.exists():
+        parser.exit(1, "Create the instance with python scripts/configure.py first.\n")
+    for path, permissions in ((root, 0o700), (file, 0o600)):
+        info = path.lstat()
+        if (
+            path.resolve() != path
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != permissions
+        ):
+            parser.exit(1, "Unsafe private configuration.\n")
+    values = dict(
+        line.split("=", 1)
+        for line in file.read_text().splitlines()
+        if line and not line.startswith("#")
+    )
+    project = values.get("AQ_INSTANCE_ID", "")
+    if (
+        not re.fullmatch(r"aq-[a-f0-9]{12}", project)
+        or values.get("COMPOSE_PROJECT_NAME") != project
+        or values.get("AQ_HOST_ROOT") != str(root)
+    ):
+        parser.exit(1, "Configuration directory or project identity mismatch.\n")
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TERM") if k in os.environ}
+    docker = ["docker", "--context", "default"]
+    volumes = subprocess.check_output(
+        [*docker, "volume", "ls", "-q"], env=env, text=True
+    ).splitlines()
+    for volume in ("pgdata", "redisdata"):
+        name = f"{project}_{volume}"
+        if name in volumes:
+            labels = (
+                json.loads(subprocess.check_output([*docker, "volume", "inspect", name], env=env))[
+                    0
+                ]["Labels"]
+                or {}
+            )
+            if (
+                labels.get("airquality.instance"),
+                labels.get("com.docker.compose.project"),
+                labels.get("com.docker.compose.volume"),
+            ) != (project, project, volume):
+                parser.exit(1, f"Volume ownership mismatch: {name}\n")
+    cmd = [
+        *docker,
+        "compose",
+        "--env-file",
+        str(file),
+        "-p",
+        project,
+        "-f",
+        str(repo / "compose.yaml"),
+    ]
+    if args.native or args.online:
+        cmd += ["-f", str(repo / ("compose.native.yaml" if args.native else "compose.cnemc.yaml"))]
+    os.chdir(repo)
+    action = (
+        ["run", "--rm", "--no-deps", "web", "python", "-m", "config.instance_setup", "admin"]
+        if args.command == "admin"
+        else [args.command]
+    )
+    os.execvpe(cmd[0], [*cmd, *action, *args.args], env)
+
+
+if __name__ == "__main__":
+    main()

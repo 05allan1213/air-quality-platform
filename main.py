@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start the prepared offline backend on Linux or WSL2."""
+"""Run the air-quality Web API, Worker and scheduler on Linux or WSL2."""
 
 import argparse
 import importlib.util
@@ -11,7 +11,10 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "component", nargs="?", default="all", choices=("all", "web", "worker", "beat", "check")
+        "component",
+        nargs="?",
+        default="all",
+        choices=("all", "web", "worker", "beat", "check", "init", "admin"),
     )
     parser.add_argument("--dev", action="store_true", help="use Django's development HTTP server")
     parser.add_argument("--env-file", metavar="FILE", help="read a dedicated 0600 host config")
@@ -19,10 +22,12 @@ def main():
     if args.dev and args.component not in {"all", "web"}:
         parser.error("--dev requires all or web")
     if sys.platform != "linux" or sys.version_info[:2] != (3, 13):
-        parser.exit(1, "[s07] Linux/WSL2 with Python 3.13 is required\n")
+        parser.exit(1, "[air-quality] Linux/WSL2 with Python 3.13 is required\n")
     for module in ("django", "celery", "psycopg", "redis", "gunicorn", "whitenoise"):
         if importlib.util.find_spec(module) is None:
-            parser.exit(1, f"[s07] missing dependency {module}; prepare with uv sync --locked\n")
+            parser.exit(
+                1, f"[air-quality] missing dependency {module}; prepare with uv sync --locked\n"
+            )
     backend = Path(__file__).resolve().parent / "backend"
     original_environment = os.environ.copy()
     sys.path.insert(0, str(backend))
@@ -34,12 +39,12 @@ def main():
 
         return launch(values, backend, args.component, args.dev)
     except StartupError as exc:
-        print(f"[s07] {exc}", file=sys.stderr)
+        print(f"[air-quality] {exc}", file=sys.stderr)
     except (OSError, ValueError) as exc:
-        print(f"[s07] startup_failed_{type(exc).__name__}", file=sys.stderr)
+        print(f"[air-quality] startup_failed_{type(exc).__name__}", file=sys.stderr)
     except Exception as exc:
         # Driver exceptions include the private endpoint or configuration.
-        print(f"[s07] startup_service_error_{type(exc).__name__}", file=sys.stderr)
+        print(f"[air-quality] startup_service_error_{type(exc).__name__}", file=sys.stderr)
     return 1
 
 

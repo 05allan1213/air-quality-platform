@@ -5,8 +5,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import pytest
-
-from scripts.s09_station_hour_compare import A07Cell, A07Snapshot, compare_station_hour
+from collection.station_hour_compare import A07Cell, A07Snapshot, compare_station_hour
 
 HOUR = datetime(2026, 12, 4, 17, tzinfo=UTC)
 LOCAL = ZoneInfo("Asia/Shanghai")

@@ -10,7 +10,8 @@ from contextlib import ExitStack
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PROBE = ["python", "scripts/cnemc_egress_fixture.py"]
+PROBE_PATH = ROOT / "scripts/cnemc_egress_fixture.py"
+PROBE = ["python", "/tmp/egress_probe.py"]
 
 
 def run(*args, env=None, timeout=240):
@@ -31,6 +32,9 @@ def verify(tmp, cleanup):
         POSTGRES_PASSWORD=secrets.token_hex(24),
         POSTGRES_ADMIN_PASSWORD=secrets.token_hex(24),
     )
+    custody = tmp / "custody"
+    custody.mkdir()
+    env.update(AQ_INSTANCE_ID=project, AQ_HOST_ROOT=str(tmp), REDIS_PASSWORD=secrets.token_hex(24))
     image = project + "-app:local"
     cmd = [
         "docker",
@@ -66,7 +70,7 @@ def verify(tmp, cleanup):
     outside_net = run("docker", "network", "create", "--internal", uplink)
     cleanup.callback(run, "docker", "network", "rm", outside_net)
     # Pinned base-image resolution can outlast the runtime probes' deadline.
-    run(*cmd, "build", "migrate", env=env, timeout=720)
+    run(*cmd, "build", "web", env=env, timeout=720)
     cleanup.callback(run, "docker", "image", "rm", image)
     run(
         "openssl",
@@ -102,6 +106,8 @@ def verify(tmp, cleanup):
         f"{os.getuid()}:{os.getgid()}",
         "-v",
         f"{tmp}:/fixture:ro",
+        "-v",
+        f"{PROBE_PATH}:/tmp/egress_probe.py:ro",
         image,
         *PROBE,
         "serve",
@@ -116,7 +122,8 @@ def verify(tmp, cleanup):
 
     overlay = tmp / "fixture.yaml"
     overlay.write_text(
-        f"services:\n  cnemc-gateway:\n    dns: [{outside}]\n"
+        f"services:\n  worker: &probe_mount\n    volumes: [{PROBE_PATH}:/tmp/egress_probe.py:ro]\n"
+        f"  worker-cnemc: *probe_mount\n  cnemc-gateway:\n    dns: [{outside}]\n"
         f"networks:\n  cnemc-uplink: !override {{external: true, name: {uplink}}}\n"
     )
     rendered = json.loads(compose("config", "--format", "json"))
@@ -132,7 +139,30 @@ def verify(tmp, cleanup):
 
     cleanup.callback(base, "down", "-v", "--timeout", "5")
     cleanup.callback(compose, "down", "-v", "--timeout", "5")
-    base("up", "--wait", "--wait-timeout", "90", "-d", "web", "redis")
+    base("up", "--wait", "--wait-timeout", "90", "-d", "db", "redis")
+    # The disposable custody directory is root-owned. Remove just this test's
+    # lock using the owning container before Compose removes its volumes.
+    cleanup.callback(
+        run,
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--user",
+        "0",
+        "-v",
+        f"{custody}:/guard",
+        "--entrypoint",
+        "sh",
+        image,
+        "-ec",
+        'rm /guard/beat.lock && chown "$1" /guard',
+        "sh",
+        str(os.getuid()),
+    )
+    base("run", "--rm", "--no-deps", "setup")
+    base("up", "--wait", "-d", "web")
     offline_db = base("ps", "-q", "db")
     offline_redis = base("ps", "-q", "redis")
     offline_backend = attachments(offline_db)[project + "_backend"]["NetworkID"]
@@ -190,6 +220,8 @@ def verify(tmp, cleanup):
         uplink,
         "-v",
         f"{tmp}/cert.pem:/tmp/egress-cert.pem:ro",
+        "-v",
+        f"{PROBE_PATH}:/tmp/egress_probe.py:ro",
         image,
         *PROBE,
         "uplink",

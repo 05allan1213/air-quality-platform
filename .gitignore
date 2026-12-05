@@ -116,4 +116,6 @@ desktop.ini
 # ============================================================
 .tasks/
 .serena/
-  
+
+# Private instance credentials, custody and generated static root
+.runtime/

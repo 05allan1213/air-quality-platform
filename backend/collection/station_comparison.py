@@ -209,8 +209,8 @@ def _record_failure(run_id, owner, code, *, responded=False, retry_after=None):
 
 
 def compare_once(batch_id, actor_id):
-    from scripts.s09_station_hour_compare import compare_station_hour
-    from scripts.s09_station_hour_snapshot import load_a07_snapshot
+    from collection.station_hour_compare import compare_station_hour
+    from collection.station_hour_snapshot import load_a07_snapshot
 
     from .services import mark_response
 

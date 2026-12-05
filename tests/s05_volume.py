@@ -42,7 +42,9 @@ def require_owned_database():
         or settings.CNEMC_MODE != "off"
         or connection.settings_dict["HOST"] != str(Path(evidence) / "pg")
     ):
-        raise RuntimeError("Use scripts/verify_s05.py for volume verification")
+        raise RuntimeError(
+            "Run scripts/verify_s06.py pytest tests/test_s05_cost.py on an isolated volume fixture"
+        )
     with connection.cursor() as cursor:
         cursor.execute("""
             SELECT current_database(), current_user, inet_server_addr() IS NULL,

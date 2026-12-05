@@ -1,5 +1,6 @@
 """Foreground supervision for the local, single-instance backend."""
 
+import ctypes
 import fcntl
 import json
 import os
@@ -12,6 +13,17 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from .host_config import StartupError, require
+
+# Linux/WSL2 resets the parent-death signal across fork. Arm it in each direct
+# child before exec, so even SIGKILL of the supervisor initiates a warm shutdown.
+_prctl = ctypes.CDLL(None, use_errno=True).prctl
+
+
+def stop_with_parent(parent):
+    if _prctl(1, signal.SIGTERM, 0, 0, 0) != 0:
+        os._exit(1)
+    if os.getppid() != parent:
+        os._exit(1)
 
 
 def process_start(pid):
@@ -123,11 +135,13 @@ class Children:
             raise InterruptedError
         role = role or name
         fd = self.guards[role]
+        parent = os.getpid()
         child = subprocess.Popen(
             [sys.executable, *args],
             cwd=self.backend,
             env=self.environment | (extra_env or {}),
             start_new_session=True,
+            preexec_fn=lambda: stop_with_parent(parent),
             pass_fds=(fd, *pass_fds),
             stdout=subprocess.DEVNULL if quiet else None,
             stderr=subprocess.DEVNULL if quiet else None,
@@ -137,7 +151,7 @@ class Children:
         if started is None:
             raise StartupError(f"{name}_exited_{child.wait()}")
         self.save_identity(role, [[child.pid, started]])
-        print(f"[s07] started {name} pid={child.pid}", flush=True)
+        print(f"[air-quality] started {name} pid={child.pid}", flush=True)
         return child
 
     def status(self, name):
@@ -163,7 +177,7 @@ class Children:
             self.assert_running()
             if condition():
                 self.assert_running()
-                print(f"[s07] ready {name}", flush=True)
+                print(f"[air-quality] ready {name}", flush=True)
                 return
             sleep(0.2)
         if self.stopping:
@@ -209,5 +223,5 @@ class Children:
             child.wait(timeout=5)
             if not group_alive(child.pid):
                 self.save_identity(role, [])
-            print(f"[s07] stopped {name} exit={child.returncode}", flush=True)
+            print(f"[air-quality] stopped {name} exit={child.returncode}", flush=True)
         return not forced

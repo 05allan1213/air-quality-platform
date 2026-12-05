@@ -16,7 +16,7 @@ The platform collects CNEMC observations, normalizes them, saves them in Postgre
 
 ## Positioning
 
-The sole current baseline is [V4.0](docs/backend-remediation/08.10/02_SYSTEM_DESIGN_V4.md). The national page uses genuine L snapshots. City and station pages follow their own products and observation times. Users can trace displayed values to their acquisition and independently reproduce statistics from the database.
+The sole current baseline is [V4.0](docs/SYSTEM_DESIGN.md). The national page uses genuine L snapshots. City and station pages follow their own products and observation times. Users can trace displayed values to their acquisition and independently reproduce statistics from the database.
 
 ## Operating Context
 
@@ -24,11 +24,11 @@ The ten modules serve observation, research and collection/governance. The app u
 
 ## Capabilities and Constraints
 
-Separate L, C, S, T, D, H and F. Use reliable identities, compatible windows and stated coverage. Preserve real peaks, missingness and revision history. Show usable observations where other products, locations or expected counts are missing. UseGrant and production acceptance gates are retired in the V4.0 design. Implementation and real data coverage are tracked in the [08.10 ledger](docs/backend-remediation/08.10/MASTER_TRACKER.md).
+Separate L, C, S, T, D, H and F. Use reliable identities, compatible windows and stated coverage. Preserve real peaks, missingness and revision history. Show usable observations where other products, locations or expected counts are missing. UseGrant and production acceptance gates are retired in the V4.0 design. Implementation and real data coverage are tracked in the 08.10 ledger.
 
 ## Frontend
 
-The approved frontend is the separate `air-quality-frontend` repository at `93b4116`. Use its `DESIGN.md`. Stage 08.10 binds real data to the existing pages and verifies targeted consumption. Stage 09 covers complete ten-module browser workflows and visual regression.
+The matching frontend is `air-quality-frontend` at `v1.0.0`. Its DESIGN.md governs the approved Clear Sky Glass presentation. See the [deployment and demonstration guide](README.md).
 
 ## Accessibility & Inclusion
 
