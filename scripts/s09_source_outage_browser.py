@@ -80,8 +80,12 @@ try {
       const recent = page.getByRole('region', {name:'最近观测记录'});
       const record = recent.getByRole('row').filter({has:page.getByRole('rowheader', {name:'CO', exact:true})});
       const evidence = page.getByRole('region', {name:'质量与证据'});
-      const label = task.status === 'upstream_unavailable' ? '上游不可用' : task.status === 'no_new' ? '暂无新观测' : '已响应';
-      await evidence.getByText(label, {exact:true}).waitFor();
+      const label = task.status === 'upstream_unavailable' ? '上游不可用' : task.status === 'no_new' ? '暂无新观测' : task.status === 'unknown' ? '未知' : '已响应';
+      if (task.status === 'unknown') {
+        await evidence.locator('dl div').filter({ has: page.getByText('来源状态', {exact:true}) }).getByText(label, {exact:true}).waitFor();
+      } else {
+        await evidence.getByText(label, {exact:true}).waitFor();
+      }
       const date = await metric.locator('time').getAttribute('datetime');
       assert.equal(Date.parse(date), Date.parse(task.apiTime));
       const age = await metric.locator('time').getAttribute('title');
@@ -199,7 +203,213 @@ def browser_call(child, **command):
     return result
 
 
-def verify(runtime, result, material):
+def seed_previous_hour(job, epoch, at):
+    """Use a disposable F ledger fixture, not a purported historical wire response."""
+    from collection.models import WorkWindow
+    from s05_support import candidate
+    from v4_collection_f import collect
+
+    previous = at - timedelta(hours=1)
+    window = WorkWindow.objects.create(
+        product=job.product,
+        scope_key="national",
+        profile=job.profile,
+        target_start=previous,
+        target_end=at,
+    )
+    return collect(
+        job,
+        window,
+        [(epoch, candidate(job.product, "F-01", at=previous, value="0"))],
+        previous + timedelta(minutes=5),
+    )
+
+
+def verify_scheduled_retry(runtime, result, job, epoch, user, browser, at, seeded):
+    from collection.models import Run
+    from django_celery_beat.models import PeriodicTask
+    from observations.models import Batch, Receipt, StationRevision
+    from observations.normalization import INDICATORS
+
+    station_api = f"/api/v1/stations/{epoch.station_id}/?" + urlencode(
+        {"product": job.product_id, "site_epoch": epoch.pk}
+    )
+    web_path = station_api.replace("/api/v1/", "/app/").replace(
+        f"{epoch.station_id}/?", f"{epoch.station_id}?"
+    )
+    phases = result["phases"] = {}
+    result["source_reference_version"] = job.product.source_reference.version
+
+    def read_at(expected, revision, *, seeded=False):
+        status, data = user.call(station_api)
+        require(status == 200 and data["state"] == "ok", "retry_station_read")
+        co = next(row for row in data["results"] if row["indicator"] == "CO")
+        require(
+            datetime.fromisoformat(co["observed_at"]) == expected
+            and co["revision"] == revision.pk
+            and float(co["value"]) == 0
+            and co["quality"] == "valid"
+            and co["freshness"] == "unknown"
+            and co["source_event"] == "responded"
+            and co["source_status"] in ({"responded", "unknown"} if seeded else {"responded"})
+            and co["attribution"] == job.product.source_reference.credit,
+            "retry_station_projection",
+        )
+        return {
+            "http": status,
+            **{
+                name: co[name]
+                for name in ("revision", "observed_at", "quality", "freshness", "source_status")
+            },
+        }
+
+    def page(name, reading):
+        return browser_call(
+            browser,
+            path=web_path,
+            api=station_api.split("?")[0],
+            revision=reading["revision"],
+            apiTime=reading["observed_at"],
+            status=reading["source_status"],
+            screenshot=str(runtime.root / "V01" / f"station-retry-{name}.png"),
+        )
+
+    revisions = StationRevision.objects.filter(key__product=job.product, is_current=True)
+    first_receipts = Receipt.objects.filter(batch__product=job.product, outcome="first")
+    old = revisions.get(key__indicator="CO")
+    old_at = at - timedelta(hours=1)
+    require(
+        Run.objects.filter(job=job).count() == 1
+        and seeded.batch_id
+        and seeded.window.target_start == old_at
+        and first_receipts.filter(batch_id=seeded.batch_id, station_revision=old).count() == 1,
+        "retry_previous_fixture",
+    )
+    initial = read_at(old_at, old, seeded=True)
+    phases["previous"] = {
+        "seed": "isolated ledger fixture, no HTTP origin request",
+        "batch": seeded.batch_id,
+        "reading": initial,
+        "page": page("previous", initial),
+    }
+    scanner = PeriodicTask.objects.get(name="s03.reconcile")
+    require(scanner.total_run_count == 0, "retry_scanner_already_dispatched")
+    runtime.beat()
+    failed = wait_for(
+        "scheduled Worker source 503",
+        lambda: (
+            Run.objects.filter(job=job, reason="scheduled", status="failed")
+            .select_related("window")
+            .first()
+        ),
+        seconds=24,
+    )
+    retry_due = failed.next_retry_at
+    require(
+        failed.scheduled_for == at
+        and failed.window.target_start == at
+        and failed.window.target_end == at + timedelta(hours=1)
+        and failed.attempt == 1
+        and failed.predecessor_id is None
+        and failed.request_id is None
+        and failed.request_state == "responded"
+        and failed.error_code == "upstream_transient"
+        and failed.batch_id is None
+        and failed.manifest_count is None
+        and not failed.items.exists()
+        and not first_receipts.filter(collection_item__run_id=failed.pk).exists()
+        and not revisions.filter(key__observed_at_utc=at).exists()
+        and retry_due is not None
+        and retry_due > failed.finished_at,
+        "retry_failure_and_original_backoff",
+    )
+    phases["source_503"] = {
+        "attempt": failed.attempt,
+        "reason": failed.reason,
+        "state": failed.status,
+        "request": failed.request_state,
+        "error_code": failed.error_code,
+        "run": str(failed.pk),
+        "batch": None,
+        "first_receipts": 0,
+        "items": 0,
+        "opened_at": failed.window.target_start.isoformat(),
+        "finished_at": failed.finished_at.isoformat(),
+        "retry_due": retry_due.isoformat(),
+    }
+    retried = wait_for(
+        "automatic scheduled successor Worker write",
+        lambda: Run.objects.filter(predecessor=failed, reason="retry", status="finished").first(),
+        seconds=26,
+    )
+    failed.refresh_from_db()
+    # The all-fields parser manifests absent cells too, but only the three
+    # supplied fields have accepted items and first receipts (including null NO2).
+    items = list(retried.items.order_by("indicator").values_list("indicator", "status", "accepted"))
+    provided = {"AQI", "CO", "NO2"}
+    expected_items = {
+        (name, "accepted", True) if name in provided else (name, "absent", False)
+        for name in INDICATORS["S"]
+    }
+    result["successor_item_states"] = items
+    run_checks = {
+        "attempt": retried.attempt == 2,
+        "no_manual_request": retried.request_id is None,
+        "same_job_and_window": retried.job_id == job.pk and retried.window_id == failed.window_id,
+        "responded": retried.request_state == "responded",
+        "not_before_scheduled_backoff": retried.created_at >= retry_due,
+        "reservation_then_fetch": retried.created_at <= retried.reserved_at <= retried.fetched_at,
+        "new_batch": retried.batch_id is not None and retried.batch_id != seeded.batch_id,
+        "broker_delivered": retried.dispatch == "sent" and retried.deliveries >= 1,
+        "manifest_and_items": retried.manifest_count == len(items) == len(expected_items)
+        and set(items) == expected_items,
+        "failed_run_preserved": failed.status == "failed" and failed.batch_id is None,
+        "retry_consumed": failed.next_retry_at is None,
+        "expected_run_count": Run.objects.filter(job=job).count() == 3,
+        "expected_batch_count": Batch.objects.filter(product=job.product).count() == 2,
+    }
+    result["successor_checks"] = run_checks
+    require(all(run_checks.values()), "retry_successor_lineage_and_dispatch")
+    scanner = wait_for(
+        "Beat to persist both collection scan publications",
+        lambda: PeriodicTask.objects.filter(pk=scanner.pk, total_run_count__gte=2).first(),
+        seconds=8,
+    )
+    new = revisions.get(key__observed_at_utc=at, key__indicator="CO")
+    require(
+        new.pk != old.pk
+        and revisions.filter(pk=old.pk).exists()
+        and first_receipts.filter(batch_id=retried.batch_id).count() == 3
+        and first_receipts.filter(
+            batch_id=retried.batch_id,
+            station_revision=new,
+            collection_item__run_id=retried.pk,
+            collection_item__observed_at=at,
+            collection_item__accepted=True,
+        ).count()
+        == 1,
+        "retry_first_receipt_new_hour",
+    )
+    current = read_at(at, new)
+    phases["scheduled_recovery"] = {
+        "attempt": retried.attempt,
+        "reason": retried.reason,
+        "state": retried.status,
+        "dispatch": retried.dispatch,
+        "deliveries": retried.deliveries,
+        "run": str(retried.pk),
+        "predecessor": str(retried.predecessor_id),
+        "batch": retried.batch_id,
+        "first_receipts": len(provided),
+        "beat_scanner_dispatch_count": scanner.total_run_count,
+        "created_at": retried.created_at.isoformat(),
+        "fetched_at": retried.fetched_at.isoformat(),
+        "reading": current,
+        "page": page("recovered", current),
+    }
+
+
+def verify(runtime, result, material, *, scheduled_retry=False):
     from collection.models import Job, Run
     from collection.registration import install
     from collection.services import change_job
@@ -255,7 +465,11 @@ def verify(runtime, result, material):
     product = Product.objects.get(pk=registration["products"][code])
     at = clock().replace(minute=0, second=0, microsecond=0)
     # Task-owned directory fixture, not evidence that these identities were observed earlier.
-    identity = {"source_reference": product.source_reference, "active_period": Range(at, None)}
+    first_identity = at - timedelta(hours=1) if scheduled_retry else at
+    identity = {
+        "source_reference": product.source_reference,
+        "active_period": Range(first_identity, None),
+    }
     c = City.objects.create(source=product.source, name=city, geography="990701")
     CityIdentifier.objects.create(
         source=product.source, city=c, code="990701", evidence="F/I only", **identity
@@ -264,7 +478,7 @@ def verify(runtime, result, material):
     StationIdentifier.objects.create(
         source=product.source, station=s, code="F-01", evidence="F/I only", **identity
     )
-    SiteEpoch.objects.create(
+    epoch = SiteEpoch.objects.create(
         station=s,
         city=c,
         name=station,
@@ -283,6 +497,7 @@ def verify(runtime, result, material):
                     "selection": {"mode": "all"},
                     "expected": {"F-01": ["AQI", "CO", "NO2"]},
                     "roster_basis": "F/I selected indicators",
+                    **({"first_due": at.isoformat()} if scheduled_retry else {}),
                 }
             ],
         },
@@ -303,7 +518,9 @@ def verify(runtime, result, material):
             "NO2": None,
         }
     ]
-    status_codes = [200, 503, 200]
+    seeded = seed_previous_hour(job, epoch, at) if scheduled_retry else None
+    expected_codes = [503, 200] if scheduled_retry else [200, 503, 200]
+    status_codes = expected_codes.copy()
     received = []
 
     class Origin(BaseHTTPRequestHandler):
@@ -341,7 +558,6 @@ def verify(runtime, result, material):
             serve(same_origin(get_wsgi_application()), QuietHTTP) as base,
             browser_process() as browser,
         ):
-            admin = Client(base).login(operator.username, password)
             user = Client(base).login(reader.username, password)
             result["browser"] = browser_call(
                 browser,
@@ -349,6 +565,11 @@ def verify(runtime, result, material):
                 base=base,
                 account={"username": reader.username, "password": password},
             )
+            if scheduled_retry:
+                verify_scheduled_retry(runtime, result, job, epoch, user, browser, at, seeded)
+                require(received == expected_codes and not status_codes, "retry_origin_sequence")
+                return
+            admin = Client(base).login(operator.username, password)
             phases = result["phases"] = {}
             initial = None
             for name, reason in (
@@ -470,7 +691,7 @@ def verify(runtime, result, material):
                     status=co["source_status"],
                     screenshot=str(runtime.root / "V01" / f"station-{name}.png"),
                 )
-        require(received == [200, 503, 200] and not status_codes, "origin_sequence")
+        require(received == expected_codes and not status_codes, "origin_sequence")
     finally:
         origin.shutdown()
         origin.server_close()
@@ -478,7 +699,7 @@ def verify(runtime, result, material):
         require(not thread.is_alive(), "origin_not_stopped")
 
 
-def sandbox():
+def sandbox(*, scheduled_retry=False):
     env = os.environ
     root = check_environment(env)
     result = {"status": "FAIL", "source": source_hash(), "network": check_network()}
@@ -492,7 +713,7 @@ def sandbox():
         material = configure_fixture()
         call_command("migrate", verbosity=0, interactive=False)
         with runtime.managed():
-            verify(runtime, result, material)
+            verify(runtime, result, material, scheduled_retry=scheduled_retry)
         result["status"] = "PASS"
         result["freshness_label"] = "UNKNOWN / NOT CLASSIFIED STALE"
     except Exception as exc:
@@ -520,7 +741,7 @@ def frontend_hash(build):
     return digest.hexdigest()
 
 
-def host(build):
+def host(build, *, scheduled_retry=False):
     require(
         (build / "index.html").is_file() and (build / "assets").is_dir(), "missing_real_spa_build"
     )
@@ -535,6 +756,8 @@ def host(build):
     root = make_root(run)
     env = environment(run, root, secrets.token_hex(32))
     receipt = {"run": run, "status": "FAIL", "origin": "F/I", "rejected": []}
+    if scheduled_retry:
+        receipt["mode"] = "scheduled_retry"
     receipt["frontend_index_sha256"] = hashlib.sha256(
         (build / "index.html").read_bytes()
     ).hexdigest()
@@ -555,10 +778,14 @@ def host(build):
                 (modules / pkg, LAB / "node_modules" / pkg)
                 for pkg in ("playwright", "playwright-core")
             ]
+            if scheduled_retry:
+                lock = root / "stage" / "beat.lock"
+                require(str(lock) == env["AQ_BEAT_LOCK_FILE"], "invalid_beat_lock_file")
+                bindings.append((lock, lock))
             argv[argv.index("--") : argv.index("--")] = [
                 str(x) for src, dst in bindings for x in ("--ro-bind", src, dst)
             ]
-            argv[-2:] = [str(SCRIPT), "--sandbox"]
+            argv[-2:] = [str(SCRIPT), "--sandbox-retry" if scheduled_retry else "--sandbox"]
             proc = subprocess.run(
                 argv, env=env, cwd=ROOT, capture_output=True, timeout=160, check=False
             )
@@ -587,16 +814,15 @@ def host(build):
             and verified.get("remaining_processes") == 0
         ):
             receipt["status"] = "PASS"
-        (root / "V01/source-outage.json").write_text(
-            json.dumps(receipt, ensure_ascii=False, indent=2) + "\n"
-        )
+        name = "scheduled-source-retry.json" if scheduled_retry else "source-outage.json"
+        (root / "V01" / name).write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
     print("S09 source outage", receipt["status"], run, flush=True)
     return int(receipt["status"] != "PASS")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--sandbox"]:
-        sys.exit(sandbox())
+    if sys.argv[1:] in (["--sandbox"], ["--sandbox-retry"]):
+        sys.exit(sandbox(scheduled_retry=sys.argv[1] == "--sandbox-retry"))
     if sys.argv[1:2] == ["--worker"]:
         import django
         from config.celery import app
@@ -609,4 +835,6 @@ if __name__ == "__main__":
         sys.exit(app.worker_main(sys.argv[2:]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("real_build", type=lambda value: Path(value).resolve(strict=True))
-    sys.exit(host(parser.parse_args().real_build))
+    parser.add_argument("--scheduled-retry", action="store_true")
+    args = parser.parse_args()
+    sys.exit(host(args.real_build, scheduled_retry=args.scheduled_retry))
