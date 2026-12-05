@@ -1,6 +1,7 @@
 """Register triggers, fence worker ownership and reserve at most one access per Run."""
 
 from datetime import timedelta
+from os import getenv
 from random import SystemRandom
 from uuid import UUID, uuid4
 
@@ -920,6 +921,10 @@ def execute(run_id):
                 endpoint, code, name, target, synthetic=synthetic
             )
             run = mark_response(run_id, owner, fetched)
+            if not synthetic and (directory := getenv("AQ_S09_SOURCE_WITNESS_DIR")):
+                from .source_witness import capture
+
+                capture(directory, run, body, code)
             parsed = cnemc_jobs.cnemc.parse(
                 endpoint,
                 body,
