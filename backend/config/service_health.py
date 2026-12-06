@@ -9,7 +9,6 @@ from uuid import uuid4
 
 from .host_boot import beat_ready, pg_time, pulse
 from .host_config import QUEUES, require
-from .host_processes import process_alive, process_start
 
 GENERATION = Path("/run/aq-health/generation.json")
 
@@ -30,6 +29,8 @@ def start_generation(db, role):
 def record_worker_heartbeat(queues):
     identity = os.environ.get("AQ_WORKER_GENERATION")
     if identity:
+        from .posix_processes import process_start
+
         pid = os.getpid()
         write_receipt(
             GENERATION.with_name("worker.json"),
@@ -48,6 +49,8 @@ def check_generation(db, component):
     if role == "beat":
         require(beat_ready(db, start, identity), "beat_lock_not_ready")
     else:
+        from .posix_processes import process_alive
+
         receipt = GENERATION.with_name("worker.json")
         require(receipt.is_file(), "worker_generation_not_ready")
         token, pid, started, seen, queues = json.loads(receipt.read_text())

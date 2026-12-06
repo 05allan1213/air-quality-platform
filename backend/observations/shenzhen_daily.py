@@ -230,6 +230,15 @@ def fetch_preview():
 
 
 def read_private_sample(path):
+    if os.name == "nt":
+        from runtime_files import StartupError, private_binary
+
+        try:
+            contents = private_binary(path, MAX_INPUT_BYTES)
+        except (OSError, StartupError):
+            raise InvalidSnapshot("private_local_input_required") from None
+        validation(contents, "invalid_input_size")
+        return contents
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(source.fileno())

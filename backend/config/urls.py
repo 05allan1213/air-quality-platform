@@ -1,3 +1,7 @@
+import hmac
+import os
+import re
+
 from accounts.management_api import accounts
 from accounts.operations import health
 from accounts.profile import capabilities, profile
@@ -24,7 +28,11 @@ def ready(request):
             cursor.fetchone()
     except DatabaseError:
         return JsonResponse({"web": "ok", "pg": "unavailable"}, status=503)
-    return JsonResponse({"web": "ok", "pg": "ok"})
+    response = JsonResponse({"web": "ok", "pg": "ok"})
+    nonce = request.headers.get("X-AQ-Probe", "")
+    if (proof := os.environ.get("AQ_WEB_PROOF")) and re.fullmatch(r"[a-f0-9]{32}", nonce):
+        response["X-AQ-Ready"] = hmac.digest(proof.encode(), nonce.encode(), "sha256").hex()
+    return response
 
 
 urlpatterns = [

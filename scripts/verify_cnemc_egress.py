@@ -32,13 +32,20 @@ def verify(tmp, cleanup):
         POSTGRES_PASSWORD=secrets.token_hex(24),
         POSTGRES_ADMIN_PASSWORD=secrets.token_hex(24),
     )
-    custody = tmp / "custody"
-    custody.mkdir()
-    env.update(AQ_INSTANCE_ID=project, AQ_HOST_ROOT=str(tmp), REDIS_PASSWORD=secrets.token_hex(24))
+    password = secrets.token_hex(24)
+    env.update(
+        AQ_INSTANCE_ID=project,
+        AQ_APP_BROKER_URL=f"redis://:{password}@redis:6379/0",
+        AQ_EMBEDDED_REDIS_PASSWORD=password,
+    )
     image = project + "-app:local"
     cmd = [
         "docker",
         "compose",
+        "--profile",
+        "embedded-pg",
+        "--profile",
+        "embedded-redis",
         "--env-file",
         "/dev/null",
         "-p",
@@ -159,27 +166,6 @@ def verify(tmp, cleanup):
     cleanup.callback(base, "down", "-v", "--timeout", "5")
     cleanup.callback(compose, "down", "-v", "--timeout", "5")
     base("up", "--wait", "--wait-timeout", "90", "-d", "db", "redis")
-    # The disposable custody directory is root-owned. Remove just this test's
-    # lock using the owning container before Compose removes its volumes.
-    cleanup.callback(
-        run,
-        "docker",
-        "run",
-        "--rm",
-        "--network",
-        "none",
-        "--user",
-        "0",
-        "-v",
-        f"{custody}:/guard",
-        "--entrypoint",
-        "sh",
-        image,
-        "-ec",
-        'rm /guard/beat.lock && chown "$1" /guard',
-        "sh",
-        str(os.getuid()),
-    )
     base("run", "--rm", "--no-deps", "setup")
     base("up", "--wait", "-d", "web")
     offline_db = base("ps", "-q", "db")

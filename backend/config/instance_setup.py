@@ -1,61 +1,44 @@
 """Explicit preparation and read-only admission for a registered instance."""
 
+import getpass
 import os
 import sys
-from pathlib import Path
 
 from django.core.management import call_command
-from redis import Redis
 
-from .beat_guard import COMPOSE_FILE, LOCK_MARKER, MODE_MARKER, LockFile
-from .host_config import BROKER_MARKER, StartupError, broker_ready, database, require
+from .host_config import StartupError, require
+from .instance_identity import (
+    admitted_pair,
+    broker_ready,
+    database,
+    initialize,
+    pg_target,
+    pin_orm_pair,
+    redis_target,
+    retire_legacy,
+)
 
 
-def registration(db, path):
-    row = db.execute(
-        "SELECT current_setting(%s, true), current_setting(%s, true)", (LOCK_MARKER, MODE_MARKER)
-    ).fetchone()
-    require(
-        row[1] in {"compose" if path == COMPOSE_FILE else "host", "shared"},
-        "beat_mode_unregistered",
+def prepare(values, *, socket_only, collect_static, claim_empty=False, recover_pending=False):
+    def migrate(pair):
+        pin_orm_pair(pair)
+        call_command("migrate", interactive=False)
+        call_command("init_public_catalog")
+        if collect_static:
+            call_command("collectstatic", interactive=False, verbosity=0)
+
+    initialize(values, socket_only, claim_empty, migrate, recover_pending=recover_pending)
+
+
+def upgrade(values):
+    print(
+        f"Offline v1.0.1 upgrade: PostgreSQL {pg_target(values)}; Redis {redis_target(values)}",
+        flush=True,
     )
-    return row[0]
-
-
-def register_broker(values):
-    url = values["CELERY_BROKER_URL"].replace("redis+socket://", "unix://", 1)
-    with Redis.from_url(url, socket_timeout=2, socket_connect_timeout=2) as redis:
-        require(redis.connection_pool.connection_kwargs.get("db", 0) == 0, "broker_db")
-        if url.startswith("unix://"):
-            require(redis.info("server")["tcp_port"] == 0, "broker_not_socket_only")
-        # INFO keyspace covers every logical DB; atomically claim only a pristine broker.
-        ok = redis.eval(
-            """
-            if redis.call('GET', KEYS[1]) == ARGV[1] then return 1 end
-            if redis.call('INFO', 'keyspace'):find('db%d+:') then return 0 end
-            redis.call('SET', KEYS[1], ARGV[1]); return 1
-        """,
-            1,
-            BROKER_MARKER,
-            values["AQ_INSTANCE_ID"],
-        )
-        require(ok == 1, "broker_identity")
-    broker_ready(values)
-
-
-def prepare(values, *, socket_only, collect_static):
-    path = Path(values["AQ_BEAT_LOCK_FILE"])
-    with database(values, socket_only) as db:
-        lock = LockFile.open(path)
-        try:
-            lock.verify(registration(db, path))
-            register_broker(values)
-            call_command("migrate", interactive=False)
-            call_command("init_public_catalog")
-            if collect_static:
-                call_command("collectstatic", interactive=False, verbosity=0)
-        finally:
-            lock.close()
+    user = input("One-time database administrator login: ").strip()
+    require(user, "administrator_login_required")
+    retire_legacy(values, user, getpass.getpass("One-time administrator password: "))
+    print("Old Beat admission retired. Run explicit init with the original endpoints.")
 
 
 def container_main():
@@ -68,9 +51,22 @@ def container_main():
     django.setup()
     role, *command = sys.argv[1:]
     if role == "init":
-        prepare(os.environ, socket_only=False, collect_static=False)
+        require(
+            command in ([], ["--claim-empty"], ["--claim-empty", "--recover-pending"]),
+            "invalid_init_option",
+        )
+        prepare(
+            os.environ,
+            socket_only=False,
+            collect_static=False,
+            claim_empty=bool(command),
+            recover_pending="--recover-pending" in command,
+        )
+    elif role == "upgrade-v101":
+        upgrade(os.environ)
     elif role == "admin":
-        with database(os.environ, False):
+        with database(os.environ, False) as db:
+            pin_orm_pair(admitted_pair(db, os.environ, False))
             migration_check()
             call_command("createsuperuser", *command)
     elif role == "health":
@@ -80,8 +76,8 @@ def container_main():
     else:
         require(role in {"web", "worker", "beat"} and command, "unknown_service_role")
         with database(os.environ, False) as db:
-            if role != "web":
-                broker_ready(os.environ)
+            pin_orm_pair(admitted_pair(db, os.environ, False))
+            broker_ready(os.environ, db=db, allow_unavailable=role == "web")
             migration_check()
             if role in {"worker", "beat"}:
                 start_generation(db, role)

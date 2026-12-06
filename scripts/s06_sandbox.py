@@ -89,11 +89,6 @@ def sandbox_command(env, snapshot, action, *args, old=None):
             str(BASELINE_MOUNT),
         ]
     command += ["--bind", str(root), str(root)]
-    lock = root / "stage" / "beat.lock"
-    if action in {"services", "collection"}:
-        require(env.get("AQ_BEAT_LOCK_FILE") == str(lock), "invalid_beat_lock_file")
-        require(lock.resolve(strict=True) == lock and lock.is_file(), "invalid_beat_lock_file")
-        command += ["--ro-bind", str(lock), str(lock)]
     command += ["--tmpfs", str(snapshot)]
     if old is not None:
         command += ["--tmpfs", str(old.parent)]

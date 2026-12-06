@@ -1,9 +1,11 @@
 """Pin private storage to a directory descriptor and a persisted generation."""
 
 import errno
-import fcntl
 import os
 import stat
+
+if os.name == "posix":
+    import fcntl
 from contextlib import contextmanager
 from uuid import UUID, uuid4
 

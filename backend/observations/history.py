@@ -1,9 +1,6 @@
 """The Worker owns all staged bytes. Queue messages contain only attempt UUIDs."""
 
-import fcntl
 import io
-import os
-import stat
 from dataclasses import replace
 from datetime import timedelta
 from uuid import UUID
@@ -14,12 +11,11 @@ from django.db.models import Q
 from kombu.exceptions import OperationalError
 from samples.normalization import Rejected
 
-from .controlled_storage import bound_directory, register_volume
 from .import_uci import MAX_ARCHIVE_BYTES, PRODUCT, PROFILE, SOURCE, read_archive, validate_archive
 from .models import ImportAttempt, Product, StagedInput
 from .policy import Denied, actor, clock, locked_product
 from .revisions import Candidate, ingest_batch
-from .stage_storage import clear_stage, private_dir
+from .stage_storage import clear_stage, generation, put, staged_stream
 from .uci_source import is_uci_product, is_uci_stage, uci_references
 
 
@@ -54,7 +50,7 @@ def stage_uci(actor_id, stream):
     with transaction.atomic():
         product = source_product()
         check_import(product, actor_id)
-        volume = register_volume(private_dir())
+        volume = generation()
         created = clock()
         stage = StagedInput.objects.create(
             product=product,
@@ -74,15 +70,7 @@ def stage_uci(actor_id, stream):
             data = stream.read(MAX_ARCHIVE_BYTES + 1)
             validate_archive(io.BytesIO(data))
             check_import(product, actor_id, stage=stage)
-            with bound_directory(private_dir(), stage.volume_generation) as directory_fd:
-                fd = os.open(
-                    str(stage.pk),
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    0o600,
-                    dir_fd=directory_fd,
-                )
-                with os.fdopen(fd, "wb") as out:
-                    out.write(data)
+            put(stage, data)
             check_import(product, actor_id, stage=stage)
             stage.state = "ready"
             stage.save(update_fields=["state"])
@@ -206,26 +194,7 @@ def redeliver(actor_id, attempt_id):
 def inspect_input(stage):
     if stage.state != "claimed" or stage.expires_at <= clock():
         raise Denied("invalid_stage")
-    with (
-        bound_directory(private_dir(), stage.volume_generation) as directory_fd,
-        os.fdopen(
-            os.open(
-                str(stage.pk),
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                dir_fd=directory_fd,
-            ),
-            "rb",
-        ) as stream,
-    ):
-        fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-        st = os.fstat(stream.fileno())
-        if (
-            not stat.S_ISREG(st.st_mode)
-            or st.st_nlink != 1
-            or st.st_uid != os.geteuid()
-            or st.st_mode & 0o077
-        ):
-            raise Denied("invalid_stage")
+    with staged_stream(stage) as stream:
         return read_archive(stream, fetched_at=clock())
 
 

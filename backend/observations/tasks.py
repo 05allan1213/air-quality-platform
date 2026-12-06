@@ -7,7 +7,12 @@ from .research_disposition import cleanup_expired
 logger = get_task_logger(__name__)
 
 
-@shared_task(name="observations.import_history", ignore_result=True)
+@shared_task(
+    name="observations.import_history",
+    acks_late=True,
+    reject_on_worker_lost=True,
+    ignore_result=True,
+)
 def process_history(attempt_id):
     try:
         state = consume(attempt_id)

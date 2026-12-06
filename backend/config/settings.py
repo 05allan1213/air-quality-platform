@@ -3,6 +3,8 @@ from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
 
+from .host_config import csrf_origins, pg_options
+
 
 def required(name):
     if value := os.environ.get(name):
@@ -13,6 +15,7 @@ def required(name):
 SECRET_KEY = required("DJANGO_SECRET_KEY")
 DEBUG = False
 ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
+CSRF_TRUSTED_ORIGINS = csrf_origins(os.environ)
 ROOT_URLCONF = "config.urls"
 WSGI_APPLICATION = "config.wsgi.application"
 INSTALLED_APPS = [
@@ -60,13 +63,13 @@ WHITENOISE_AUTOREFRESH = False
 WHITENOISE_USE_FINDERS = False
 DATABASES = {
     "default": {
-        "ENGINE": "django.db.backends.postgresql",
+        "ENGINE": "config.registered_pg",
         "NAME": required("POSTGRES_DB"),
         "USER": required("POSTGRES_USER"),
         "PASSWORD": required("POSTGRES_PASSWORD"),
         "HOST": os.environ.get("POSTGRES_HOST", "db"),
         "PORT": os.environ.get("POSTGRES_PORT", "5432"),
-        "OPTIONS": {"connect_timeout": 2},
+        "OPTIONS": pg_options(os.environ),
     }
 }
 USE_TZ = True
@@ -99,6 +102,7 @@ CELERY_TASK_DEFAULT_QUEUE = "s01.fixture"
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_TASK_ALWAYS_EAGER = False
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 CELERY_TASK_IGNORE_RESULT = True
 CELERY_RESULT_BACKEND = None
 CELERY_BEAT_SCHEDULER = "config.scheduler:ObservedScheduler"
@@ -107,10 +111,10 @@ OPERATIONS_SAMPLE_SECONDS = 10
 OPERATIONS_TTL_SECONDS = 30
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 CELERY_TASK_PUBLISH_RETRY = False
-CELERY_BROKER_CONNECTION_TIMEOUT = 1
+CELERY_BROKER_CONNECTION_TIMEOUT = int(os.environ.get("REDIS_CONNECT_TIMEOUT", 1))
 CELERY_BROKER_POOL_ACQUIRE_TIMEOUT = 1
 CELERY_BROKER_TRANSPORT_OPTIONS = {
-    "socket_connect_timeout": 1,
+    "socket_connect_timeout": CELERY_BROKER_CONNECTION_TIMEOUT,
     "socket_timeout": 1,
     "max_retries": 0,
     "retry_on_timeout": False,

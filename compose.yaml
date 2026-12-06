@@ -1,4 +1,4 @@
-# Generate a private instance with `python scripts/configure.py` first.
+# Generate a private instance with `python scripts/configure.py --compose` first.
 x-app: &app
   labels: &mode-label {airquality.mode: "${AQ_DEPLOY_MODE:-standard}"}
   image: ${COMPOSE_PROJECT_NAME:?private project required}-app:local
@@ -6,20 +6,26 @@ x-app: &app
   pull_policy: never
   environment: &env
     DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?required}
-    POSTGRES_HOST: db
-    POSTGRES_PORT: '5432'
+    POSTGRES_HOST: ${AQ_APP_PG_HOST:-db}
+    POSTGRES_PORT: '${AQ_APP_PG_PORT:-5432}'
+    POSTGRES_CONNECT_TIMEOUT: '${POSTGRES_CONNECT_TIMEOUT:-3}'
+    POSTGRES_SSLMODE: ${AQ_APP_PG_SSLMODE:-prefer}
+    POSTGRES_SSLROOTCERT: ${AQ_APP_PG_CA:-}
     POSTGRES_DB: ${POSTGRES_DB:?required}
     POSTGRES_USER: ${POSTGRES_USER:?required}
     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
     DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-127.0.0.1,localhost}
     COOKIE_SECURE: ${COOKIE_SECURE:-0}
-    CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?required}@redis:6379/0
+    CELERY_BROKER_URL: ${AQ_APP_BROKER_URL:?run python deploy}
+    REDIS_CONNECT_TIMEOUT: '${REDIS_CONNECT_TIMEOUT:-3}'
+    WEB_THREADS: '${WEB_THREADS:-8}'
+    DJANGO_CSRF_TRUSTED_ORIGINS: ${DJANGO_CSRF_TRUSTED_ORIGINS:-}
     AQ_INSTANCE_ID: ${AQ_INSTANCE_ID:?required}
     CNEMC_MODE: 'off'
   networks: [backend]
   depends_on: &infra
-    db: {condition: service_healthy}
-    redis: {condition: service_healthy}
+    db: {condition: service_healthy, required: false}
+    redis: {condition: service_healthy, required: false}
   init: true
   stop_grace_period: 30s
 
@@ -27,15 +33,9 @@ x-source-env: &source-env
   <<: *env
   CNEMC_MODE: ${AQ_ONLINE_MODE:-off}
 
-x-lock: &lock
-  type: bind
-  source: ${AQ_HOST_ROOT:?required}/custody/beat.lock
-  target: /run/aq-beat.lock
-  read_only: true
-  bind: {create_host_path: false}
-
 x-worker: &worker
   <<: *app
+  dns: [127.0.0.1]  # embedded service discovery, no upstream resolver
   command: [python, -m, config.instance_setup, worker, sh, -ec, 'python backend/manage.py s03_reconcile_due && exec celery -A config worker -n worker@local -l WARNING -Q s01.fixture,s02.history,s03.collection --concurrency=1']
   healthcheck:
     test: [CMD, python, -m, config.instance_setup, health, worker]
@@ -48,42 +48,35 @@ x-worker: &worker
 
 services:
   db:
+    profiles: [embedded-pg]
     labels: *mode-label
     image: postgres:16-alpine@sha256:1d5b02d3a9941fbd52437db4107f8c52d6297dac553ca1e5c299ebb3756b4857
-    entrypoint: [sh, /install/postgres-start.sh]
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?required}
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?required}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-}
       APP_DB_USER: ${POSTGRES_USER:?required}
       APP_DB_PASSWORD: ${POSTGRES_PASSWORD:?required}
       AQ_INSTANCE_ID: ${AQ_INSTANCE_ID:?required}
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./docker/postgres-start.sh:/install/postgres-start.sh:ro
       - ./docker/10-app-role.sql:/docker-entrypoint-initdb.d/10-app-role.sql:ro
-      - ./docker/renew-lock.sh:/install/renew-lock.sh:ro
-      - ./docker/20-instance.sh:/docker-entrypoint-initdb.d/20-instance.sh:ro
-      - type: bind
-        source: ${AQ_HOST_ROOT:?required}/custody
-        target: /run/aq-custody
-        bind: {create_host_path: false}
     networks: [backend]
     healthcheck:
       test:
         - CMD-SHELL
         - >-
           PGPASSWORD="$${APP_DB_PASSWORD}" psql -X -h 127.0.0.1 -U "$${APP_DB_USER}" -d "$${POSTGRES_DB}"
-          -Atqc "SELECT current_setting('airquality.s07_instance',true)
-          WHERE current_setting('airquality.beat_mode',true) IN ('host','compose','shared')
-          AND length(current_setting('airquality.beat_lock',true)) > 36" | grep -Fxq "$${AQ_INSTANCE_ID}"
+          -Atqc "SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba
+          WHERE d.datname=current_database() AND r.rolname=current_user AND NOT r.rolsuper" | grep -Fxq 1
       interval: 3s
       timeout: 2s
       retries: 30
   redis:
+    profiles: [embedded-redis]
     labels: *mode-label
     image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
-    environment: {REDISCLI_AUTH: '${REDIS_PASSWORD:?required}'}
+    environment: {REDISCLI_AUTH: '${AQ_EMBEDDED_REDIS_PASSWORD:-}'}
     command: [sh, -ec, 'exec /usr/local/bin/docker-entrypoint.sh redis-server --appendonly yes --requirepass "$${REDISCLI_AUTH}"']
     volumes: [redisdata:/data]
     networks: [backend]
@@ -95,11 +88,7 @@ services:
   setup:
     <<: *app
     profiles: [setup]
-    environment:
-      <<: *env
-      AQ_BEAT_LOCK_FILE: /run/aq-beat.lock
-    volumes: [*lock]
-    command: [python, -m, config.instance_setup, init]
+    command: [python, -m, config.instance_setup, init, --claim-empty]
   web:
     <<: *app
     profiles: [standard, online]
@@ -118,10 +107,7 @@ services:
     <<: *app
     profiles: [standard, online]
     tmpfs: ["/run/aq-health:rw,noexec,nosuid,nodev,size=64k,mode=0700,uid=10001,gid=10001"]
-    environment:
-      <<: *source-env
-      AQ_BEAT_LOCK_FILE: /run/aq-beat.lock
-    volumes: [*lock]
+    environment: *source-env
     command: [python, -m, config.instance_setup, beat, celery, -A, config, beat, -l, WARNING]
     healthcheck:
       test: [CMD, python, -m, config.instance_setup, health, beat]

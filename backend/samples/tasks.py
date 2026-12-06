@@ -10,7 +10,13 @@ class ProcessingFailure(Exception):
     """Public task error, safe for the Celery log."""
 
 
-@shared_task(name="samples.process_fixture", ignore_result=True, throws=(ProcessingFailure,))
+@shared_task(
+    name="samples.process_fixture",
+    acks_late=True,
+    reject_on_worker_lost=True,
+    ignore_result=True,
+    throws=(ProcessingFailure,),
+)
 def process_fixture(run_id):
     try:
         outcome = consume(run_id)

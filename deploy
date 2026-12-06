@@ -5,9 +5,14 @@ import argparse
 import json
 import os
 import re
-import stat
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
+from compose_config import compose_settings  # noqa: E402
+from runtime_files import StartupError  # noqa: E402
 
 
 def run_service(arguments):
@@ -68,39 +73,44 @@ def main():
     root = args.directory.absolute()
     file = root / "compose.env"
     if not file.exists():
-        parser.exit(1, "Create the instance with python scripts/configure.py first.\n")
-    for path, permissions in ((root, 0o700), (file, 0o600)):
-        info = path.lstat()
-        if (
-            path.resolve() != path
-            or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != permissions
-        ):
-            parser.exit(1, "Unsafe private configuration.\n")
-    values = dict(
-        line.split("=", 1)
-        for line in file.read_text().splitlines()
-        if line and not line.startswith("#")
-    )
-    project = values.get("AQ_INSTANCE_ID", "")
-    if (
-        not re.fullmatch(r"aq-[a-f0-9]{12}", project)
-        or values.get("COMPOSE_PROJECT_NAME") != project
-        or values.get("AQ_HOST_ROOT") != str(root)
-    ):
-        parser.exit(1, "Configuration directory or project identity mismatch.\n")
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TERM") if k in os.environ}
+        parser.exit(1, "Create the optional settings with python scripts/configure.py --compose first.\n")
+    settings, overlay = compose_settings(root, native=args.native, online=args.online)
+    project, mode = settings["AQ_INSTANCE_ID"], settings["AQ_DEPLOY_MODE"]
+    env = {
+        k: os.environ[k]
+        for k in (
+            "PATH",
+            "HOME",
+            "LANG",
+            "TERM",
+            "SystemRoot",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "ProgramData",
+        )
+        if k in os.environ
+    } | settings
     docker = ["docker", "--context", "default"]
-    # Profiles select services. The native overlay changes only the two infrastructure ports/networks.
-    mode = "native" if args.native else "online" if args.online else "standard"
-    env.update(
-        COMPOSE_PROFILES=mode,
-        AQ_DEPLOY_MODE=mode,
-        AQ_ONLINE_MODE=values.get("CNEMC_MODE", "off") if args.online else "off",
-    )
+    if args.command == "config" and args.args not in (
+        [],
+        ["--quiet"],
+        ["--services"],
+        ["--profiles"],
+        ["--images"],
+    ):
+        parser.error(
+            "config permits --services, --profiles, --images or --quiet; never prints credentials"
+        )
     if args.command in {"up", "run", "restart", "admin"}:
         # Compose can implicitly activate a profile when an inactive service is named explicitly.
         excluded = {"worker"} if args.online else {"worker-cnemc", "cnemc-gateway"}
+        if "embedded-pg" not in settings["COMPOSE_PROFILES"].split(","):
+            excluded.add("db")
+        if "embedded-redis" not in settings["COMPOSE_PROFILES"].split(","):
+            excluded.add("redis")
         if args.native:
             excluded.update({"web", "worker", "beat", "frontend", "setup"})
         targets = args.args if args.command in {"up", "restart"} else []
@@ -150,7 +160,7 @@ def main():
         *docker,
         "compose",
         "--env-file",
-        str(file),
+        os.devnull,
         "-p",
         project,
         "-f",
@@ -164,8 +174,19 @@ def main():
         if args.command == "admin"
         else [args.command]
     )
-    os.execvpe(cmd[0], [*cmd, *action, *args.args], env)
+    cli_args = args.args or (["--services"] if args.command == "config" else [])
+    # A private transient Compose override contains only topology/public CAs, never credentials.
+    # Use subprocess on Windows too: os.execvpe does not give a waiting terminal there.
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        if overlay:
+            path = Path(tmp) / "external.json"
+            path.write_text(json.dumps(overlay), encoding="utf-8")
+            cmd += ["-f", str(path)]
+        return subprocess.call([*cmd, *action, *cli_args], env=env)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except StartupError as error:
+        sys.exit(f"[air-quality] {error}")

@@ -2,11 +2,12 @@
 
 import os
 import stat
+from contextlib import contextmanager
 from pathlib import Path
 
 from django.conf import settings
 
-from .controlled_storage import bound_directory, directory, unlink_from
+from .controlled_storage import bound_directory, directory, register_volume, unlink_from
 from .import_uci import MAX_ARCHIVE_BYTES
 
 
@@ -46,8 +47,67 @@ def private_dir():
     return path
 
 
+def generation():
+    if os.name == "nt":
+        from .windows_stage import request
+
+        return request(b"G")
+    return register_volume(private_dir())
+
+
+def put(stage, data):
+    if os.name == "nt":
+        from .windows_stage import request
+
+        request(b"P", stage, data)
+        return
+    with bound_directory(private_dir(), stage.volume_generation) as directory_fd:
+        fd = os.open(
+            str(stage.pk),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory_fd,
+        )
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+
+
+@contextmanager
+def staged_stream(stage):
+    if os.name == "nt":
+        from .windows_stage import read
+
+        with read(stage) as stream:
+            yield stream
+        return
+    import fcntl
+
+    from .policy import Denied
+
+    with bound_directory(private_dir(), stage.volume_generation) as directory_fd:
+        fd = os.open(
+            str(stage.pk), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd
+        )
+        with os.fdopen(fd, "rb") as stream:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_nlink != 1
+                or st.st_uid != os.geteuid()
+                or st.st_mode & 0o077
+            ):
+                raise Denied("invalid_stage")
+            yield stream
+
+
 def clear_stage(stage):
-    with bound_directory(private_dir(), stage.volume_generation) as fd:
-        unlink_from(fd, str(stage.pk))
+    if os.name == "nt":
+        from .windows_stage import request
+
+        request(b"C", stage)
+    else:
+        with bound_directory(private_dir(), stage.volume_generation) as fd:
+            unlink_from(fd, str(stage.pk))
     stage.state = "cleared"
     stage.save(update_fields=["state"])

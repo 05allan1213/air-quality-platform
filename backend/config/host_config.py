@@ -1,161 +1,243 @@
-"""Validation for the explicit offline host instance. No dotenv or shell evaluation."""
+"""Validate the offline native instance before connecting. No shell or Docker discovery."""
 
+import ipaddress
 import os
 import re
 import stat
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
-POSTGRES_MARKER = "airquality.s07_instance"
+from runtime_files import StartupError, config_file, instance_id, private_root, require
+
+POSTGRES_MARKER = "airquality.s07_instance"  # v1.0.1 database registration
 BROKER_MARKER = "airquality:s07:instance"
 QUEUES = frozenset({"s01.fixture", "s02.history", "s03.collection"})
-REQUIRED = {
+REDIS_FIELDS = {
+    "REDIS_HOST",
+    "REDIS_PORT",
+    "REDIS_USERNAME",
+    "REDIS_PASSWORD",
+    "REDIS_DB",
+    "REDIS_TLS",
+    "REDIS_CA_CERT",
+}
+CONFIG_KEYS = REDIS_FIELDS | {
     "AQ_INSTANCE_ID",
     "AQ_HOST_ROOT",
+    "AQ_STATIC_ROOT",
+    "AQ_WORKER_NODE",
+    "AQ_BEAT_LOCK_FILE",
     "DJANGO_SECRET_KEY",
+    "DJANGO_ALLOWED_HOSTS",
+    "DJANGO_CSRF_TRUSTED_ORIGINS",
+    "COOKIE_SECURE",
+    "POSTGRES_HOST",
+    "POSTGRES_PORT",
     "POSTGRES_DB",
     "POSTGRES_USER",
     "POSTGRES_PASSWORD",
-    "POSTGRES_HOST",
-    "POSTGRES_PORT",
+    "POSTGRES_CONNECT_TIMEOUT",
+    "POSTGRES_SSLMODE",
+    "POSTGRES_SSLROOTCERT",
     "CELERY_BROKER_URL",
+    "REDIS_CONNECT_TIMEOUT",
+    "WEB_HOST",
+    "WEB_PORT",
+    "WEB_THREADS",
+    "CNEMC_MODE",
+    "CNEMC_FIXTURE_HTTP",
+    "S03_FIXTURE_HTTP",
+    "AQ_S08_FIXTURE_SCHEDULE",
+    "S02_STAGE_DIR",
 }
-OVERRIDES = {"WEB_PORT", "DJANGO_ALLOWED_HOSTS", "COOKIE_SECURE"}
-CONFIG_KEYS = (
-    REQUIRED
-    | OVERRIDES
-    | {
-        "AQ_STATIC_ROOT",
-        "AQ_WORKER_NODE",
-        "CNEMC_MODE",
-        "CNEMC_FIXTURE_HTTP",
-        "S03_FIXTURE_HTTP",
-        "AQ_S08_FIXTURE_SCHEDULE",
-        "S02_STAGE_DIR",
-        "AQ_BEAT_LOCK_FILE",
-    }
-)
-
-
-class StartupError(RuntimeError):
-    """A safe, operator-facing startup diagnostic."""
-
-
-def require(condition, reason):
-    if not condition:
-        raise StartupError(reason)
-
-
-def config_file(selected):
-    path = Path(selected).expanduser().absolute()
-    require(path.resolve() == path, "redirected_config")
-    require(path != Path(__file__).resolve().parents[2] / ".env", "shared_config_refused")
-    # Open first and inspect the same descriptor that supplies the configuration.
-    try:
-        with open(
-            path,
-            encoding="utf-8",
-            opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
-        ) as source:
-            info = os.fstat(source.fileno())
-            require(
-                stat.S_ISREG(info.st_mode)
-                and info.st_uid == os.geteuid()
-                and stat.S_IMODE(info.st_mode) == 0o600
-                and info.st_nlink == 1
-                and os.path.samestat(info, path.lstat())
-                and info.st_size <= 16_384,
-                "unsafe_config_file",
-            )
-            payload = source.read(16_385)
-    except (OSError, UnicodeError):
-        raise StartupError("config_unavailable") from None
-    require(len(payload) <= 16_384, "config_too_large")
-    values = {}
-    for number, line in enumerate(payload.splitlines(), 1):
-        if not line or line.startswith("#"):
-            continue
-        key, sep, value = line.partition("=")
-        require(
-            sep
-            and key in CONFIG_KEYS
-            and key not in values
-            and not re.search(r"[\x00-\x20\x7f'\"`$;|&<>\\]", value),
-            f"invalid_config_line_{number}",
-        )
-        values[key] = value
-    return values
-
-
-def config_values(environment, selected=None):
-    for key in environment:
-        if (
-            key.startswith(("PG", "GUNICORN_"))
-            or key.upper().endswith("_PROXY")
-            or key
-            in {
-                "DJANGO_SETTINGS_MODULE",
-                "DATABASE_URL",
-                "CELERY_RESULT_BACKEND",
-                "S06_BACKUP_DIR",
-                "S06_AUTHORITY_DIR",
-            }
-            or (key.startswith(("CELERY_", "CNEMC_")) and key not in CONFIG_KEYS)
-        ):
-            raise StartupError(f"unsupported_environment_{key}")
-    explicit = selected or environment.get("AQ_HOST_CONFIG")
-    require(
-        not (selected and environment.get("AQ_HOST_CONFIG"))
-        or Path(selected) == Path(environment["AQ_HOST_CONFIG"]),
-        "conflicting_host_config",
-    )
-    default = Path(environment.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    default /= "air-quality-platform/backend.env"
-    local = Path(__file__).resolve().parents[2] / ".runtime/backend.env"
-    if local.exists():
-        default = local
-    values = config_file(explicit or default) if explicit or default.exists() else {}
-    for key in CONFIG_KEYS & environment.keys():
-        require(
-            key not in values or key in OVERRIDES or environment[key] == values[key],
-            f"conflicting_{key}",
-        )
-        values[key] = environment[key]
-    for key in sorted(REQUIRED):
-        require(values.get(key), f"missing_{key}")
-    return values
-
-
-def private_root(path):
-    path = Path(path)
-    require(path.is_absolute() and path.resolve() == path, "redirected_private_directory")
-    info = path.lstat()
-    require(
-        stat.S_ISDIR(info.st_mode)
-        and info.st_uid == os.geteuid()
-        and stat.S_IMODE(info.st_mode) == 0o700,
-        "unsafe_private_directory",
-    )
-    return path
 
 
 def number(value, low, high, error):
-    require(value.isascii() and value.isdecimal() and len(value) <= 5, error)
+    require(
+        isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 5, error
+    )
     parsed = int(value)
     require(low <= parsed <= high, error)
     return parsed
 
 
+def hostname(value, label):
+    try:
+        return ipaddress.ip_address(value).compressed
+    except ValueError:
+        require(
+            len(value) <= 253
+            and all(
+                re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", part)
+                for part in value.rstrip(".").split(".")
+            ),
+            f"invalid_{label}",
+        )
+        return value
+
+
+def loopback(host):
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
+
+
+def authority(host):
+    return f"[{host}]" if ":" in host else host
+
+
+def csrf_origins(values):
+    raw = values.get("DJANGO_CSRF_TRUSTED_ORIGINS", "")
+    origins = raw.split(",") if raw else []
+    allowed = values.get("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost").lower().split(",")
+    for origin in origins:
+        try:
+            url = urlsplit(origin)
+            port = url.port
+        except ValueError:
+            raise StartupError("invalid_CSRF_trusted_origin") from None
+        require(
+            url.scheme in {"http", "https"}
+            and url.hostname
+            and authority(url.hostname) in allowed
+            and url.username is None
+            and url.password is None
+            and not (url.path or url.query or url.fragment)
+            and (port is None or port > 0)
+            and origin == f"{url.scheme}://{url.netloc}"
+            and not re.search(r"[\s*]", origin),
+            "invalid_CSRF_trusted_origin: use an exact browser origin in DJANGO_ALLOWED_HOSTS",
+        )
+    return origins
+
+
+def pg_options(values):
+    options = {
+        "connect_timeout": number(
+            values.get("POSTGRES_CONNECT_TIMEOUT", "3"), 1, 30, "invalid_POSTGRES_CONNECT_TIMEOUT"
+        ),
+        "sslmode": values.get("POSTGRES_SSLMODE", "prefer"),
+    }
+    require(
+        options["sslmode"] in {"disable", "prefer", "require", "verify-ca", "verify-full"},
+        "invalid_POSTGRES_SSLMODE",
+    )
+    if values.get("POSTGRES_SSLROOTCERT"):
+        options["sslrootcert"] = values["POSTGRES_SSLROOTCERT"]
+    return options
+
+
+def redis_url(values, *, internal=False):
+    if url := values.get("CELERY_BROKER_URL"):
+        require(
+            not any(values.get(k) for k in REDIS_FIELDS), "choose_CELERY_BROKER_URL_or_REDIS_fields"
+        )
+    else:
+        host = hostname(values.get("REDIS_HOST", "127.0.0.1"), "REDIS_HOST")
+        port = number(values.get("REDIS_PORT", "6379"), 1, 65535, "invalid_REDIS_PORT")
+        require(values.get("REDIS_DB", "0") == "0", "dedicated_broker_requires_DB_0")
+        require(values.get("REDIS_PASSWORD"), "missing_REDIS_PASSWORD")
+        user = quote(values.get("REDIS_USERNAME", ""), safe="")
+        password = quote(values["REDIS_PASSWORD"], safe="")
+        tls = values.get("REDIS_TLS", "0")
+        require(tls in {"0", "1"}, "invalid_REDIS_TLS")
+        require(tls == "1" or not values.get("REDIS_CA_CERT"), "REDIS_CA_CERT_requires_TLS")
+        query = {"ssl_cert_reqs": "required", "ssl_check_hostname": "true"} if tls == "1" else {}
+        if values.get("REDIS_CA_CERT"):
+            query["ssl_ca_certs"] = values["REDIS_CA_CERT"]
+        url = (
+            f"{'rediss' if tls == '1' else 'redis'}://{user}:{password}@{authority(host)}:{port}/0"
+        )
+        if query:
+            url += "?" + urlencode(query)
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+        options = dict(parse_qsl(parsed.query, strict_parsing=True))
+    except ValueError:
+        raise StartupError("invalid_CELERY_BROKER_URL") from None
+    require(
+        not parsed.fragment and not re.search(r"[\x00-\x20;]", url), "invalid_CELERY_BROKER_URL"
+    )
+    if parsed.scheme == "redis+socket":
+        require(
+            os.name == "posix"
+            and not parsed.netloc
+            and not parsed.query
+            and parsed.path.startswith("/"),
+            "invalid_broker_socket",
+        )
+        return url
+    require(
+        parsed.scheme in {"redis", "rediss"}
+        and parsed.password
+        and parsed.hostname
+        and parsed.path in {"", "/", "/0"}
+        and (port is None or port > 0),
+        "dedicated_authenticated_Redis_DB_0_required",
+    )
+    hostname(parsed.hostname, "redis_host")
+    if parsed.scheme == "redis":
+        require(
+            not options and (internal or loopback(parsed.hostname)),
+            "remote_Redis_requires_rediss_TLS",
+        )
+    else:
+        require(
+            options.keys() <= {"ssl_cert_reqs", "ssl_check_hostname", "ssl_ca_certs"}
+            and options.get("ssl_cert_reqs", "required") == "required"
+            and options.get("ssl_check_hostname", "true").lower() == "true",
+            "Redis_requires_verified_TLS",
+        )
+        options.update(ssl_cert_reqs="required", ssl_check_hostname="true")
+        url = parsed._replace(query=urlencode(options)).geturl()
+    return url
+
+
+def config_values(environment, selected=None, *, initialize=False):
+    explicit = selected or environment.get("AQ_HOST_CONFIG")
+    local = Path(__file__).resolve().parents[2] / ".runtime/backend.env"
+    old = (
+        Path(environment.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+        / "air-quality-platform/backend.env"
+    )
+    path = (
+        Path(explicit).expanduser().absolute()
+        if explicit
+        else old
+        if not local.exists() and old.exists()
+        else local
+    )
+    require(path != local.parents[1] / ".env", "shared_config_refused: use .runtime/backend.env")
+    values = config_file(path, CONFIG_KEYS) if explicit or path.exists() else {}
+    values.update({k: environment[k] for k in CONFIG_KEYS & environment.keys()})
+    for key in ("DJANGO_SECRET_KEY", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD"):
+        require(values.get(key), f"missing_{key}: configure the private backend.env")
+    root = Path(values.get("AQ_HOST_ROOT") or path.parent)
+    root = private_root(root if root.is_absolute() else path.parent / root)
+    values["AQ_HOST_ROOT"] = str(root)
+    values["AQ_PRIVATE_CONFIG_PATH"] = str(path)
+    values["AQ_INSTANCE_ID"] = instance_id(
+        root, values.get("AQ_INSTANCE_ID", ""), create=initialize
+    )
+    values["CELERY_BROKER_URL"] = redis_url(values)
+    for key in REDIS_FIELDS:
+        values.pop(key, None)
+    return values
+
+
 def endpoints(values, *, allow_missing_broker=False):
     root = private_root(values["AQ_HOST_ROOT"])
     require(
-        re.fullmatch(r"[a-z0-9][a-z0-9-]{7,62}", values["AQ_INSTANCE_ID"])
-        and all(
-            re.fullmatch(r"[a-z][a-z0-9_]{0,62}", values[k])
-            for k in ("POSTGRES_DB", "POSTGRES_USER")
-        ),
+        re.fullmatch(r"[a-z0-9][a-z0-9-]{7,62}", values["AQ_INSTANCE_ID"]),
         "invalid_instance_identity",
     )
+    for key in ("POSTGRES_DB", "POSTGRES_USER"):
+        require(
+            0 < len(values[key].encode()) <= 63 and not re.search(r"[\x00-\x1f\x7f]", values[key]),
+            f"invalid_{key}",
+        )
     for key, expected in (
         ("CNEMC_MODE", "off"),
         ("CNEMC_FIXTURE_HTTP", "0"),
@@ -165,8 +247,6 @@ def endpoints(values, *, allow_missing_broker=False):
     fixture = values.get("AQ_S08_FIXTURE_SCHEDULE", "0")
     require(fixture in {"0", "1"}, "invalid_schedule_fixture_mode")
     if fixture == "1":
-        # Normal offline instances cannot opt in. database()/broker_ready() verify
-        # the actual task-owned instance markers before any service is started.
         suffix = values["AQ_INSTANCE_ID"][-12:]
         require(
             re.fullmatch(r"s08-b-[0-9a-f]{12}", values["AQ_INSTANCE_ID"])
@@ -177,130 +257,59 @@ def endpoints(values, *, allow_missing_broker=False):
             and values["CELERY_BROKER_URL"] == f"redis+socket://{root}/broker/redis.sock",
             "schedule_fixture_instance_required",
         )
-    db_port = number(values["POSTGRES_PORT"], 1, 65535, "invalid_POSTGRES_PORT")
-    host = values["POSTGRES_HOST"]
-    socket_only = host != "127.0.0.1"
+    port = number(values.setdefault("POSTGRES_PORT", "5432"), 1, 65535, "invalid_POSTGRES_PORT")
+    host = values.setdefault("POSTGRES_HOST", "127.0.0.1")
+    socket_only = host.startswith("/")
     if socket_only:
         path = Path(host)
         require(
-            path != root and path.is_relative_to(root) and path.resolve() == path,
+            os.name == "posix"
+            and path != root
+            and path.is_relative_to(root)
+            and path.resolve() == path
+            and (path / f".s.PGSQL.{port}").is_socket(),
             "invalid_postgres_socket",
         )
-        require(
-            stat.S_ISSOCK((path / f".s.PGSQL.{db_port}").lstat().st_mode), "invalid_postgres_socket"
-        )
     else:
-        require(db_port >= 1024 and db_port != 5432, "postgres_requires_dedicated_port")
+        hostname(host, "POSTGRES_HOST")
+        if not loopback(host):
+            require(
+                pg_options(values)["sslmode"] == "verify-full",
+                "remote_PostgreSQL_requires_POSTGRES_SSLMODE_verify-full",
+            )
+    pg_options(values)
     broker = urlsplit(values["CELERY_BROKER_URL"])
-    require(not broker.query and not broker.fragment, "invalid_broker_url")
     if broker.scheme == "redis+socket":
         path = Path(broker.path)
         require(
-            not broker.netloc
-            and path.parent != root
-            and path.is_relative_to(root)
-            and path.resolve() == path,
+            path.parent != root and path.is_relative_to(root) and path.resolve() == path,
             "invalid_broker_socket",
         )
-        try:
+        if path.exists():
             info = path.lstat()
-        except FileNotFoundError:
-            require(allow_missing_broker, "broker_socket_missing")
-        else:
             require(
                 stat.S_ISSOCK(info.st_mode)
                 and info.st_uid == os.geteuid()
-                and not (info.st_mode & 0o077),
+                and not info.st_mode & 0o077,
                 "invalid_broker_socket",
             )
-    else:
-        require(
-            broker.scheme == "redis"
-            and broker.hostname == "127.0.0.1"
-            and broker.password
-            and broker.port is not None
-            and broker.port >= 1024
-            and broker.port != 6379
-            and broker.path in {"", "/0"},
-            "broker_requires_dedicated_protected_endpoint",
-        )
-    port = number(values.get("WEB_PORT", "8000"), 1024, 65535, "invalid_WEB_PORT")
+        else:
+            require(allow_missing_broker, "broker_socket_missing")
+    web_port = number(values.setdefault("WEB_PORT", "8000"), 1, 65535, "invalid_WEB_PORT")
+    hostname(values.setdefault("WEB_HOST", "127.0.0.1"), "WEB_HOST")
+    number(values.setdefault("WEB_THREADS", "8"), 1, 32, "invalid_WEB_THREADS")
+    number(values.setdefault("REDIS_CONNECT_TIMEOUT", "3"), 1, 30, "invalid_REDIS_CONNECT_TIMEOUT")
     node = values.setdefault("AQ_WORKER_NODE", f"worker@{values['AQ_INSTANCE_ID']}")
     require(
         re.fullmatch(r"[a-zA-Z0-9_-]+@[a-zA-Z0-9_-]+", node) and len(node) <= 100,
         "invalid_worker_node",
     )
     require(values.get("COOKIE_SECURE", "0") in {"0", "1"}, "invalid_COOKIE_SECURE")
-    require(
-        set(values.get("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost").split(","))
-        <= {"127.0.0.1", "localhost", "[::1]"},
-        "host_requires_loopback",
-    )
+    for allowed in values.setdefault("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost,[::1]").split(
+        ","
+    ):
+        hostname(allowed.strip("[]"), "DJANGO_ALLOWED_HOSTS")
+    csrf_origins(values)
     require(len(values["DJANGO_SECRET_KEY"]) >= 32, "weak_DJANGO_SECRET_KEY")
     values.setdefault("AQ_STATIC_ROOT", str(root / "staticfiles"))
-    return root, port, socket_only
-
-
-def database(values, socket_only):
-    import psycopg
-
-    db = psycopg.connect(
-        host=values["POSTGRES_HOST"],
-        port=values["POSTGRES_PORT"],
-        dbname=values["POSTGRES_DB"],
-        user=values["POSTGRES_USER"],
-        password=values["POSTGRES_PASSWORD"],
-        connect_timeout=2,
-        autocommit=True,
-        options="-c default_transaction_read_only=on -c statement_timeout=2000 -c lock_timeout=1000",
-    )
-    try:
-        actual = db.execute(
-            """SELECT current_database(), current_user, inet_server_addr() IS NULL,
-              current_setting(%s, true), current_setting('transaction_read_only'),
-              rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls,
-              datdba = pg_roles.oid
-            FROM pg_roles CROSS JOIN pg_database
-            WHERE rolname = current_user AND datname = current_database()""",
-            (POSTGRES_MARKER,),
-        ).fetchone()
-        require(
-            actual
-            == (
-                values["POSTGRES_DB"],
-                values["POSTGRES_USER"],
-                socket_only,
-                values["AQ_INSTANCE_ID"],
-                "on",
-                False,
-                True,
-            ),
-            "database_identity",
-        )
-        return db
-    except BaseException:
-        db.close()
-        raise
-
-
-def broker_ready(values, *, allow_unavailable=False):
-    from redis import Redis
-    from redis.backoff import NoBackoff
-    from redis.exceptions import AuthenticationError, ConnectionError, TimeoutError
-    from redis.retry import Retry
-
-    url = values["CELERY_BROKER_URL"].replace("redis+socket://", "unix://", 1)
-    try:
-        with Redis.from_url(
-            url, socket_connect_timeout=1, socket_timeout=1, retry=Retry(NoBackoff(), 0)
-        ) as client:
-            require(
-                client.ping() and client.get(BROKER_MARKER) == values["AQ_INSTANCE_ID"].encode(),
-                "broker_identity",
-            )
-            if url.startswith("unix://"):
-                require(client.info("server")["tcp_port"] == 0, "broker_not_socket_only")
-    except AuthenticationError:
-        raise StartupError("broker_authentication_failed") from None
-    except (ConnectionError, TimeoutError):
-        require(allow_unavailable, "broker_unavailable")
+    return root, web_port, socket_only

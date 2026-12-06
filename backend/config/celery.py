@@ -1,4 +1,5 @@
 import os
+import sys
 from functools import cached_property
 
 from celery import Celery, platforms
@@ -6,7 +7,7 @@ from celery.apps.beat import Beat
 from celery.apps.worker import Worker
 
 from . import pulses  # noqa: F401 -- install process evidence signal handlers
-from .beat_guard import SCHEDULER, BeatGuardError, BeatLeaseLost
+from .beat_guard import BEAT_EXITS, SCHEDULER, BeatGuardError, BeatLeaseLost
 
 
 class GuardedBeat(Beat):
@@ -19,6 +20,10 @@ class GuardedBeat(Beat):
         try:
             return super().run()
         except (BeatGuardError, BeatLeaseLost) as error:
+            for code, reason in BEAT_EXITS.items():
+                if str(error) == reason:
+                    print(reason, file=sys.stderr)
+                    raise SystemExit(code) from None
             raise SystemExit(str(error)) from None
 
     def install_sync_handler(self, service):
@@ -38,6 +43,8 @@ class StandaloneWorker(Worker):
 
 
 class AirQualityCelery(Celery):
+    amqp_cls = "config.paired_redis:PairedAMQP"
+
     @cached_property
     def Beat(self):
         return self.subclass_with_self(GuardedBeat)

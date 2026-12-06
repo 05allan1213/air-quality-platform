@@ -14,6 +14,7 @@ RUN DJANGO_SECRET_KEY=collectstatic-only POSTGRES_DB=unused POSTGRES_USER=unused
 RUN chown -R app:app /app/staticfiles
 COPY main.py ./
 COPY docs/api/openapi.v1.json docs/api/openapi.v1.json
+ENV AQ_REQUIRE_REGISTERED_DB=1
 USER app
 EXPOSE 8000
-CMD ["python", "-m", "gunicorn", "config.wsgi:application", "-c", "python:config.gunicorn_local", "--bind", "0.0.0.0:8000"]
+CMD ["python", "-m", "config.instance_setup", "web", "python", "-m", "gunicorn", "config.wsgi:application", "-c", "python:config.gunicorn_local", "--bind", "0.0.0.0:8000"]

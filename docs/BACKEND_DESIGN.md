@@ -15,7 +15,9 @@
 
 固定端点白名单和读入大小/行数上限见[CNEMC 适配器](../backend/collection/adapters/cnemc.py)。A01/02/03/04/05/06/07 对应已登记产品；A10 只作对已有整点批次的受控比较，不能补写 A07，其他研究过的端点不自动成为适配器。登记需受审清单、操作者与 `products[].source_reference` 的数据集及版本；[登记命令](../backend/collection/management/commands/cnemc_register.py)拒绝过大或重复键的输入，不访问网络，新作业默认关闭。固定地址并不授予使用权；预算、范围、签发和来源材料须分别满足要求。实际传输检验 TLS，不跟随重定向或继承任意代理。
 
-`config` 负责实例登记、HTTP 和进程监督。Web、Worker、Beat 使用同一代码和迁移但分别运行；原生与容器 Beat 均需同一受保管文件锁、已登记的 PG advisory lock 与匹配的 broker 身份。启动代次/心跳不能沿用前一进程的就绪证据。[调度保护](../backend/config/beat_guard.py)与[实例准备](../backend/config/instance_setup.py)应一起审查；单纯查询 Redis 或 PG 端口不足以证明可发布。
+`config` 负责实例登记、HTTP 和进程监督。Web、单槽 Worker、Beat 共享 Django 业务及迁移；Windows Worker 采用非 eager 的 `solo` 池。首次明确认领专属空库及整套空队列，在[双端登记](../backend/config/instance_identity.py)下关联实例、pair 和失败可恢复的中间状态。日常启动验证登记，不自动迁移或重绑。[Django 连接守卫](../backend/config/registered_pg/base.py)在实际物理连接返回给迁移或业务前复核配对；重连也不能沿用旧会话的检查结果。[Kombu 连接守卫](../backend/config/paired_redis.py)在实际 Redis 会话认证后、队列使用前复核相同配对，覆盖生产者与消费者的重连。唯一 Beat 持有 PG 会话锁、单调代次与匹配的队列栅栏；[实际入队](../backend/config/beat_guard.py)先核对实际 ACL 的两项写权限，再原子核验发布者与调度槽去重，[调度写回](../backend/config/scheduler.py)核当前 PG 归属，交接不能沿用旧代次的心跳。业务任务仍按自身回执与租约对账。
+
+原生 Windows 的 H 暂存由[Worker 易失存储](../backend/observations/windows_stage.py)保管：只接受受限的本机认证操作，原文不进入 PG、持久化 Redis 或普通暂存文件；DPAPI 保护的身份绑定 Windows 账号与机器，清理与旧代次有别。进程丢失意味着必须重取获准输入，不表示可伪造一次成功导入。Linux/容器沿用受约束 tmpfs。在线采集仍须专属容器出口，Windows 不因可运行 Worker 而增加来源权限。
 
 ## 地图与来源材料
 

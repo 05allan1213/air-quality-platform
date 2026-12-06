@@ -41,6 +41,8 @@ def local_sample(reference):
 def _sample_runtime():
     # The runner owns the verified tmpfs cluster, this systemd unit and teardown.
     # Ordinary Django/Celery processes must not opt in by changing collection mode.
+    if os.name != "posix":
+        return None
     instance = os.environ.get("AQ_INSTANCE_ID", "")
     if not (match := SAMPLE_INSTANCE.fullmatch(instance)) or PG_OVERRIDES.intersection(os.environ):
         return None

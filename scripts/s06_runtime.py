@@ -40,6 +40,7 @@ class Runtime:
         self.namespace = os.readlink("/proc/self/ns/net")
         self.lock = Lock()
         self.lifecycle = []
+        self.paired = False
 
     def start(self, name, *command):
         with self.lock:
@@ -135,7 +136,7 @@ class Runtime:
             "--save",
             "",
             "--appendonly",
-            "no",
+            "yes",
             "--dir",
             str(self.socket.parent),
         )
@@ -160,10 +161,35 @@ class Runtime:
             with self.broker() as client:
                 require(
                     client.info("server")["process_id"] == self.children["redis"].pid
-                    and client.dbsize() == 0,
+                    and (self.paired or client.dbsize() == 0),
                     "runtime_broker_identity",
                 )
-                require(client.set("airquality:s07:instance", instance, nx=True), "broker_marked")
+            if self.paired:
+                from config.instance_identity import broker_ready, database
+
+                with database(self.instance_values(), True) as db:
+                    broker_ready(self.instance_values(), db=db)
+
+    def instance_values(self):
+        from django.conf import settings
+
+        return dict(os.environ, CELERY_BROKER_URL=settings.CELERY_BROKER_URL)
+
+    @contextmanager
+    def prepared(self):
+        from config.instance_identity import initialize
+        from django.core.management import call_command
+
+        with self.managed():
+            self.redis()
+            initialize(
+                self.instance_values(),
+                True,
+                True,
+                lambda _pair: call_command("migrate", verbosity=0, interactive=False),
+            )
+            self.paired = True
+            yield self
 
     def worker(self, *, queues=None):
         from config.celery import app
@@ -356,35 +382,33 @@ def verify_services(root, network):
     checks = receipt["checks"]
     runtime = Runtime(root)
     try:
-        call_command("migrate", verbosity=0, interactive=False)
-        call_command("check", verbosity=0)
-        password = secrets.token_urlsafe(24)
-        user = get_user_model().objects.create_user("s06-runtime", password=password)
-        user.user_permissions.add(
-            Permission.objects.get(content_type__app_label="samples", codename="run_fixture"),
-            Permission.objects.get(
-                content_type__app_label="accounts", codename="diagnose_operations"
-            ),
-        )
-        baseline = SavedQuery.objects.create(
-            owner=user,
-            synthetic_scope=True,
-            title="F runtime check",
-            intent={},
-            baseline="f" * 64,
-            baseline_until=timezone.now() - timedelta(seconds=1),
-        )
-        interval, _ = IntervalSchedule.objects.get_or_create(
-            every=1, period=IntervalSchedule.SECONDS
-        )
-        task = PeriodicTask.objects.create(
-            name="s06.runtime-expiry",
-            interval=interval,
-            task="observations.expire_research",
-            queue=os.environ["S06_RUN"] + ".history",
-        )
-        with runtime.managed():
-            runtime.redis()
+        with runtime.prepared():
+            call_command("check", verbosity=0)
+            password = secrets.token_urlsafe(24)
+            user = get_user_model().objects.create_user("s06-runtime", password=password)
+            user.user_permissions.add(
+                Permission.objects.get(content_type__app_label="samples", codename="run_fixture"),
+                Permission.objects.get(
+                    content_type__app_label="accounts", codename="diagnose_operations"
+                ),
+            )
+            baseline = SavedQuery.objects.create(
+                owner=user,
+                synthetic_scope=True,
+                title="F runtime check",
+                intent={},
+                baseline="f" * 64,
+                baseline_until=timezone.now() - timedelta(seconds=1),
+            )
+            interval, _ = IntervalSchedule.objects.get_or_create(
+                every=1, period=IntervalSchedule.SECONDS
+            )
+            task = PeriodicTask.objects.create(
+                name="s06.runtime-expiry",
+                interval=interval,
+                task="observations.expire_research",
+                queue=os.environ["S06_RUN"] + ".history",
+            )
             with runtime.broker() as broker:
                 checks["redis_unix_ping"] = broker.ping()
                 checks["redis_version"] = broker.info("server")["redis_version"]
@@ -557,7 +581,6 @@ def verify_collection_services(root, network):
     django.setup()
     from django.contrib.auth import get_user_model
     from django.contrib.auth.models import Permission
-    from django.core.management import call_command
     from s06_collection_runtime import verify_collection
 
     receipt = {
@@ -570,16 +593,14 @@ def verify_collection_services(root, network):
     }
     runtime = Runtime(root)
     try:
-        call_command("migrate", verbosity=0, interactive=False)
-        password = secrets.token_urlsafe(24)
-        user = get_user_model().objects.create_user("s06-runtime", password=password)
-        user.user_permissions.add(
-            Permission.objects.get(
-                content_type__app_label="accounts", codename="diagnose_operations"
+        with runtime.prepared():
+            password = secrets.token_urlsafe(24)
+            user = get_user_model().objects.create_user("s06-runtime", password=password)
+            user.user_permissions.add(
+                Permission.objects.get(
+                    content_type__app_label="accounts", codename="diagnose_operations"
+                )
             )
-        )
-        with runtime.managed():
-            runtime.redis()
             receipt["checks"]["worker_queues"] = runtime.worker()
             runtime.beat()
             web = runtime.web().login(user.username, password)
